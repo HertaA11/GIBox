@@ -1974,6 +1974,7 @@ struct Runtime::Impl {
  struct VulkanActivity {uint64_t draws=0,lastAt=0;};
  std::vector<VulkanActivity> vulkanActivity,vulkanTextureActivity;
  std::vector<bool> vulkanFirstSkinSaid,vulkanWaitingSkinSaid,vulkanFirstTextureSaid;
+ std::vector<unsigned> vulkanReportedUi;
  uint64_t vulkanStatusVersion=~0ull;
  void syncVulkanStatus(const vkcap::Tracker& gpu){
   if(vulkanStatusVersion==gpu.registryVersion)return;
@@ -1981,6 +1982,7 @@ struct Runtime::Impl {
   vulkanActivity.assign(gpu.skinMods.size(),{});vulkanTextureActivity.assign(gpu.renderMods.size(),{});
   vulkanFirstSkinSaid.assign(gpu.skinMods.size(),false);vulkanWaitingSkinSaid.assign(gpu.skinMods.size(),false);
   vulkanFirstTextureSaid.assign(gpu.renderMods.size(),false);
+  vulkanReportedUi.assign(gpu.renderMods.size(),0);
  }
  void vulkanTextureStatus(std::vector<std::string>& active,uint64_t now){
   auto& gpu=vkcap::tracker();
@@ -1995,6 +1997,12 @@ struct Runtime::Impl {
     log("vulkan-texture-draw",gpu.renderMods[i]+"：已按绘制上下文换绑贴图");
     vulkanFirstTextureSaid[i]=true;
    }
+   const auto ui=gpu.renderedUi[i].load(std::memory_order_relaxed);
+   const auto newlyDrawn=ui&~vulkanReportedUi[i];
+   if(newlyDrawn&vkcap::AvatarTexture){log("vulkan-ui-draw",gpu.renderMods[i]+"：头像已换绑");}
+   if(newlyDrawn&vkcap::NamecardTexture){log("vulkan-ui-draw",gpu.renderMods[i]+"：名片已换绑");}
+   if(newlyDrawn&vkcap::LoadingTexture){log("vulkan-ui-draw",gpu.renderMods[i]+"：加载图片已换绑");}
+   vulkanReportedUi[i]=ui;
    if(draws!=recent.draws){recent={draws,now};}
    if(recent.lastAt&&now-recent.lastAt<=1000){active.push_back(gpu.renderMods[i]);}
   }

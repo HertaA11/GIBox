@@ -277,7 +277,7 @@ struct TextureRoute {
  int64_t instances=-1,firstInstance=-1;
  std::optional<int32_t> baseVertex;
  uint32_t total=0;
- unsigned thisSet=0,thisBinding=~0u;
+ unsigned thisSet=0,thisBinding=~0u,ui=0;
  bool semantic=false;
 };
 struct TextureProgram {
@@ -452,9 +452,9 @@ struct TintDevice {
  std::map<VkDescriptorSetLayout,uint32_t> layouts;
  std::map<uint32_t,std::shared_ptr<const MixedLayout>> mixedLayouts;
  std::map<VkPipelineLayout,Layout> pipelineLayouts;
- std::map<VkShaderModule,std::array<unsigned,4>> materialShaders;
+ std::map<VkShaderModule,ms::vkcap::MaterialTextureSlots> materialShaders;
  std::map<VkPipeline,VkPipelineLayout> pipelines;
- std::map<VkPipeline,std::array<unsigned,4>> textureSlots;
+ std::map<VkPipeline,ms::vkcap::MaterialTextureSlots> textureSlots;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
  std::map<VkImageView,VkFormat> sampledFormats;
@@ -1394,9 +1394,9 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
   if(p->codeSize%4==0){
    const auto words=p->codeSize/4;
    if(T().allSkins||T().renderTextures){
-    const auto bindings=ms::vkcap::materialTextureBindings(p->pCode,words);
-    if(std::any_of(bindings.begin(),bindings.end(),[](unsigned b){return b!=~0u;}))modules[*out]=bindings;
-   }else if(ms::vkcap::mainTextureBinding(p->pCode,words))modules[*out]={0,~0u,~0u,~0u};
+    const auto bindings=ms::vkcap::materialTextureSlots(p->pCode,words);
+    if(std::any_of(bindings.begin(),bindings.end(),[](const auto& slot){return slot.has_value();}))modules[*out]=bindings;
+   }else if(ms::vkcap::mainTextureBinding(p->pCode,words)){modules[*out][0]=ms::vkcap::ResourceSlot{ms::vkcap::ResourceKind::Texture};}
   }
   if(T().skinnedModel){auto& skin=dev.skin;skin.kernels.erase(*out);skin.vertexCodes.erase(*out);skin.vertexSemantics.erase(*out);
    if(T().allSkins&&p->codeSize%4==0){auto semantics=skinSemantics(p->pCode,p->codeSize/4);if(std::any_of(semantics.begin(),semantics.end(),[](auto s){return s==1;}))skin.vertexSemantics[*out]=semantics;}
@@ -2251,7 +2251,7 @@ struct TextureDraw {
  struct Binding {uint32_t index;VkDescriptorSet original,replacement;TintViews views;TintSamplers samplers;};
  VkPipelineLayout layout{};
  std::vector<Binding> bindings;
- unsigned profile=0;
+ unsigned profile=0,ui=0;
  bool skip=false;
 };
 TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
@@ -2287,6 +2287,7 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
    const auto& program=texturePrograms[profile];
    migoto::DrawInfo observed;observed.live=true;
    std::map<std::string,std::pair<unsigned,unsigned>> targets;
+   std::map<std::string,unsigned> uiTargets;
    uint32_t first=draw.first;
    for(const auto& route:program.rules){
     const auto start=textureRouteStart(command,draw,route);
@@ -2295,6 +2296,7 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
     const auto key=textureCheck(route.check);
     observed.checks.push_back(key);observed.bindings[key]=migoto::Ref::game(route.check);
     if(route.thisBinding!=~0u){targets[key]={route.thisSet,route.thisBinding};}
+    if(route.ui){uiTargets.emplace(key,route.ui);}
    }
    if(observed.checks.empty())continue;
    if(sets[0]){
@@ -2302,10 +2304,13 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
      if(imageMask(*sets[0])&(1u<<b)){targets["ps-t"+std::to_string(b)]={0,b};}
     }
    }
-   if(sets[0]&&roles!=device.textureSlots.end()){
+   if(roles!=device.textureSlots.end()){
     for(size_t role=0;role<roles->second.size();role++){
-     const auto binding=roles->second[role];
-     if(binding<tintBindings&&(imageMask(*sets[0])&(1u<<binding))){targets["ps-t"+std::to_string(20+role)]={0,binding};}
+     const auto& slot=roles->second[role];
+     if(slot&&slot->set<sets.size()&&sets[slot->set]&&slot->binding<tintBindings&&
+        (imageMask(*sets[slot->set])&(1u<<slot->binding))){
+      targets["ps-t"+std::to_string(20+role)]={slot->set,slot->binding};
+     }
     }
    }
    observed.call={{draw.indexed?"index_count":"vertex_count",float(draw.count)},
@@ -2328,6 +2333,7 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
    std::array<TintViews,8> replacements{};
    std::array<TintSamplers,8> samplers{};
    bool waiting=false;
+   unsigned ui=0;
    for(const auto& [slot,ref]:selected.bindings){
     if(ref.kind!=migoto::Ref::Mod)continue;
     auto target=targets.find(slot);auto image=program.images.find(ref.resource);
@@ -2348,13 +2354,14 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
     auto& out=replacements[set][binding];
     if(out&&out!=view)return;
     out=view;
+    if(auto element=uiTargets.find(slot);element!=uiTargets.end()){ui|=element->second;}
     if(program.loading){
      samplers[set][binding]=clampSampler(cmd->second.first,device,sets[set]->images[binding].sampler);
      if(!samplers[set][binding])return;
     }
    }
    if(waiting)return;
-   TextureDraw plan;plan.layout=layout;plan.profile=profile;
+   TextureDraw plan;plan.layout=layout;plan.profile=profile;plan.ui=ui;
    for(unsigned i=0;i<sets.size();i++){
     if(std::none_of(replacements[i].begin(),replacements[i].end(),[](auto view){return bool(view);}))continue;
     const auto set=tintClone(cmd->second.first,device,*sets[i],nullptr,0,replacements[i],samplers[i],&bind);
@@ -2382,6 +2389,7 @@ bool executeTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dra
  else{gpuCmdDraw.load()(command,draw.count,draw.instances,draw.first,draw.firstInstance);}
  bindTextureDraw(command,plan,false);
  T().renderDraws[plan.profile].fetch_add(1,std::memory_order_relaxed);
+ if(plan.ui){T().renderedUi[plan.profile].fetch_or(plan.ui,std::memory_order_relaxed);}
  return true;
 }
 bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
@@ -2565,8 +2573,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
    }
    const auto at=d.textureSlots.find(state.pipeline);
-   const SkinTextureSlots bindings=at==d.textureSlots.end()?SkinTextureSlots{~0u,~0u,~0u}:
-     SkinTextureSlots{at->second[0],at->second[1],at->second[2]};
+   SkinTextureSlots bindings{~0u,~0u,~0u};
+   if(at!=d.textureSlots.end())for(size_t role=0;role<bindings.size();role++){
+    const auto& slot=at->second[role];
+    if(slot&&slot->set==0){bindings[role]=slot->binding;}
+   }
    if(!poseReady){
     if(materials){
      bool usesTextures=false,ready=true;
@@ -2904,6 +2915,7 @@ void appendTextureRule(TextureProgram& program,TextureRoute route,const std::str
 }
 struct TextureImport {
  TextureProgram program;
+ std::vector<std::string> skipped;
  unsigned imageBase;
  std::vector<SkinImage> pending;
  std::shared_ptr<const SkinImageFile> file;
@@ -2912,11 +2924,36 @@ struct TextureImport {
   imageBase(base),file(std::make_shared<SkinImageFile>(SkinImageFile{dir,jstr(doc,"generation",64),0,manifest})){
   program.persistFile=logicPersistFile(shared,name);
  }
+ void validateImage(const std::string& path,unsigned w,unsigned h){
+  std::error_code ec;
+  const auto size=std::filesystem::file_size(file->dir+"/"+path,ec);
+  require(!ec&&size==4ull*w*h,"RGBA 贴图尚未就绪："+path);
+ }
+ template<class Compile>
+ void importRule(const std::string& section,Compile compile){
+  const auto images=pending.size(),rules=program.rules.size(),ini=program.ini.size();
+  try{compile();}
+  catch(const std::exception& e){
+   const auto first=unsigned(imageBase+images);
+   for(auto it=program.images.begin();it!=program.images.end();){
+    if(it->second.front()[0]>=first){it=program.images.erase(it);}else{++it;}
+   }
+   for(auto it=resources.begin();it!=resources.end();){
+    if(!program.images.count(it->second)){it=resources.erase(it);}else{++it;}
+   }
+   for(auto it=program.linearAlternative.begin();it!=program.linearAlternative.end();){
+    if(!program.images.count(it->first)||!program.images.count(it->second)){it=program.linearAlternative.erase(it);}else{++it;}
+   }
+   pending.resize(images);program.rules.resize(rules);program.ini.resize(ini);
+   skipped.push_back(section+"："+e.what());
+  }
+ }
  std::string image(const std::string& path,unsigned w,unsigned h,bool linear,bool circle=false,float aspect=0){
   if(!aspect){
    auto found=resources.find({path,linear});
    if(found!=resources.end())return found->second;
   }
+  validateImage(path,w,h);
   const auto name="resourcegibox"+std::to_string(program.images.size());
   std::array<unsigned,3> ids{};
   for(unsigned i=0;i<(aspect?3u:1u);i++){
@@ -2928,6 +2965,27 @@ struct TextureImport {
   if(!aspect){ids.fill(ids[0]);resources.emplace(std::make_pair(path,linear),name);}
   program.images[name].push_back(ids);
   return name;
+ }
+ TextureRoute pcTextureRoute(const texdiag::PcPart& part,const pcdb::DeviceMap& android){
+  TextureRoute route;
+  route.ib=vkcap::drawHash(part.ib);
+  require(route.ib&&part.submesh<part.indexes.size(),"PC 贴图对应的部件缺少原始 IB 或绘制起点");
+  auto counts=part.counts;
+  if(counts.size()!=part.indexes.size()){
+   const auto* found=android.find(part.ib);
+   require(found&&pcdb::startsEqual(found->subs,part.indexes),"PC 贴图缺少可验证的索引数量");
+   counts.clear();
+   for(auto start:part.indexes){
+    auto sub=std::find_if(found->subs.begin(),found->subs.end(),[&](const auto& row){return row.first==start;});
+    counts.push_back(sub->second);
+   }
+  }
+  uint64_t end=0;
+  for(size_t i=0;i<counts.size();i++){end=std::max(end,part.indexes[i]+counts[i]);}
+  route.semantic=true;route.first=part.indexes[part.submesh];route.count=counts[part.submesh];
+  require(route.count>0&&end<=UINT32_MAX,"PC 贴图的绘制布局无效");
+  route.total=uint32_t(end);
+  return route;
  }
  void textureOnly(const Json& doc,const pcdb::Db& pc,const pcdb::DeviceMap& android){
   auto parsed=texdiag::parseMod(text(file->dir+"/texture.json"),file->dir);
@@ -2945,31 +3003,10 @@ struct TextureImport {
     program.ini+=std::string(persist?"global persist ":"global ")+entry.first+" = "+std::to_string(entry.second)+"\n";
    }
   }
+  const auto constants=program.ini;
   auto rules=parsed.doc.rules;
   std::stable_sort(rules.begin(),rules.end(),[](const auto& a,const auto& b){return std::tie(a.priority,a.section)<std::tie(b.priority,b.section);});
-  for(const auto& rule:rules){
-   if(rule.textures.empty())continue;
-   require(rule.draws.empty(),"纯贴图段含几何绘制");
-   const auto& descriptors=doc.at("diag").at("rules").array;
-   const auto entry=std::find_if(descriptors.begin(),descriptors.end(),[&](const auto& source){return texdiag::str(source,"section")==rule.section;});
-   require(entry!=descriptors.end(),"纯贴图绘制规则缺失");
-   TextureRoute route;
-   if(rule.gpu.empty()&&rule.kind=="hash-unknown"){
-    require(!rule.pcHasIb&&rule.pcTextures.size()==1&&std::all_of(rule.textures.begin(),rule.textures.end(),
-            [](const auto& texture){return texture.slot=="this";}),"需要已验证的安卓贴图或绘制映射");
-    const auto& match=rule.pcTextures.front();
-    const auto* found=android.find(match.ib);
-    require(found&&match.submesh<match.counts.size()&&match.indexes.size()==match.counts.size()&&found->subs.size()==match.counts.size(),
-            "PC 贴图缺少经核对的安卓索引布局");
-    for(size_t i=0;i<found->subs.size();i++){
-     require(found->subs[i].first==match.indexes[i]&&found->subs[i].second==match.counts[i],"PC 贴图对应的安卓绘制布局不同");
-    }
-    route.ib=vkcap::drawHash(match.ib);
-    route.semantic=true;route.first=match.indexes[match.submesh];route.count=match.counts[match.submesh];
-    const auto end=match.indexes.back()+match.counts.back();
-    require(route.ib&&route.count>0&&end<=UINT32_MAX,"PC 贴图的绘制布局无效");
-    route.total=uint32_t(end);
-   }else{route=textureRoute(*entry,false);}
+  auto append=[&](const texdiag::Rule& rule,TextureRoute route,const std::string& semanticRole){
    require(rule.kind!="glider-owner"||!route.terms.empty(),"按角色换翼需要已验证的 Vulkan 绘制上下文");
    if(route.ib&&route.first>=0){
     for(const auto& other:rules){
@@ -2977,11 +3014,13 @@ struct TextureImport {
     }
    }
    std::string body;
+   std::set<std::string> usedImages;
    for(const auto& binding:rule.textures){
     require(binding.condition.find_first_of("\r\n")==binding.condition.npos,"INI 条件中有换行");
     std::string target=binding.slot;
+    const auto& roleName=semanticRole.empty()?binding.role:semanticRole;
     if(route.semantic||target.rfind("resource",0)==0){
-     const auto role=binding.role=="diffuse"?0:binding.role=="lightmap"?1:binding.role=="normal"?2:binding.role=="ramp"?3:-1;
+     const auto role=roleName=="diffuse"?0:roleName=="lightmap"?1:roleName=="normal"?2:roleName=="ramp"?3:-1;
      require(role>=0,"贴图角色没有可用的安卓着色器绑定");
      target="ps-t"+std::to_string(20+role);
     }else if(target=="this"){require(route.thisBinding!=~0u,"this 缺少唯一的采样纹理");}
@@ -2994,25 +3033,54 @@ struct TextureImport {
     if(!binding.resource.empty()){
      const auto at=std::find_if(parsed.textures.begin(),parsed.textures.end(),[&](const auto& entry){return entry.resource==binding.resource;});
      require(at!=parsed.textures.end(),"转换包缺少贴图 "+binding.resource);
-     resource=image(at->file,at->width,at->height,binding.role=="lightmap"||binding.role=="normal");
-     if(binding.role=="ramp"){program.linearAlternative[resource]=image(at->file,at->width,at->height,true);}
+     resource=image(at->file,at->width,at->height,roleName=="lightmap"||roleName=="normal");
+     if(roleName=="ramp"){program.linearAlternative[resource]=image(at->file,at->width,at->height,true);}
+     usedImages.insert(resource);
     }
     if(!binding.condition.empty()){body+="if "+binding.condition+"\n";}
     body+=target+" = "+resource+"\n";
     if(!binding.condition.empty()){body+="endif\n";}
    }
+   std::string check=constants+"[TextureOverrideTrial]\nhash = 10000000\n"+body;
+   for(const auto& imageName:usedImages){check+="["+imageName+"]\n";}
+   migoto::Engine checker;checker.load({{"",check}});
+   require(!checker.diag.count(migoto::Diagnostic::Warning)&&!checker.diag.count(migoto::Diagnostic::Error)&&
+           !checker.diag.count(migoto::Diagnostic::Limitation),"INI 贴图命令或条件无法执行");
    appendTextureRule(program,std::move(route),body);
+  };
+  const auto& descriptors=doc.at("diag").at("rules").array;
+  for(const auto& rule:rules){
+   if(rule.textures.empty())continue;
+   if(!rule.draws.empty()){
+    skipped.push_back(rule.section+"：纯贴图段含几何绘制");continue;
+   }
+   if(rule.gpu.empty()&&rule.kind=="hash-unknown"&&!rule.pcHasIb&&!rule.pcTextures.empty()&&
+      std::all_of(rule.textures.begin(),rule.textures.end(),[](const auto& binding){return binding.slot=="this";})){
+    for(const auto& use:rule.pcTextures){
+     importRule(rule.section+" / "+use.component+" "+use.role,[&]{append(rule,pcTextureRoute(use,android),use.role);});
+    }
+    continue;
+   }
+   importRule(rule.section,[&]{
+    const auto entry=std::find_if(descriptors.begin(),descriptors.end(),[&](const auto& source){return texdiag::str(source,"section")==rule.section;});
+    require(entry!=descriptors.end(),"纯贴图绘制规则缺失");
+    append(rule,textureRoute(*entry,rule.kind=="glider-owner"),{});
+   });
   }
  }
  void uiImage(const Json& doc){
   require(jstr(doc,"format",64)=="gibox-profile-images"&&juint(doc,"version",1,1)==1,"头像和名片格式无效");
   for(const auto* role:profileRoles){
    const auto& row=doc.at(role);if(row.type==Json::Null)continue;
-   const std::string path=std::string("images/")+role+".rgba";
-   require(jstr(row,"file",64)==path,"头像或名片路径无效");
-   auto route=textureRoute(row.at("vulkan"),true);
-   auto ref=image(path,juint(row,"width",1,2048),juint(row,"height",1,2048),jbool(row,"linear",false),std::strcmp(role,"avatar")==0);
-   appendTextureRule(program,std::move(route),"this = "+ref+"\n");
+   importRule(role,[&]{
+    const std::string path=std::string("images/")+role+".rgba";
+    require(jstr(row,"file",64)==path,"头像或名片路径无效");
+    auto route=textureRoute(row.at("vulkan"),true);
+    const bool avatar=std::strcmp(role,"avatar")==0;
+    route.ui=avatar?vkcap::AvatarTexture:vkcap::NamecardTexture;
+    auto ref=image(path,juint(row,"width",1,2048),juint(row,"height",1,2048),jbool(row,"linear",false),avatar);
+    appendTextureRule(program,std::move(route),"this = "+ref+"\n");
+   });
   }
  }
  void loading(const Json& doc){
@@ -3022,6 +3090,7 @@ struct TextureImport {
   require(!initiallyHidden||(hide.type==Json::Array&&!hide.array.empty()),"隐藏加载提示需要单独的已验证绘制规则");
   const auto& vk=doc.at("vulkan");
   auto route=textureRoute(vk,true);
+  route.ui=vkcap::LoadingTexture;
   const auto& ratio=vk.at("aspect");
   require(ratio.type==Json::Number&&ratio.number>=.25&&ratio.number<=4,"加载背景比例无效");
   const float aspect=float(ratio.number);
@@ -3254,7 +3323,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
  std::set<std::string> visited;
  pcdb::Db pc;
  pcdb::DeviceMap android,learned;learned.base=&android;
- bool readMaps=false;
+ bool readPc=false,readDevice=false;
  for(const auto& name:selected){
   if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos||!visited.insert(name).second)continue;
   const auto dir=shared+"/models/"+name;
@@ -3265,11 +3334,24 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    const auto doc=JsonParser(text(dir+"/"+manifest)).parse();
    TextureImport in(shared,name,dir,manifest,doc,unsigned(catalog.images.size()));
    if(std::strcmp(manifest,"texture.json")==0){
-    if(!readMaps&&std::any_of(doc.at("diag").at("rules").array.begin(),doc.at("diag").at("rules").array.end(),
+    if(std::any_of(doc.at("diag").at("rules").array.begin(),doc.at("diag").at("rules").array.end(),
        [](const auto& row){return !row.at("textures").array.empty()&&texdiag::str(row,"kind")=="hash-unknown"&&texdiag::str(row,"matchVulkan").empty();})){
-     readMaps=true;
-     try{pc=pcdb::parse(text(shared+"/pc-hashes.json"));}catch(const std::exception&){}
-     if(!pc.empty()){
+     if(!readPc){
+      readPc=true;
+      try{pc=pcdb::parse(text(shared+"/pc-hashes.json"));}catch(const std::exception&){}
+     }
+     const auto& rows=doc.at("diag").at("rules").array;
+     const bool needsDeviceLayout=!readDevice&&std::any_of(rows.begin(),rows.end(),[&](const auto& row){
+      if(texdiag::str(row,"kind")!="hash-unknown"||!texdiag::str(row,"matchVulkan").empty())return false;
+      const auto uses=pc.byTexture.find(pcdb::lower(texdiag::str(row,"hash")));
+      if(uses==pc.byTexture.end())return false;
+      return std::any_of(uses->second.begin(),uses->second.end(),[&](const auto& use){
+       const auto& part=pc.comps[use.component];
+       return !part.ib.empty()&&!part.indexes.empty()&&part.counts.size()!=part.indexes.size();
+      });
+     });
+     if(needsDeviceLayout){
+      readDevice=true;
       auto readMap=[&](const char* name,size_t limit){
        const auto bytes=read(shared+"/"+name,limit);
        return pcdb::parseMap(std::string(bytes.begin(),bytes.end()));
@@ -3282,6 +3364,10 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    }
    else if(std::strcmp(manifest,"profile.json")==0){in.uiImage(doc);}
    else{in.loading(doc);}
+   const auto partiallyRegistered=!in.program.rules.empty()&&!in.pending.empty();
+   for(const auto& reason:in.skipped){
+    notes.push_back(name+" / "+reason+(partiallyRegistered?"，该规则保留原版":"，由原兼容路径处理"));
+   }
    require(!in.program.rules.empty()&&!in.pending.empty(),"没有可用的 Vulkan 贴图规则");
    for(const auto& image:in.pending){
     std::error_code ec;
@@ -3315,7 +3401,8 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    catalog.images.insert(catalog.images.end(),in.pending.begin(),in.pending.end());
    in.program.resourceVersion=nextResourceVersion.fetch_add(1,std::memory_order_relaxed);
    catalog.renderMods.push_back(name);catalog.textures.push_back(std::move(in.program));
-   notes.push_back(name+"：已登记 "+std::to_string(catalog.textures.back().rules.size())+" 条 Vulkan 贴图规则");
+   notes.push_back(name+"：已登记 "+std::to_string(catalog.textures.back().rules.size())+" 条 Vulkan 贴图规则"+
+                   (in.skipped.empty()?"":"，部分规则保持原版，关闭本包的 Unity 替换"));
   }catch(const std::exception& e){notes.push_back(name+"："+e.what()+"，使用原兼容路径");}
  }
  return notes;

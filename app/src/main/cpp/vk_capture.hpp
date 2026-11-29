@@ -144,6 +144,7 @@ struct RenderDraw {
  std::vector<IndexIdentity> indices{};
 };
 struct ResourceRule {IniSkinRule draw;std::vector<ResourceMatch> all;};
+enum UiTexture : unsigned {AvatarTexture=1,NamecardTexture=2,LoadingTexture=4};
 using Profiles=std::set<unsigned>;
 struct Registration {
  std::vector<std::string> skinMods,renderMods;
@@ -221,7 +222,7 @@ inline int paimonTintPart(uint32_t hash,uint64_t uploadBytes,uint32_t first,uint
 }
 // SPIR-V OpName and OpDecorate suffice for this deliberately narrow prototype. A shader stripped of names,
 // using decoration groups or containing an unexpected binding does not prove this target.
-inline std::optional<uint32_t> namedTextureBinding(const uint32_t* code,size_t words,std::initializer_list<const char*> names){
+inline std::optional<ResourceSlot> namedTextureSlot(const uint32_t* code,size_t words,std::initializer_list<const char*> names){
  if(!code||words<5||words>(1u<<18)||code[0]!=0x07230203u)return std::nullopt;
  uint32_t id=0;
  for(size_t i=5;i<words;){size_t n=code[i]>>16;if(!n||n>words-i)return std::nullopt;
@@ -234,20 +235,25 @@ inline std::optional<uint32_t> namedTextureBinding(const uint32_t* code,size_t w
   }
   i+=n;}
  if(!id)return std::nullopt;
- bool set=false;std::optional<uint32_t> binding;
+ std::optional<uint32_t> set,binding;
  for(size_t i=5;i<words;){size_t n=code[i]>>16;
   if((code[i]&0xffff)==71&&n==4&&code[i+1]==id){
-   if(code[i+2]==34){if(code[i+3])return std::nullopt;set=true;}
+   if(code[i+2]==34){if(set&&*set!=code[i+3])return std::nullopt;set=code[i+3];}
    if(code[i+2]==33){if(binding&&*binding!=code[i+3])return std::nullopt;binding=code[i+3];}}
   i+=n;}
- return set?binding:std::nullopt;
+ if(!set||!binding||*set>=8)return {};
+ return ResourceSlot{ResourceKind::Texture,*set,*binding};
 }
-inline bool mainTextureBinding(const uint32_t* code,size_t words){return namedTextureBinding(code,words,{"_MainTex"})==0u;}
-inline std::array<unsigned,4> materialTextureBindings(const uint32_t* code,size_t words){
- return {namedTextureBinding(code,words,{"_MainTex"}).value_or(~0u),
-         namedTextureBinding(code,words,{"_LightMapTex","_LightMap","_LightmapTex","_Lightmap"}).value_or(~0u),
-         namedTextureBinding(code,words,{"_BumpMap","_NormalMap","_BaseNormalMap","_NormalTex"}).value_or(~0u),
-         namedTextureBinding(code,words,{"_ShadowRamp","_ShadowRampTex","_RampTex"}).value_or(~0u)};
+inline bool mainTextureBinding(const uint32_t* code,size_t words){
+ const auto slot=namedTextureSlot(code,words,{"_MainTex"});
+ return slot&&slot->set==0&&slot->binding==0;
+}
+using MaterialTextureSlots=std::array<std::optional<ResourceSlot>,4>;
+inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t words){
+ return {namedTextureSlot(code,words,{"_MainTex"}),
+         namedTextureSlot(code,words,{"_LightMapTex","_LightMap","_LightmapTex","_Lightmap"}),
+         namedTextureSlot(code,words,{"_BumpMap","_NormalMap","_BaseNormalMap","_NormalTex"}),
+         namedTextureSlot(code,words,{"_ShadowRamp","_ShadowRampTex","_RampTex"})};
 }
 
 // The buffers, memory bindings and host mappings needed to find index data in CPU memory: a staging buffer copied
@@ -444,6 +450,7 @@ public:
  mutable std::shared_mutex registryMutex;
  std::shared_ptr<const Profiles> activeRenderMods=std::make_shared<const Profiles>();
  std::deque<std::atomic<uint64_t>> renderDraws;
+ std::deque<std::atomic<unsigned>> renderedUi;
  std::atomic<int> renderLoadingFit{0};
  bool inspectResources=false; // existing hash collection mode, set before installing the loader hooks
  std::atomic<bool> skinLogic{false};
@@ -622,12 +629,12 @@ public:
  void publishRegistration(Registration next,const std::vector<uint32_t>& hashes){
   std::lock_guard<std::mutex> l(m);
   static_cast<Registration&>(*this)=std::move(next);
-  renderDraws.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
+  renderDraws.clear();renderedUi.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
   resizeProfileStats();
   replaceDrawHashes(hashes);
  }
  void resizeProfileStats(){
-  while(renderDraws.size()<renderMods.size()){renderDraws.emplace_back(0);}
+  while(renderDraws.size()<renderMods.size()){renderDraws.emplace_back(0);renderedUi.emplace_back(0);}
   while(profileDraws.size()<skinMods.size()){
    profileDraws.emplace_back(0);skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
    for(auto& time:skinTimes.back()){time.store(0,std::memory_order_relaxed);}

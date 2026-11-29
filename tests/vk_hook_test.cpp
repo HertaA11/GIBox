@@ -238,7 +238,7 @@ static void tintTrial(){
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,14,23,101,200,201})&&dispatches==2);
  // A pass can sample the lightmap alone. Use its named slot and preserve the other game sampler and the next draw.
- state.set=original;dev.pipelines[p]=layout;dev.textureSlots[p]={~0u,1,~0u,~0u};profile.iniDraws[0][0].images={0,1,~0u};
+ state.set=original;dev.pipelines[p]=layout;dev.textureSlots[p][1]=ms::vkcap::ResourceSlot{ResourceKind::Texture,0,1};profile.iniDraws[0][0].images={0,1,~0u};
  tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t copies,const VkCopyDescriptorSet*){
   assert(n==2&&!copies&&writes[0].dstSet==fake<VkDescriptorSet>(34));
   assert(writes[0].pImageInfo->imageView==fake<VkImageView>(6)&&writes[0].pImageInfo->sampler==fake<VkSampler>(8));
@@ -397,11 +397,15 @@ static void ordinaryTextureTrial(){
  program.defaults["$enabled"]=1;program.vars["$enabled"]={0,1};
  program.persistFile="texture-trial";
  program.images["resourcecolor"].push_back({0,0,0});
- TextureRoute sampled;sampled.thisSet=1;sampled.thisBinding=3;sampled.vertices=6;
+ TextureRoute sampled;sampled.thisSet=1;sampled.thisBinding=3;sampled.vertices=6;sampled.ui=AvatarTexture;
  sampled.terms={{{ResourceKind::Texture,1,3},hash},{{ResourceKind::Shader,0,16},shader}};
  ms::vkhook::appendTextureRule(program,sampled,"if $enabled\nthis = ResourceColor\nendif\n");
+ TextureRoute card=sampled;card.vertices=8;card.ui=NamecardTexture;
+ ms::vkhook::appendTextureRule(program,card,"this = ResourceColor\n");
  TextureRoute indexed=sampled;indexed.vertices=-1;indexed.ib=paimonBodyHash;indexed.first=0;indexed.count=26226;
- ms::vkhook::appendTextureRule(program,indexed,"this = ResourceColor\n");
+ indexed.thisBinding=~0u;indexed.terms.clear();indexed.total=30612;indexed.ui=0;
+ dev.textureSlots[ui][0]=ResourceSlot{ResourceKind::Texture,1,3};
+ ms::vkhook::appendTextureRule(program,indexed,"ps-t20 = ResourceColor\n");
  texturePrograms={std::move(program)};explicitTexturePrograms={0};textureIBPrograms[paimonBodyHash]={0};
  tracker.setSkinChoices({});tracker.setRenderReplacement(true,{"texture-trial"},"original");
  assert(tracker.ownsRenderMod("texture-trial"));
@@ -420,6 +424,10 @@ static void ordinaryTextureTrial(){
  tintOnCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,ui);
  calls.clear();resourceOnCmdDraw(command,6,1,0,0);
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),6,gpuHandle(original)}));
+ assert(tracker.renderedUi[0].load()==AvatarTexture);
+ calls.clear();resourceOnCmdDraw(command,8,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),8,gpuHandle(original)}));
+ assert(tracker.renderedUi[0].load()==(AvatarTexture|NamecardTexture));
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  tintOnCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,other);
  resourceOnCmdDraw(command,6,1,0,0);assert((calls==std::vector<uintptr_t>{12,6}));
@@ -507,6 +515,55 @@ static void registryReloadTrial(){
  assert(std::atomic_load(&tracker.activeRenderMods)->empty()&&sharedImages.empty());
  std::filesystem::remove_all(shared);
  std::cout<<"Vulkan live registry: PASS (preexisting uploads, more than 64 rules and mods, refusable handoff, reconvert and delete)\n";
+}
+static void partialTextureTrial(){
+ using namespace ms;
+ auto temp=(std::filesystem::temp_directory_path()/"gibox-textures-XXXXXX").string();
+ const auto* root=mkdtemp(temp.data());assert(root);
+ const std::string shared(root),name="Mixed",dir=shared+"/models/"+name,ui=shared+"/models/Profile",loading=shared+"/models/Loading";
+ std::filesystem::create_directories(dir+"/textures");std::filesystem::create_directories(ui+"/images");
+ std::filesystem::create_directories(loading+"/images");
+ write(dir+"/textures/0.rgba",std::string(16,'c'));write(dir+"/textures/1.rgba",std::string(16,'d'));
+ write(ui+"/images/avatar.rgba",std::string(16,'a'));
+ write(loading+"/images/0.rgba",std::string(16,'l'));
+ write(shared+"/pc-hashes.json",R"json({"format":"gibox-pc-hashes","version":1,"characters":[
+  {"name":"Example","avatar":10000107,"components":[
+   {"name":"Body","ib":"5b4cdc9c","indexes":[0,26226],"counts":[26226,4386],"textures":[[["Diffuse","12345678"]],[["LightMap","12345678"]]]},
+   {"name":"Face","counts":[6],"textures":[[["Diffuse","12345678"]]]}
+  ]}]})json");
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":1,"name":"Mixed","generation":"g1","character":{"id":10000107},
+  "variants":{},"textures":[{"resource":"color","file":"textures/0.rgba","width":2,"height":2},
+  {"resource":"unused","file":"textures/1.rgba","width":2,"height":2}],"diag":{"format":"gibox-texture-diag","version":1,"rules":[
+   {"section":"A broken binding","kind":"segment","hash":"5b4cdc9c","first":0,"textures":[
+    {"slot":"ps-t0","resource":"unused","role":"diffuse"},{"slot":"ps-t2","resource":"missing","role":"normal"}]},
+   {"section":"Color by PC texture","kind":"hash-unknown","hash":"12345678","textures":[{"slot":"this","resource":"color","role":"diffuse"}]},
+   {"section":"Unknown PC texture","kind":"hash-unknown","hash":"cafebeef","textures":[{"slot":"this","resource":"color","role":"diffuse"}]}
+  ]}})json");
+ write(ui+"/profile.json",R"json({"format":"gibox-profile-images","version":1,"generation":"g2",
+  "avatar":{"file":"images/avatar.rgba","width":2,"height":2,"vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6}},
+  "namecard":{"file":"images/namecard.rgba","width":2,"height":2}})json");
+ write(loading+"/loading.json",R"json({"format":"gibox-loading-images","version":1,"generation":"g3","images":[
+  {"file":"images/0.rgba","width":2,"height":2}],"vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6,"aspect":2}})json");
+ const std::vector<std::string> selected{name,"Profile","Loading"};
+ vkhook::stageVulkanRegistry(shared,selected,{});
+ unsigned restored=0;
+ const auto notes=vkhook::publishVulkanRegistry(true,false,selected,{},"original",[&](const auto& owners){
+  restored+=unsigned(owners.size());return owners==selected;
+ });
+ auto contains=[&](const auto& token){return std::any_of(notes.begin(),notes.end(),[&](const auto& row){return row.find(token)!=row.npos;});};
+ assert(restored==3&&T().ownsRenderMod(name)&&T().ownsRenderMod("Profile")&&T().ownsRenderMod("Loading"));
+ assert(contains("A broken binding：转换包缺少贴图 missing")&&contains("Face diffuse：PC 贴图对应的部件缺少原始 IB")&&
+        contains("Unknown PC texture")&&contains("namecard"));
+ assert(texturePrograms.size()==3&&texturePrograms[0].rules.size()==2&&texturePrograms[1].rules.size()==1&&sharedImages.size()==6);
+ assert(texturePrograms[1].rules[0].ui==vkcap::AvatarTexture&&texturePrograms[2].rules[0].ui==vkcap::LoadingTexture);
+ const auto& body=texturePrograms[0];
+ assert(body.rules[0].ib==ms::vkcap::paimonBodyHash&&body.rules[0].first==0&&body.rules[0].count==26226&&body.rules[0].total==30612);
+ assert(body.rules[1].first==26226&&body.rules[1].count==4386&&body.rules[1].total==30612);
+ assert(!sharedImages[0].linear&&sharedImages[1].linear&&sharedImages[2].circle&&body.ini.find("ps-t21")!=body.ini.npos);
+ vkhook::stageVulkanRegistry(shared,{},{});
+ vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
+ std::filesystem::remove_all(shared);
+ std::cout<<"Vulkan mixed texture packs: PASS (verified IB spans without an Android texture hash, independent rules, isolated UI roles and ownership)\n";
 }
 static void gpuLifetimeTrial(){
  const auto device=fake<VkDevice>(8001);
@@ -661,6 +718,7 @@ int main(){
  tintTrial();
  ordinaryTextureTrial();
  registryReloadTrial();
+ partialTextureTrial();
  gpuLifetimeTrial();
  earlySkinTrial();
  startupTextureBudgetTrial();
