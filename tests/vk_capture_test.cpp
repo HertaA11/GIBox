@@ -183,7 +183,7 @@ int main(){
   gpu.imageCreated(20,2,2,1,1,1,1,4,37);gpu.imageView(21,20,0,0);
   gpu.copiedImage(7,1,20,{24,3,0,0,2,2,true});
   gpu.shaderCreated(30,stagingBytes.data()+52,8);gpu.pipelineCreated(31,40,{{16,30}});gpu.pipelineCreated(32,40,{{32,30}});gpu.shaderDestroyed(30);
-  gpu.descriptorLayout(41,{{1,0}},{{0,1},{1,1},{2,2}});gpu.descriptorAllocated(42,43,41);gpu.descriptorLayoutDestroyed(41);
+  gpu.descriptorLayout(41,{{1,0}},{{0,1},{1,1},{2,2}});gpu.descriptorAllocated(42,43,41);gpu.descriptorAllocated(44,43,41);gpu.descriptorLayoutDestroyed(41);
   gpu.descriptorWrite(42,0,0,{ResourceKind::Texture,21});gpu.descriptorWrite(42,1,0,{ResourceKind::Constant,4,4,4});
   gpu.descriptorWrite(42,2,1,{ResourceKind::Storage,5,0,8});
   const uint64_t sets[]={42};const uint32_t offset=4,wrong=0;
@@ -193,6 +193,11 @@ int main(){
   bind(7,offset);bind(8,offset);assert(matched(7).slot==3&&!matched(8));
   auto identities=gpu.takeResourceSamples();assert(identities.size()==6);
   gpu.submitted(7);assert(matched(8).slot==3);
+  gpu.descriptorWrite(44,0,0,{ResourceKind::Texture,21});
+  gpu.descriptorCopy(44,0,0,42,0,0,1);assert(matched(8).slot==3);
+  gpu.descriptorCopy(99,1,0,42,1,0,1);assert(!matched(8)); // the earlier binding stays known
+  assert(gpu.boundResource(8,{ResourceKind::Texture,0,0})==texture);
+  gpu.descriptorWrite(42,1,0,{ResourceKind::Constant,4,4,4});
   gpu.imageCreated(22,2,2,1,1,1,1,4,37);gpu.imageView(23,22,0,0);
   const ImageCopy full{0,0,0,0,2,2,true},partial{0,0,0,0,1,1,false};
   gpu.copiedTexture(8,20,22,full,full);

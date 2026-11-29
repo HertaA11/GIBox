@@ -390,8 +390,17 @@ static void ordinaryTextureTrial(){
  tracker.shaderCreated(514,bytes.data()+16,4);tracker.shaderCreated(515,bytes.data(),4);
  tracker.pipelineCreated(gpuHandle(ui),gpuHandle(layout),{{16,514}});
  tracker.pipelineCreated(gpuHandle(other),gpuHandle(layout),{{16,515}});
- tracker.descriptorLayout(516,{},{{3,1}});tracker.descriptorAllocated(gpuHandle(original),517,516);
- tracker.descriptorWrite(gpuHandle(original),3,0,{ResourceKind::Texture,gpuHandle(gameView)});
+ const auto copiedFrom=fake<VkDescriptorSet>(525);
+ tracker.descriptorLayout(516,{},{{3,1},{5,1}});tracker.descriptorAllocated(gpuHandle(original),517,516);
+ tracker.descriptorAllocated(gpuHandle(copiedFrom),517,516);
+ tracker.descriptorWrite(gpuHandle(copiedFrom),3,0,{ResourceKind::Texture,gpuHandle(gameView)});
+ dev.sets.emplace(copiedFrom,set);set.written=0;
+ const VkCopyDescriptorSet descriptorCopies[]={
+  {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,3,0,original,3,0,1},
+  {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,5,0,original,5,0,1}};
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t,const VkWriteDescriptorSet*,uint32_t,const VkCopyDescriptorSet*){};
+ tintOnUpdateDescriptorSets(device,0,nullptr,2,descriptorCopies);
+ assert(set.written==((1u<<3)|(1u<<5)));
  TextureProgram program;
  program.ini="[Constants]\nglobal persist $enabled = 1\n[ResourceColor]\n";
  program.defaults["$enabled"]=1;program.vars["$enabled"]={0,1};
@@ -448,14 +457,21 @@ static void ordinaryTextureTrial(){
  auto& direct=texturePrograms[0];direct.rules.clear();direct.original.emplace();auto& ini=*direct.original;
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
- ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"}};
- const std::string source="[ResourceColor]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
+ ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
+ direct.images["resourcebody"].push_back({1,1,1});
+ const std::string source="[ResourceColor]\n[ResourceBody]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
   "[TextureOverrideRaw]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nrun = CommandListReplace\n"
   "[TextureOverrideIndex]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_first_index = 26226\n"+sampledSlot+" = ResourceColor\n"
-  "[TextureOverrideVertex]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 12\n"+sampledSlot+" = ResourceColor\n"
+  "[TextureOverrideVertex]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 12\n"
+  "Resource\\GIMI\\Diffuse = ref ResourceColor\nrun = CommandList\\GIMI\\SetTextures\n"
+  "[TextureOverrideUnmappedSlot]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 14\n"
+  "Resource\\GIMI\\Diffuse = ref ResourceBody\nrun = CommandList\\GIMI\\SetTextures\nps-t5 = ResourceBody\n"
+  "[TextureOverrideFace]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 14\nthis = ResourceColor\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
+ addGimiTextureApi(ini.files);
+ dev.textureSlots[other][0]=ResourceSlot{ResourceKind::Texture,1,3};
  TextureRoute eye;eye.vertices=15;
  ini.overrides.push_back({0x12345678,"TextureOverrideEye",eye,{ResourceKind::Texture},hash});
  TextureRoute shaderRoute;shaderRoute.vertices=6;shaderRoute.terms={{{ResourceKind::Shader,0,16},shader}};
@@ -471,6 +487,8 @@ static void ordinaryTextureTrial(){
  const Copy upload{0,0,bytes.size()};tracker.copied(511,522,&upload,1);tracker.bindVertex(cmd,0,522,0);
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),12,gpuHandle(original)}));
+ calls.clear();resourceOnCmdDraw(command,14,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),14,gpuHandle(original)}));
  calls.clear();onCmdDrawIndexed(command,26226,1,0,0,0);onCmdDrawIndexed(command,4386,1,26226,0,0);
  assert((calls==std::vector<uintptr_t>{26226,gpuHandle(clone),4386,gpuHandle(original)}));
  assert(tracker.renderedOriginalIni[0].load());
@@ -620,6 +638,15 @@ static void partialTextureTrial(){
  assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
  assert(texturePrograms.size()==1&&texturePrograms[0].rules.empty()&&texturePrograms[0].original&&
         texturePrograms[0].original->overrides.size()==1&&texturePrograms[0].original->overrides[0].textureHash==0x12345678u&&T().ownsRenderMod(name));
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":2,"name":"Mixed","generation":"g5","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
+  "diag":{"format":"gibox-texture-diag","version":1,"rules":[{"section":"TextureOverrideFace","kind":"hash-unknown","hash":"98765432",
+  "textures":[{"slot":"this","resource":"resourcecolor","role":"diffuse"}]}]}})json");
+ write(dir+"/source.ini","[TextureOverrideFace]\nhash = 98765432\nthis = ResourceColor\n[ResourceColor]\nfilename = Face.dds\n");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ auto directNotes=vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;});
+ assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
+        std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
  std::filesystem::remove_all(shared);

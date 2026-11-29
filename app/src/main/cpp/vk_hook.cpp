@@ -331,6 +331,30 @@ struct TextureProgram {
  bool loading=false;
  std::optional<Original> original;
 };
+constexpr std::array<const char*,3> gimiTextures{"Diffuse","LightMap","NormalMap"};
+std::string gimiTextureSlot(size_t role){return "ps-t"+std::to_string(512+role);}
+bool gimiTextureSlot(const std::string& slot){return slot=="ps-t512"||slot=="ps-t513"||slot=="ps-t514";}
+void addGimiTextureApi(std::vector<migoto::IniFile>& files){
+ const auto referencesApi=std::any_of(files.begin(),files.end(),[](const auto& f){
+  return migoto::lower(f.text).find("commandlist\\gimi\\settexture")!=std::string::npos;
+ });
+ if(!referencesApi)return;
+ migoto::IniSet entries;
+ for(const auto& file:files){entries.add(file);}
+ std::string api="namespace = GIMI\n";
+ for(const auto* name:gimiTextures){
+  if(!entries.find(std::string("Resource\\GIMI\\")+name)){api+="[Resource"+std::string(name)+"]\n";}
+ }
+ for(const auto* list:{"SetTexture","SetTextures"}){
+  if(entries.find(std::string("CommandList\\GIMI\\")+list))continue;
+  api+="[CommandList"+std::string(list)+"]\n";
+  for(size_t i=0;i<gimiTextures.size();i++){
+   auto resource="Resource"+std::string(gimiTextures[i]);
+   api+=gimiTextureSlot(i)+" = ref unless_null "+resource+"\n"+resource+" = null\n";
+  }
+ }
+ files.push_back({"GIBox-GIMI.ini",std::move(api)});
+}
 using UploadPixels=std::vector<std::pair<std::shared_ptr<ms::Texture>,bool>>;
 constexpr uint64_t maxResidentSkinTextures=192ull<<20,skinTextureBatch=16ull<<20,gpuBudget=256ull<<20;
 struct TextureUpload {
@@ -1739,7 +1763,11 @@ void tintOnUpdateDescriptorSets(VkDevice d,uint32_t n,const VkWriteDescriptorSet
     T().descriptorWrite(set,write.dstBinding,write.dstArrayElement+j,r);
    }
   }
-  for(uint32_t i=0;copies&&i<nc;i++)T().descriptorUnknown(gpuHandle(copies[i].dstSet));
+  for(uint32_t i=0;copies&&i<nc;i++){
+   const auto& c=copies[i];
+   if(c.pNext){T().descriptorUnknown(gpuHandle(c.dstSet));}
+   else{T().descriptorCopy(gpuHandle(c.srcSet),c.srcBinding,c.srcArrayElement,gpuHandle(c.dstSet),c.dstBinding,c.dstArrayElement,c.descriptorCount);}
+  }
  }
  tintObserve([&](auto& s){auto& dev=s.devices[d];for(uint32_t i=0;p&&i<n;i++){
   const auto& w=p[i];auto it=dev.sets.find(w.dstSet);
@@ -1757,8 +1785,30 @@ void tintOnUpdateDescriptorSets(VkDevice d,uint32_t n,const VkWriteDescriptorSet
   else if(type!=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER&&w.pBufferInfo){set.buffers[w.dstBinding]=*w.pBufferInfo;}
   else{set.written=0;continue;}
   set.written|=1u<<w.dstBinding;
- }for(uint32_t i=0;copies&&i<nc;i++){auto it=dev.sets.find(copies[i].dstSet);if(it!=dev.sets.end()){it->second.written=0;it->second.cache={};it->second.textureCache.clear();}
-   auto a=dev.skin.sets.find(copies[i].dstSet);if(a!=dev.skin.sets.end())a->second.bits=0;}});
+ }for(uint32_t i=0;copies&&i<nc;i++){
+   const auto& c=copies[i];auto it=dev.sets.find(c.dstSet);
+   if(it!=dev.sets.end()){
+    auto& dst=it->second;dst.cache={};dst.textureCache.clear();
+    const auto src=dev.sets.find(c.srcSet);
+    const bool single=!c.pNext&&c.descriptorCount==1&&!c.srcArrayElement&&!c.dstArrayElement&&
+                      c.srcBinding<tintBindings&&c.dstBinding<tintBindings;
+    if(!single){dst.written=0;continue;}
+    const bool known=src!=dev.sets.end()&&(src->second.written&(1u<<c.srcBinding));
+    dst.written&=~(1u<<c.dstBinding);
+    if(known&&(writtenMask(dst)&(1u<<c.dstBinding))){
+     const auto type=[](const TintSet& set,unsigned slot){
+      return set.mixed?set.mixed->bindings[slot].first:VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+     };
+     const auto kind=type(dst,c.dstBinding);
+     if(type(src->second,c.srcBinding)==kind){
+      if(kind==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER){dst.images[c.dstBinding]=src->second.images[c.srcBinding];}
+      else{dst.buffers[c.dstBinding]=src->second.buffers[c.srcBinding];}
+      dst.written|=1u<<c.dstBinding;
+     }
+    }
+   }
+   auto a=dev.skin.sets.find(c.dstSet);if(a!=dev.skin.sets.end())a->second.bits=0;
+  }});
 }
 void tintTemplateWrite(PFN_vkUpdateDescriptorSetWithTemplate fn,VkDevice d,VkDescriptorSet set,VkDescriptorUpdateTemplate t,const void* p){
  fn(d,set,t,p);if(T().gpuEnabled())T().descriptorUnknown(gpuHandle(set));
@@ -2409,7 +2459,7 @@ struct TextureDraw {
 using TextureTargets=std::map<std::string,std::pair<unsigned,unsigned>>;
 std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,
         TintDevice& device,unsigned profile,const std::array<TintSet*,8>& sets,TextureTargets& targets,
-        const std::vector<ms::vkcap::ResourceMatch>& resources){
+        const std::vector<ms::vkcap::ResourceMatch>& resources,const ms::vkcap::MaterialTextureSlots* material){
  const auto& program=texturePrograms[profile];
  const auto& original=*program.original;
  migoto::DrawInfo observed;observed.live=true;
@@ -2423,7 +2473,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  };
  std::vector<const TextureProgram::Original::Override*> explicitMatches;
  for(const auto& rule:original.overrides){
-  if(rule.textureHash&&!textureHashBound(*rule.textureHash))continue;
+  if(rule.textureHash&&!textureHashBound(rule.hash)&&!textureHashBound(*rule.textureHash))continue;
   if(textureRouteStart(command,draw,rule.route)){explicitMatches.push_back(&rule);}
  }
  if(observed.shaderLists.empty()&&explicitMatches.empty()&&
@@ -2463,6 +2513,13 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
    }
   }
  }
+ if(material)for(size_t role=0;role<gimiTextures.size();role++){
+  const auto& slot=(*material)[role];
+  if(slot&&slot->set<sets.size()&&sets[slot->set]&&slot->binding<tintBindings&&
+     (imageMask(*sets[slot->set])&(1u<<slot->binding))){
+   targets.emplace(gimiTextureSlot(role),std::make_pair(slot->set,slot->binding));
+  }
+ }
  for(const auto& resource:resources){
   const auto& slot=resource.slot;
   if(slot.kind==ms::vkcap::ResourceKind::Vertex){add("vb"+std::to_string(slot.binding),resource.hash);continue;}
@@ -2488,7 +2545,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
    const auto& slot=resource.slot;
    if(slot.kind!=ResourceKind::Texture||slot.set>=sets.size()||slot.binding>=tintBindings||!sets[slot.set]||
       !(imageMask(*sets[slot.set])&(1u<<slot.binding)))continue;
-   if(rule.textureHash?resource.hash!=*rule.textureHash:!(slot==rule.primary))continue;
+   if(rule.textureHash?(resource.hash!=rule.hash&&resource.hash!=*rule.textureHash):!(slot==rule.primary))continue;
    textureSlots(slot.set,slot.binding,track);
   }
  }
@@ -2550,7 +2607,8 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
    std::optional<migoto::DrawResult> resultFromIni;
    if(program.original){
     if(!boundResources){boundResources=T().boundDrawResources(gpuHandle(command));}
-    resultFromIni=runOriginalTextureIni(command,draw,device,profile,sets,targets,*boundResources);
+    resultFromIni=runOriginalTextureIni(command,draw,device,profile,sets,targets,*boundResources,
+                                      roles==device.textureSlots.end()?nullptr:&roles->second);
    }
    const bool original=bool(resultFromIni);
    migoto::DrawInfo observed;observed.live=true;
@@ -2610,6 +2668,15 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
    for(const auto& [slot,ref]:selected.bindings){
     if(!original&&ref.kind!=migoto::Ref::Mod)continue;
     const auto target=targets.find(slot);
+    if(original&&gimiTextureSlot(slot)){
+     if(target==targets.end())continue;
+     if(std::any_of(selected.bindings.begin(),selected.bindings.end(),[&](const auto& entry){
+      if(gimiTextureSlot(entry.first))return false;
+      const auto other=targets.find(entry.first);
+      return other!=targets.end()&&other->second==target->second;
+     }))continue;
+    }
+    if(original&&target==targets.end()&&(slot.rfind("ps-t",0)==0||slot.rfind("vs-t",0)==0))continue;
     if(!original&&target==targets.end()&&(slot=="ps-t20"||slot=="ps-t21"||slot=="ps-t22"||slot=="ps-t23"))continue;
     if(target==targets.end())return;
     const auto [set,binding]=target->second;
@@ -2662,7 +2729,7 @@ TextureDraw planTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw&
      if(!samplers[set][binding])return;
     }
    }
-   if(waiting)return;
+   if(waiting&&!original)return;
    TextureDraw plan;plan.layout=layout;plan.profile=profile;plan.ui=ui;plan.originalIni=original;plan.firstImages=std::move(firstImages);
    for(unsigned i=0;i<sets.size();i++){
     if(std::none_of(replacements[i].begin(),replacements[i].end(),[](auto view){return bool(view);}))continue;
@@ -3342,6 +3409,7 @@ struct TextureImport {
      original.files.push_back({std::move(path),std::move(contents)});
     }
    }
+   addGimiTextureApi(original.files);
    migoto::Engine verifier;verifier.load(original.files,true);
    require(!verifier.diag.count(migoto::Diagnostic::Warning)&&!verifier.diag.count(migoto::Diagnostic::Error)&&
            !verifier.diag.count(migoto::Diagnostic::Limitation),"含当前 Vulkan 解释器不支持的段或指令");
@@ -3443,6 +3511,7 @@ struct TextureImport {
    }
   }
   const auto constants=program.ini;
+  originalIni(doc,parsed);
   auto rules=parsed.doc.rules;
   std::stable_sort(rules.begin(),rules.end(),[](const auto& a,const auto& b){return std::tie(a.priority,a.section)<std::tie(b.priority,b.section);});
   auto append=[&](const texdiag::Rule& rule,TextureRoute route,const std::string& semanticRole){
@@ -3493,8 +3562,13 @@ struct TextureImport {
    if(!rule.draws.empty()){
     skipped.push_back(rule.section+"：纯贴图段含几何绘制");continue;
    }
+   const bool textureTarget=std::all_of(rule.textures.begin(),rule.textures.end(),[](const auto& binding){return binding.slot=="this";});
+   if(rule.kind=="hash-unknown"&&program.original){
+    const auto hash=vkcap::drawHash(rule.hash);
+    if(hash&&program.original->hashes.count(*hash))continue;
+   }
    if(rule.gpu.empty()&&rule.kind=="hash-unknown"&&!rule.pcHasIb&&!rule.pcTextures.empty()&&
-      std::all_of(rule.textures.begin(),rule.textures.end(),[](const auto& binding){return binding.slot=="this";})){
+      textureTarget){
     for(const auto& use:rule.pcTextures){
      importRule(rule.section+" / "+use.component+" "+use.role,[&]{append(rule,pcTextureRoute(use,android),use.role);});
     }
@@ -3506,7 +3580,6 @@ struct TextureImport {
     append(rule,textureRoute(*entry,rule.kind=="glider-owner"),{});
    });
   }
-  originalIni(doc,parsed);
  }
  void uiImage(const Json& doc){
   require(jstr(doc,"format",64)=="gibox-profile-images"&&juint(doc,"version",1,1)==1,"头像和名片格式无效");
@@ -3774,7 +3847,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    const auto doc=JsonParser(text(dir+"/"+manifest)).parse();
    TextureImport in(shared,name,dir,manifest,doc,unsigned(catalog.images.size()));
    if(std::strcmp(manifest,"texture.json")==0){
-    if(std::any_of(doc.at("diag").at("rules").array.begin(),doc.at("diag").at("rules").array.end(),
+    if(doc.at("gpuIni").type==Json::Null&&std::any_of(doc.at("diag").at("rules").array.begin(),doc.at("diag").at("rules").array.end(),
        [](const auto& row){return !row.at("textures").array.empty()&&texdiag::str(row,"kind")=="hash-unknown"&&texdiag::str(row,"matchVulkan").empty();})){
      if(!readPc){
       readPc=true;

@@ -873,6 +873,32 @@ public:
   else{auto b=buffers.find(resource.handle);if(b!=buffers.end())resource.generation=b->second.generation;}
   if(resource.generation&&(d->second.slots.size()<256||d->second.slots.count(key)))d->second.slots[key]=resource;else d->second.slots.erase(key);}
  void descriptorUnknown(uint64_t handle){std::lock_guard<std::mutex> l(m);auto d=descriptors.find(handle);if(d!=descriptors.end())d->second.slots.clear();}
+ void descriptorCopy(uint64_t source,unsigned srcBinding,unsigned srcElement,
+                     uint64_t destination,unsigned dstBinding,unsigned dstElement,unsigned count){
+  std::lock_guard<std::mutex> l(m);
+  auto dst=descriptors.find(destination);
+  if(dst==descriptors.end())return;
+  auto fits=[&](const DescriptorSet& set,unsigned binding,unsigned start){
+   if(!set.layout)return false;
+   const auto found=set.layout->counts.find(binding);
+   return found!=set.layout->counts.end()&&start<=found->second&&count<=found->second-start;
+  };
+  if(!count||count>256||!fits(dst->second,dstBinding,dstElement)){
+   dst->second.slots.clear();return; // a copy across consecutive bindings is not represented by one slot range
+  }
+  const auto src=descriptors.find(source);
+  const bool known=src!=descriptors.end()&&fits(src->second,srcBinding,srcElement);
+  std::vector<std::optional<ResourceBinding>> values(count);
+  if(known)for(unsigned j=0;j<count;j++){
+   const auto v=src->second.slots.find({srcBinding,srcElement+j});
+   if(v!=src->second.slots.end()){values[j]=v->second;}
+  }
+  for(unsigned j=0;j<count;j++){
+   const auto key=std::make_pair(dstBinding,dstElement+j);
+   if(values[j]){dst->second.slots.insert_or_assign(key,*values[j]);}
+   else{dst->second.slots.erase(key);}
+  }
+ }
  void bindDescriptors(uintptr_t command,bool compute,uint64_t layout,unsigned first,const uint64_t* sets,unsigned count,const uint32_t* offsets,unsigned offsetCount){
   std::lock_guard<std::mutex> l(m);auto& c=commands[command];auto& b=compute?c.compute:c.graphics;
   if(b.layout!=layout){b.sets={};b.layout=layout;}
