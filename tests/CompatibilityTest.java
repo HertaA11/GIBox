@@ -223,6 +223,22 @@ public final class CompatibilityTest {
         ok("source.ini".equals(nativePack.get("gpuIni"))&&new String(Files.readAllBytes(new File(rawOut,"source.ini").toPath()),StandardCharsets.UTF_8).equals(rawIni)&&
             new File(rawOut,"textures/0.rgba").length()==16&&new File(rawOut,"textures/0.mips").length()==4&&
             new File(rawOut,"textures/0.blocks").length()==16,"keep the original resource program and both DDS upload encodings");
+        String main="[Include]\ninclude = helper/Paint.ini\n[TextureOverrideEyes]\nhash = 12345678\n"
+            +"match_vulkan = texture:87654321\nrun = CommandList\\PaintLib\\Apply\n";
+        GimiPatternsTest.put(rawMod,"Citlali.ini",main);
+        String helper="namespace = PaintLib\n[CommandListApply]\nthis = ref ResourcePaint\n[ResourcePaint]\nfilename = ../Pigment.dds\n";
+        Files.createDirectories(new File(rawMod,"helper").toPath());
+        GimiPatternsTest.put(rawMod,"helper/Paint.ini",helper);
+        File oldManifest=new File(rawOut,TextureMod.FILE);
+        nativePack.put("version",1);
+        Files.write(oldManifest.toPath(),Json.write(nativePack).getBytes(StandardCharsets.UTF_8));
+        File upgraded=new File(base,"native-upgraded");
+        Importer.Mod oldPack=new Importer.Mod();oldPack.model=rawOut;oldPack.source=rawMod;
+        ok(TextureMod.upgrade(oldPack,upgraded,packedDecoder,new StringBuilder())!=null,"upgrade the old texture package from its retained files");
+        Map<String,Object> upgradedManifest=Json.obj(Json.read(new File(upgraded,TextureMod.FILE),4L<<20),"upgraded texture");
+        ok(ModelManifest.readTextureMod(rawOut).version==1&&ModelManifest.readTextureMod(upgraded).version==TextureMod.VERSION&&
+            upgradedManifest.containsKey("gpuIncludes")&&new String(Files.readAllBytes(new File(upgraded,"source-1.ini").toPath()),StandardCharsets.UTF_8).equals(helper)&&
+            String.valueOf(upgradedManifest.get("textures")).contains("resource\\paintlib\\paint"),"stage the namespace and original resource without replacing the old package");
         // NPC and monster mods retain the scene classification, including meshes with only Vulkan draw rules.
         File sceneOut=new File(base,"texture-scene-out");StringBuilder sl=new StringBuilder();
         ModelConverter.convert(texVar,null,sceneOut,Characters.SCENE,new ModelConverter.Options().variants(true).textureMods(true),DECODE,sl);

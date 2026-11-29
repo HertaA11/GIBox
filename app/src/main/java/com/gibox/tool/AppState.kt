@@ -261,7 +261,10 @@ class AppState private constructor(private val context: Context) {
         refreshJob = scope.launch {
             startup.await()
             val controlRevision = revision
-            val snapshot = withContext(Dispatchers.IO) { readLibrary(pkg, canReadStorage) }
+            val snapshot = withContext(Dispatchers.IO) {
+                val prior = readLibrary(pkg, canReadStorage)
+                if (canReadStorage && upgradeTexturePacks(pkg, prior.mods)) readLibrary(pkg, true) else prior
+            }
             // A completed preference write already supplied a newer control snapshot.
             applyRefresh(snapshot, updateControl = revision == controlRevision)
         }
@@ -282,6 +285,41 @@ class AppState private constructor(private val context: Context) {
             .onFailure { AppLog.warning(pkg, LOGGER, "shared-mods-error ${it.message}") }
         return LibrarySnapshot(Importer.list(modsRoot, Control.models(pkg)), Labels.read(labelsFile),
             Control.status(pkg), Control.load(pkg))
+    }
+
+    private val checkedTexturePacks = mutableSetOf<String>()
+
+    private fun upgradeTexturePacks(pkg: String, mods: List<Importer.Mod>): Boolean {
+        val shared = sharedModels ?: return false
+        if (!synchronized(checkedTexturePacks) { checkedTexturePacks.add(pkg) }) return false
+        var updated = false
+        for (mod in mods) {
+            val model = mod.model ?: continue
+            if (!TextureMod.`is`(model)) continue
+            val log = StringBuilder()
+            try {
+                val manifest = ModelManifest.readTextureMod(model)
+                if (manifest.version == TextureMod.VERSION) continue
+                AppLog.info(pkg, LOGGER, "texture-pack-upgrade ${mod.name} v${manifest.version} → v${TextureMod.VERSION}")
+                val staging = java.nio.file.Files.createTempDirectory(model.parentFile!!.toPath(), ".texture-upgrade-").toFile()
+                try {
+                    val built = TextureMod.upgrade(mod, File(staging, mod.name), decoder, log) ?: continue
+                    val failed = shared.convert {
+                        val current = ModelManifest.readTextureMod(model)
+                        if (current.version != manifest.version || current.generation != manifest.generation) null
+                        else shared.publish(built)
+                    } ?: continue
+                    updated = true
+                    AppLog.info(pkg, LOGGER, "texture-pack-upgraded ${mod.name} v${TextureMod.VERSION}")
+                    for (reason in failed) AppLog.warning(pkg, LOGGER, "texture-pack-deploy ${mod.name}：$reason")
+                } finally { ModelConverter.remove(staging) }
+            } catch (e: Exception) {
+                AppLog.warning(pkg, LOGGER, "texture-pack-upgrade-error ${mod.name}：${e.message}")
+            } finally {
+                if (log.isNotEmpty()) AppLog.debug(pkg, "converter", "conversion-log\n" + log.toString().trim())
+            }
+        }
+        return updated
     }
 
     private fun applyRefresh(snapshot: LibrarySnapshot, updateControl: Boolean = true) {

@@ -86,6 +86,10 @@ public final class SharedMods {
         File source=new File(cache,n),dest=new File(new File(root(pkg),"models"),n);String generation=marker(source);if(payload(dest)&&generation.equals(marker(dest)))return;
         Files.createDirectories(root(pkg).toPath());File stage=Files.createTempDirectory(root(pkg).toPath(),".shared-deploy-").toFile();try{copy(source,stage,false);
             if(payload(dest)&&same(source,dest)){File[] files=dest.listFiles();if(files!=null)for(File f:files)if(runtime(f.getName())&&!f.getName().equals(MARK)&&!f.getName().endsWith(".tmp"))copy(f,new File(stage,f.getName()),false);}
+            else if(TextureMod.is(source)&&TextureMod.is(dest)){
+                File mapping=new File(dest,"texture-mapping.json");
+                if(mapping.isFile()&&ModelConverter.sameCharacter(source,dest))copy(mapping,new File(stage,mapping.getName()),false);
+            }
             replace(stage,dest,migration&&payload(dest)&&!same(source,dest));
         }finally{if(stage.exists())ModelConverter.remove(stage);}
     }

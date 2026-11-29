@@ -449,11 +449,15 @@ static void ordinaryTextureTrial(){
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"}};
- ini.ini="[ResourceColor]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
+ const std::string source="[ResourceColor]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
   "[TextureOverrideRaw]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nrun = CommandListReplace\n"
   "[TextureOverrideIndex]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_first_index = 26226\n"+sampledSlot+" = ResourceColor\n"
   "[TextureOverrideVertex]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 12\n"+sampledSlot+" = ResourceColor\n"
+  "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
+ ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
+ TextureRoute eye;eye.vertices=15;
+ ini.overrides.push_back({0x12345678,"TextureOverrideEye",eye,{ResourceKind::Texture},hash});
  TextureRoute shaderRoute;shaderRoute.vertices=6;shaderRoute.terms={{{ResourceKind::Shader,0,16},shader}};
  ini.shaders={{"ShaderOverrideExplicit",shaderRoute}};
  tracker.setRenderReplacement(true,{"texture-trial"},"original");
@@ -470,6 +474,16 @@ static void ordinaryTextureTrial(){
  calls.clear();onCmdDrawIndexed(command,26226,1,0,0,0);onCmdDrawIndexed(command,4386,1,26226,0,0);
  assert((calls==std::vector<uintptr_t>{26226,gpuHandle(clone),4386,gpuHandle(original)}));
  assert(tracker.renderedOriginalIni[0].load());
+ dev.upload.assets={{std::make_shared<SkinImageFile>(SkinImageFile{"/models/texture-trial","v2",0,"texture.json"}),
+                     {2,2,0,16},false,"textures/0.rgba"}};
+ dev.upload.imageKeys={imageKey(dev.upload.assets[0])};
+ auto& uploaded=dev.upload.images[0];
+ uploaded.format=VK_FORMAT_BC1_RGBA_SRGB_BLOCK;uploaded.mips=2;uploaded.payload=16;uploaded.submittedAt=textureNow();
+ calls.clear();resourceOnCmdDraw(command,15,1,0,0);resourceOnCmdDraw(command,15,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),15,gpuHandle(original),gpuHandle(clone),15,gpuHandle(original)}));
+ const auto events=tracker.takeTextureEvents();
+ assert(events.size()==1&&events[0].first=="vulkan-texture-first-bind"&&events[0].second.find("format=BC1_RGBA_SRGB_BLOCK mips=2 upload_bytes=16")!=std::string::npos&&
+        events[0].second.find("route=original-ini set=1 binding=3")!=std::string::npos&&events[0].second.find("match_to_bind_us=")!=std::string::npos);
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
 static void registryReloadTrial(){
@@ -595,16 +609,17 @@ static void partialTextureTrial(){
  assert(compressed&&compressed->storage==TextureStorage::BC1&&compressed->pixels==Bytes(16,uint8_t('b'))&&compressed->mips==2);
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
- write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":1,"name":"Mixed","generation":"g4","character":{"id":1},
-  "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":2,"name":"Mixed","generation":"g4","character":{"id":1},
+  "gpuIni":"source.ini","gpuIncludes":[{"file":"source-1.ini","path":"helper.ini"}],"variants":{},
+  "textures":[{"resource":"resource\\paintlib\\color","file":"textures/0.rgba","width":2,"height":2}],
   "diag":{"format":"gibox-texture-diag","version":1,"rules":[{"section":"TextureOverrideExact","kind":"hash-unknown","hash":"98765432",
   "textures":[{"slot":"this","resource":"resourcealias","role":"unknown"}]}]}})json");
- write(dir+"/source.ini","[TextureOverrideExact]\nhash = 98765432\nrun = CommandListExact\n[CommandListExact]\n"
-  "ResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n[ResourceAlias]\n[ResourceColor]\nfilename = Pigment.dds\n");
+ write(dir+"/source.ini","[TextureOverrideExact]\nhash = 98765432\nmatch_vulkan = texture:12345678\nrun = CommandList\\PaintLib\\Apply\n");
+ write(dir+"/source-1.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n[ResourceColor]\nfilename = Pigment.dds\n");
  vkhook::stageVulkanRegistry(shared,{name},{});
  assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
  assert(texturePrograms.size()==1&&texturePrograms[0].rules.empty()&&texturePrograms[0].original&&
-        texturePrograms[0].original->hashes.count(0x98765432u)&&T().ownsRenderMod(name));
+        texturePrograms[0].original->overrides.size()==1&&texturePrograms[0].original->overrides[0].textureHash==0x12345678u&&T().ownsRenderMod(name));
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
  std::filesystem::remove_all(shared);

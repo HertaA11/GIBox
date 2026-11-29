@@ -11,6 +11,7 @@ import java.util.regex.Pattern;
 final class ModConfig {
     private ModConfig() {}
     private static final Pattern INDEX = Pattern.compile("(?i)^ib\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
+    private static final Pattern OVERRIDE = Pattern.compile("(?im)^\\s*\\[(?:textureoverride|shaderoverride)");
     private static final Pattern VERTEX = Pattern.compile("(?i)^vb[0-9]+\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
     private static final Pattern DRAW = Pattern.compile("(?i)^(?:drawindexed\\s*=|run\\s*=\\s*commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?\\s*$).*");
     static List<File> inis(File dir) {
@@ -84,6 +85,9 @@ final class ModConfig {
         List<File> models = new ArrayList<>(); for (File f : files) if (geometry(f)) models.add(f);
         if (models.size() == 1) return models.get(0);
         if (models.size() > 1) throw new IllegalArgumentException("这个 MOD 有 " + models.size() + " 套 INI 方案，请先选择要用哪一套");
+        List<File> overrides = new ArrayList<>();
+        for (File f : files) if (OVERRIDE.matcher(source(f)).find()) overrides.add(f);
+        if (overrides.size() == 1) return overrides.get(0);
         if (files.size() == 1) return files.get(0); // Preserve a precise converter error for texture-only inputs.
         throw new IllegalArgumentException(files.isEmpty() ? "找不到 MOD 的 INI 文件"
             : "只有帮助或贴图配置，没有可确定的模型主 INI：" + files);

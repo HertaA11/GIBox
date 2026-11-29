@@ -353,7 +353,9 @@ struct ModTexture {
 };
 struct TextureMod {std::string name,generation;unsigned character=0;std::map<std::string,std::vector<int>> vars;std::map<std::string,int> defaults;std::vector<ModTexture> textures;Doc doc;};
 inline TextureMod parseMod(const std::string& text,const std::string& dir){Json j=JsonParser(text).parse();
- require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");require(num(j,"version",0)==1,"纯贴图 MOD 版本 "+std::to_string(num(j,"version",0))+" 不受支持");
+ require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");
+ const auto version=num(j,"version",0);
+ require(version==1||version==2,"纯贴图 MOD 版本 "+std::to_string(version)+" 不受支持");
  TextureMod m;m.name=str(j,"name");m.generation=str(j,"generation");require(!m.name.empty()&&!m.generation.empty(),"纯贴图 MOD 的名称或生成号无效");
  auto c=num(j.at("character"),"id",0);require(validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
  const auto& v=j.at("variants");require(v.type==Json::Object,"纯贴图 MOD 的款式无效");const auto& d=v.at("default");

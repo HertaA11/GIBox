@@ -180,7 +180,7 @@ int main(){
   gpu.created(4,16,0x10);gpu.bound(4,11,0);gpu.created(5,8,0x20);gpu.bound(5,15,0);
   const Copy index{0,0,6},vertex{6,0,8},storage{14,0,8};
   gpu.copied(1,2,&index,1,7);gpu.copied(1,3,&vertex,1,7);gpu.copied(1,5,&storage,1,7);
-  gpu.imageCreated(20,2,2,1,1,1,1,4);gpu.imageView(21,20,0,0);
+  gpu.imageCreated(20,2,2,1,1,1,1,4,37);gpu.imageView(21,20,0,0);
   gpu.copiedImage(7,1,20,{24,3,0,0,2,2,true});
   gpu.shaderCreated(30,stagingBytes.data()+52,8);gpu.pipelineCreated(31,40,{{16,30}});gpu.pipelineCreated(32,40,{{32,30}});gpu.shaderDestroyed(30);
   gpu.descriptorLayout(41,{{1,0}},{{0,1},{1,1},{2,2}});gpu.descriptorAllocated(42,43,41);gpu.descriptorLayoutDestroyed(41);
@@ -193,6 +193,14 @@ int main(){
   bind(7,offset);bind(8,offset);assert(matched(7).slot==3&&!matched(8));
   auto identities=gpu.takeResourceSamples();assert(identities.size()==6);
   gpu.submitted(7);assert(matched(8).slot==3);
+  gpu.imageCreated(22,2,2,1,1,1,1,4,37);gpu.imageView(23,22,0,0);
+  const ImageCopy full{0,0,0,0,2,2,true},partial{0,0,0,0,1,1,false};
+  gpu.copiedTexture(8,20,22,full,full);
+  gpu.descriptorWrite(42,0,0,{ResourceKind::Texture,23});
+  assert(matched(8).slot==3);
+  gpu.copiedTexture(8,20,22,partial,partial);
+  assert(!matched(8));
+  gpu.descriptorWrite(42,0,0,{ResourceKind::Texture,21});
   gpu.bindDescriptors(8,false,40,0,sets,1,&wrong,1);assert(!matched(8));bind(8,offset);
   gpu.imageChanged(8,20,0,1,0,1);assert(!matched(8));
   gpu.beginCommands(8);bind(8,offset);assert(matched(8).slot==3); // discarded writes never reached the resource table

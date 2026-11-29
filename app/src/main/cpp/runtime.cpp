@@ -1987,7 +1987,9 @@ struct Runtime::Impl {
  }
  void vulkanTextureStatus(std::vector<std::string>& active,uint64_t now){
   auto& gpu=vkcap::tracker();
-  if(!gpu.renderTextures||!gpu.routesReady.load(std::memory_order_acquire))return;
+  if(!gpu.renderTextures)return;
+  for(const auto& [event,message]:gpu.takeTextureEvents()){log(event,message);}
+  if(!gpu.routesReady.load(std::memory_order_acquire))return;
   std::shared_lock<std::shared_mutex> lock(gpu.registryMutex);syncVulkanStatus(gpu);
   const auto enabled=std::atomic_load(&gpu.activeRenderMods);
   for(size_t i=0;i<gpu.renderMods.size();i++){

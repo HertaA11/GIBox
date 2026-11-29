@@ -24,6 +24,7 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <set>
@@ -52,6 +53,7 @@ struct DrawInfo {
  bool live=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
+ std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
 };
 struct IssuedDraw {std::string kind,where;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;};
 struct DrawResult {
@@ -139,6 +141,24 @@ public:
     if(!ok)continue;}
    out.push_back(&t);}
   return out;}
+ std::vector<const TextureOverride*> boundMatches(const Ref& ref,const DrawInfo* d,const std::string& slot){
+  auto out=matches(ref.hash,d);
+  if(!d||d->vulkanSlotMatches.empty())return out;
+  const auto aliases=d->vulkanSlotMatches.find(slot);
+  const auto prior=d->bindings.find(slot);
+  if(aliases==d->vulkanSlotMatches.end()||prior==d->bindings.end()||!(prior->second==ref))return out;
+  for(const auto& [hash,name]:aliases->second){
+   const auto rules=overrides.find(hash);
+   if(rules==overrides.end())continue;
+   for(const auto& rule:rules->second){
+    if(rule.name!=name)continue;
+    // The Vulkan adapter already verified the selector and draw range for this slot.
+    if(std::find(out.begin(),out.end(),&rule)==out.end()){out.push_back(&rule);}
+   }
+  }
+  std::sort(out.begin(),out.end(),[](const auto* a,const auto* b){return std::tie(a->priority,a->name)<std::tie(b->priority,b->name);});
+  return out;
+ }
 
  // ---- loading
  bool referenceOnly=false;
@@ -266,7 +286,7 @@ inline float RunState::slotFilter(const std::string& slot){auto it=bindings->fin
  if(draw&&draw->live&&result){result->unsupported=true;}return -0.0f;}
  if(it->second.kind==Ref::Null)return -0.0f;
  if(it->second.kind==Ref::Mod){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");return 0;}
- auto m=e.matches(it->second.hash,draw);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;}
+ auto m=e.boundMatches(it->second,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;}
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
 inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.uniform?e.uniform():0.5f;
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
@@ -275,7 +295,7 @@ inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,
  std::string checked=slot=="this"?s.thisSlot:slot;auto it=s.bindings->find(checked);if(it==s.bindings->end()||it->second.kind!=Ref::Game){
   if(it!=s.bindings->end()&&it->second.kind==Ref::Mod)diag.add(Diagnostic::Notice,where,"checktextureoverride = "+checked+"：该槽位存放的是 MOD 资源，没有可追踪的 hash，不会匹配");
   return;}
- auto found=matches(it->second.hash,s.draw);std::string saved=s.thisSlot;s.thisSlot=checked;
+ auto found=boundMatches(it->second,s.draw,checked);std::string saved=s.thisSlot;s.thisSlot=checked;
  for(auto* t:found){if(trace)note(Event::Match,where,t->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));if(!s.post&&s.result&&!together)s.result->matched.push_back(t->name);}
  if(together){bool p=s.post;s.post=false;for(auto* t:found)runList(t->list->pre,s);s.post=true;for(auto* t:found)runList(t->list->post,s);s.post=p;}
  else for(auto* t:found)runList(s.post?t->list->post:t->list->pre,s);
@@ -363,7 +383,12 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
     limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
-   if(!t)return false;
+   if(!t){
+    if(!referenceOnly)return false;
+    auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
+    diag.add(Diagnostic::Notice,where,"找不到外部命令列表："+val);
+    add(c,explicitList,nullptr,ls.pre,ls.post);return true;
+   }
    auto c=std::make_shared<RunList>();c->target=t;c->together=explicitList!=nullptr;c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
  if(key=="handling"){if(val=="skip"){auto c=std::make_shared<Skip>();c->where=where;c->line=line.raw;add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(val=="abort"){auto c=std::make_shared<Abort>();c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
@@ -398,9 +423,15 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     else{c->copyOption=true;}
     rest=trim(rest.substr(space+1));
    }
-   if(dstResource){c->dst=resourceKey(key,ns);c->dstResource=true;if(c->dst.empty())return false;}else c->dst=key;
+   auto missingResource=[&](const std::string& resource){
+    if(!referenceOnly)return false;
+    auto unsupported=std::make_shared<Unported>();unsupported->where=where;unsupported->what=line.raw;unsupported->line=line.raw;
+    diag.add(Diagnostic::Notice,where,"找不到 INI 资源："+resource);
+    target.commands.push_back(unsupported);return true;
+   };
+   if(dstResource){c->dst=resourceKey(key,ns);c->dstResource=true;if(c->dst.empty())return missingResource(key);}else c->dst=key;
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
-   else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return false;}
+   else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
    target.commands.push_back(c);return true;}}
  return false;}

@@ -177,7 +177,10 @@ final class TextureDiag {
     }
     /** A resource path as 3DMigoto takes it: relative to the INI's folder; missing components matched without case. */
     static File resolve(File base, String path) throws Exception {
-        String r = base.getCanonicalPath() + File.separator; File cursor = base;
+        return resolve(base,base,path);
+    }
+    static File resolve(File root,File base,String path) throws Exception {
+        String r = root.getCanonicalPath() + File.separator; File cursor = base;
         for (String part : path.replace('\\', '/').split("/")) { if (part.isEmpty() || part.equals(".")) continue;
             File exact = new File(cursor, part); if (exact.exists() || part.equals("..")) { cursor = exact; continue; }
             File[] hits = cursor.listFiles(x -> x.getName().equalsIgnoreCase(part)); if (hits != null && hits.length > 1) throw new IllegalArgumentException("资源大小写有歧义：" + path);

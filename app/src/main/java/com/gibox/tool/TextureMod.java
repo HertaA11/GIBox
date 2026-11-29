@@ -6,6 +6,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A texture-only mod as a GIBox model folder (0.7.52): models/<name>/texture.json and textures/<n>.rgba, no mesh and
@@ -20,22 +21,60 @@ import java.util.*;
 final class TextureMod {
     private TextureMod() {}
     static final String FILE = "texture.json";
+    static final int VERSION = 2;
     static final int MAX_SIDE = 1024;
     private static void check(boolean ok, String message) { if (!ok) throw new IllegalArgumentException(message); }
-    private static long generation = 0;
+    private static final AtomicLong generation = new AtomicLong();
 
     static boolean is(File dir) { return new File(dir, FILE).isFile() && !new File(dir, "model.json").isFile(); }
+
+    static File upgrade(Importer.Mod mod,File output,ModelConverter.TextureDecoder decoder,StringBuilder log) throws Exception {
+        ModelManifest old=ModelManifest.readTextureMod(mod.model);
+        if(old.version==VERSION)return null;
+        check(mod.source!=null,"缺少原始 MOD 文件");
+        String signature=ModLibrary.signature(mod.source);
+        File built;
+        if(GliderMod.ini(mod.source)!=null)built=GliderMod.install(mod.source,output,decoder,log).model;
+        else{
+            File entry=ModLibrary.mainIni(mod.source),src=ModConfig.switchedOn(mod.source,entry);
+            ModelConverter.Ini ini=new ModelConverter.Ini(src,entry);
+            check(ModelConverter.textureOnly(ini),"原始配置已变更，需手动重新转换");
+            ModelConverter.Options options=new ModelConverter.Options().source(mod.source.getAbsolutePath(),signature);
+            built=install(src,ini,old.character(),output,options,decoder,log);
+        }
+        check(ModelManifest.readTextureMod(built).character()==old.character()
+            && sourceTextures(built).containsAll(sourceTextures(mod.model)),"升级结果缺少旧包的贴图或目标已变更，需手动重新转换");
+        check(signature.equals(ModLibrary.signature(mod.source)),"升级期间原始 MOD 已变更，需手动重新转换");
+        return built;
+    }
+
+    private static Set<String> sourceTextures(File dir) throws Exception {
+        Map<String,Object> doc=Json.obj(Json.read(new File(dir,FILE),16L<<20),FILE);
+        Set<String> paths=new HashSet<>();
+        for(Object item:Json.arr(doc.get("textures"),"textures",1,256)){
+            Object source=Json.obj(item,"texture").get("source");
+            if(source instanceof Map){
+                Object path=((Map<?,?>)source).get("file");
+                if(path instanceof String)paths.add(((String)path).replace('\\','/').toLowerCase(Locale.ROOT));
+            }
+        }
+        return paths;
+    }
 
     static File install(File src, ModelConverter.Ini ini, int id, File dest, ModelConverter.Options o, ModelConverter.TextureDecoder decoder, StringBuilder log) throws Exception {
         check(Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 需要选择角色，或选择“NPC / 怪物”");
         log.append("纯贴图 MOD：").append(ini.file.getName()).append("（只换游戏模型上的贴图，不需要网格和骨骼）\n");
         Map<String, Object> doc = TextureDiag.analyze(src, ini.file, id, dest.getName(), log);
-        return installDocument(ini.file.getAbsoluteFile().getParentFile(),id,dest,o,decoder,log,doc,ModConfig.source(ini.file));
+        File base=ini.file.getAbsoluteFile().getParentFile();
+        File root=o.sourcePath==null?src:new File(o.sourcePath);
+        if(!Importer.inside(ini.file,root))root=src;
+        TextureIni original=TextureIni.read(root,ini.file,doc,log);
+        return installDocument(base,id,dest,o,decoder,log,doc,original);
     }
     static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc)throws Exception {
         return installDocument(base,id,dest,o,decoder,log,doc,null);
     }
-    private static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc,String ini)throws Exception {
+    private static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc,TextureIni ini)throws Exception {
         dest = dest.getCanonicalFile(); File parent = dest.getParentFile(); check(parent.isDirectory() || parent.mkdirs(), "无法创建输出根目录");
         check(o.replace || !dest.exists(), "输出目录已存在：" + dest);
         File tmp = Files.createTempDirectory(parent.toPath(), ".model-convert-").toFile();
@@ -51,10 +90,12 @@ final class TextureMod {
                 }
             }
             for (Object raw : (List<?>) doc.get("resources")) {
+                if(textures.size()==256){log.append("转换包已达到 256 张贴图，其余贴图未导入\n");break;}
                 @SuppressWarnings("unchecked") Map<String, Object> r = (Map<String, Object>) raw; String name = (String) r.get("name");
                 if (!Boolean.TRUE.equals(r.get("exists"))) { log.append("贴图 ").append(name).append(" 没有文件").append(r.get("error") == null ? "" : "：" + r.get("error")).append("，跳过引用它的规则\n"); continue; }
                 try {
-                    File f = TextureDiag.resolve(base, (String) r.get("file")); String ext = f.getName().toLowerCase(Locale.ROOT);
+                    File f = ini!=null&&ini.files.containsKey(name)?ini.files.get(name):TextureDiag.resolve(base, (String) r.get("file"));
+                    String ext = f.getName().toLowerCase(Locale.ROOT);
                     check(ext.endsWith(".dds") || ext.endsWith(".png"), "只支持 DDS / PNG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
                     byte[] source=Files.readAllBytes(f.toPath());
                     boolean dds=ext.endsWith(".dds"),linear=Boolean.TRUE.equals(linearRoles.get(name));
@@ -108,23 +149,17 @@ final class TextureMod {
             for (Object raw : (List<?>) doc.get("rules")) { Map<?, ?> r = (Map<?, ?>) raw; if ("control".equals(r.get("kind"))) continue; rules++; boolean any = false;
                 for (Object t : (List<?>) r.get("textures")) { Map<?, ?> b = (Map<?, ?>) t; any = any || (("diffuse".equals(b.get("role")) || "lightmap".equals(b.get("role")) || "normal".equals(b.get("role")) || r.containsKey("matchVulkan")) && decoded.contains(b.get("resource"))); }
                 if (any) usable++; }
-            check(usable>0||(ini!=null&&rules>0&&!textures.isEmpty()),
+            check(usable>0||(ini!=null&&ini.hasOverrides&&!textures.isEmpty()),
                 "纯贴图 MOD 里没有能写入的贴图：" + rules + " 条规则都不是能确认的 diffuse / lightmap，或其贴图无法读取");
             List<Object> vars = new ArrayList<>(); Map<String, Object> defaults = new LinkedHashMap<>();
             for (Object raw : (List<?>) doc.get("variables")) { Map<?, ?> v = (Map<?, ?>) raw; List<?> values = (List<?>) v.get("values"); if (values == null || values.isEmpty() || values.size() > 64 || vars.size() >= 16) continue;
                 String name = (String) v.get("name"); Object initial = v.get("initial"); vars.add(Json.of("name", name, "values", new ArrayList<Object>(values)));
                 defaults.put(name, initial != null && values.contains(initial) ? initial : values.get(0)); }
             Map<String, Object> manifest = new LinkedHashMap<>();
-            manifest.put("format", "gibox-texture-mod"); manifest.put("version", 1); manifest.put("name", dest.getName());
-            manifest.put("generation", "t" + System.currentTimeMillis() + "-" + (++generation)); manifest.put("character", Json.of("id", id));
+            manifest.put("format", "gibox-texture-mod"); manifest.put("version", VERSION); manifest.put("name", dest.getName());
+            manifest.put("generation", "t" + System.currentTimeMillis() + "-" + generation.incrementAndGet()); manifest.put("character", Json.of("id", id));
             if (o.sourcePath != null) manifest.put("source", Json.of("path", o.sourcePath, "signature", o.sourceSignature == null ? "" : o.sourceSignature));
-            if(ini!=null){
-                byte[] original=ini.getBytes(StandardCharsets.UTF_8);
-                if(original.length>0&&original.length<=1024*1024){
-                    Files.write(new File(tmp,"source.ini").toPath(),original);
-                    manifest.put("gpuIni","source.ini");
-                }
-            }
+            if(ini!=null)ini.write(tmp,manifest);
             manifest.put("variants", Json.of("vars", vars, "default", defaults)); manifest.put("textures", textures); manifest.put("diag", doc);
             log.append("纯贴图 MOD：").append(usable).append(" / ").append(rules).append(" 条规则有可写入的贴图，").append(textures.size()).append(" 张贴图共 ").append(bytes >> 20).append(" MiB；进游戏后自动替换确认过的部件，匹配不上的等待映射\n");
             Files.write(new File(tmp, "conversion.log").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));

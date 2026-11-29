@@ -133,6 +133,7 @@ struct IniSkinRule {unsigned profile=0,slot=0;int64_t first=-1,count=-1;};
 enum class ResourceKind : uint8_t {Index,Vertex,Texture,Shader,Constant,Storage,Total};
 struct ResourceSlot {
  ResourceKind kind;uint32_t set=0,binding=0,element=0;
+ bool operator==(const ResourceSlot& other)const{return std::tie(kind,set,binding,element)==std::tie(other.kind,other.set,other.binding,other.element);}
  bool operator<(const ResourceSlot& other)const{return std::tie(kind,set,binding,element)<std::tie(other.kind,other.set,other.binding,other.element);}
 };
 struct ResourceMatch {ResourceSlot slot;uint32_t hash;};
@@ -267,7 +268,7 @@ class Tracker : public Registration {
   std::vector<Upload> matches;std::vector<ResourceSpan> signatures;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
- struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes;uint64_t generation;
+ struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes,format;uint64_t generation;
   std::map<std::pair<unsigned,unsigned>,uint32_t> hashes{};};
  struct View {uint64_t image,generation,id;unsigned mip,layer;};
  struct Pipeline {uint64_t layout=0;std::map<unsigned,uint32_t> stages;};
@@ -288,6 +289,7 @@ class Tracker : public Registration {
  std::unordered_map<uint64_t,DescriptorSet> descriptors;
  std::unordered_map<uintptr_t,Command> commands;
  std::unordered_map<uintptr_t,std::vector<PendingWrite>> pending;
+ std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  std::vector<ResourceSample> resourceSamples;
  std::array<uint64_t,2> resourcePasses{};
@@ -337,14 +339,16 @@ class Tracker : public Registration {
   for(auto it=b.signatures.rbegin();it!=b.signatures.rend();++it)if(use(it->offset,it->size))return it->hash;
   return {};
  }
+ std::optional<uint32_t> imageHash(uintptr_t command,uint64_t handle,const Image& image,unsigned mip,unsigned layer){
+  if(auto p=pending.find(command);p!=pending.end())for(auto w=p->second.rbegin();w!=p->second.rend();++w)
+   if(w->image&&w->handle==handle&&w->generation==image.generation&&w->mip==mip&&w->layer==layer)return w->hash;
+  auto hash=image.hashes.find({mip,layer});if(hash!=image.hashes.end())return hash->second;return {};
+ }
  std::optional<uint32_t> textureResource(uintptr_t command,uint64_t handle,uint64_t generation){
-  const auto view=views.find(handle);if(view==views.end())return {};
-  if(view->second.id!=generation)return {};
+  const auto view=views.find(handle);if(view==views.end()||view->second.id!=generation)return {};
   const auto& v=view->second;const auto image=images.find(v.image);
   if(image==images.end()||image->second.generation!=v.generation)return {};
-  if(auto p=pending.find(command);p!=pending.end())for(auto w=p->second.rbegin();w!=p->second.rend();++w)
-   if(w->image&&w->handle==v.image&&w->generation==v.generation&&w->mip==v.mip&&w->layer==v.layer)return w->hash;
-  auto hash=image->second.hashes.find({v.mip,v.layer});if(hash!=image->second.hashes.end())return hash->second;return {};
+  return imageHash(command,v.image,image->second,v.mip,v.layer);
  }
  std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot){
   if(pendingOverflow.count(command))return {};
@@ -452,6 +456,15 @@ public:
  std::deque<std::atomic<uint64_t>> renderDraws;
  std::deque<std::atomic<unsigned>> renderedUi;
  std::deque<std::atomic<bool>> renderedOriginalIni;
+ void noteTextureEvent(std::string key,std::string message){
+  std::lock_guard<std::mutex> lock(m);
+  if(textureEvents.size()<4096){textureEvents.emplace_back(std::move(key),std::move(message));}
+ }
+ std::deque<std::pair<std::string,std::string>> takeTextureEvents(){
+  std::lock_guard<std::mutex> lock(m);
+  std::deque<std::pair<std::string,std::string>> result;
+  result.swap(textureEvents);return result;
+ }
  std::atomic<int> renderLoadingFit{0};
  bool inspectResources=false; // existing hash collection mode, set before installing the loader hooks
  std::atomic<bool> skinLogic{false};
@@ -775,8 +788,8 @@ public:
   std::optional<uint32_t> hash;if(data&&size<=65536)hash=crc32c(0,data,size_t(size));
   saveWrite(command,{dst,d->second.generation,offset,size,0,0,false,hash});
  }
- void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes){
-  std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,++bufferGeneration});}
+ void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,unsigned format=0){
+  std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration});}
  void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);images.erase(handle);}
  void imageView(uint64_t handle,uint64_t image,unsigned mip,unsigned layer){std::lock_guard<std::mutex> l(m);views.erase(handle);
   auto i=images.find(image);if(i!=images.end()&&mip<i->second.mips&&layer<i->second.layers)views.emplace(handle,View{image,i->second.generation,++bufferGeneration,mip,layer});}
@@ -787,6 +800,24 @@ public:
   if(mip>=image.mips||layer>=image.layers)return;
   for(unsigned i=0;i<std::min(levels,image.mips-mip);i++)for(unsigned j=0;j<std::min(layers,image.layers-layer);j++)
    saveWrite(command,{dst,image.generation,0,0,mip+i,layer+j,true,{}});
+ }
+ void copiedTexture(uintptr_t command,uint64_t src,uint64_t dst,const ImageCopy& from,const ImageCopy& to){
+  if(!gpuEnabled())return;
+  std::lock_guard<std::mutex> lock(m);
+  const auto target=images.find(dst);
+  if(target==images.end()||to.mip>=target->second.mips||to.layer>=target->second.layers)return;
+  const auto& image=target->second;
+  const auto source=images.find(src);
+  const auto full=[](const Image& img,const ImageCopy& r){
+   return r.whole&&r.mip<img.mips&&r.layer<img.layers&&
+          r.width==std::max(1u,img.width>>r.mip)&&r.height==std::max(1u,img.height>>r.mip);
+  };
+  std::optional<uint32_t> hash;
+  if(!pendingOverflow.count(command)&&source!=images.end()&&image.format&&source->second.format==image.format&&
+     from.width==to.width&&from.height==to.height&&full(image,to)&&full(source->second,from)){
+   hash=imageHash(command,src,source->second,from.mip,from.layer);
+  }
+  saveWrite(command,{dst,image.generation,0,0,to.mip,to.layer,true,hash});
  }
  void copiedImage(uintptr_t command,uint64_t src,uint64_t dst,const ImageCopy& copy){
   if(!gpuEnabled())return;
@@ -806,7 +837,7 @@ public:
       digest=crc32c(digest,hostData+row*pitch,size_t(bytes));
      }
      hash=digest;
-    }
+    }else if(pitch==bytes){hash=bufferResource(command,{ResourceKind::Storage,src,copy.offset,n},true,false);}
    }
   }
   saveWrite(command,{dst,image.generation,0,0,copy.mip,copy.layer,true,hash});

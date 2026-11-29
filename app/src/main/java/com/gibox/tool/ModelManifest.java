@@ -142,12 +142,12 @@ public final class ModelManifest {
         return r;
     }
 
-    /** texture.json (format "gibox-texture-mod", version 1): name, generation, character, variants, source. */
+    /** texture.json (format "gibox-texture-mod"): name, generation, character, variants, source. */
     static ModelManifest readTextureMod(File dir) throws Exception {
         Map<String, Object> m = Json.obj(Json.read(new File(dir, TextureMod.FILE), 16L << 20), TextureMod.FILE);
         Json.check("gibox-texture-mod".equals(m.get("format")), "不是 GIBox 纯贴图 MOD：" + dir.getName());
-        long version = Json.integer(m.get("version"), "version", 1, 1000000); Json.check(version == 1, "纯贴图格式版本 " + version + " 不支持（新版 GIBox 转换的？）：" + dir.getName());
-        ModelManifest r = new ModelManifest(); r.version = 2; r.textureMod = true;
+        long version = Json.integer(m.get("version"), "version", 1, 1000000); Json.check(version <= TextureMod.VERSION, "纯贴图格式版本 " + version + " 不支持（新版 GIBox 转换的？）：" + dir.getName());
+        ModelManifest r = new ModelManifest(); r.version = (int)version; r.textureMod = true;
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
         r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", Characters.SCENE, 10001999);
         Json.check(Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
