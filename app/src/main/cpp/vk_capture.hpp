@@ -592,6 +592,7 @@ private:
 public:
  std::shared_ptr<const SkinChoices> skinChoices;
  std::shared_ptr<const Profiles> activeSkins=std::make_shared<const Profiles>();
+ std::shared_ptr<const std::vector<unsigned>> skinFrames;
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
@@ -709,6 +710,10 @@ public:
   std::atomic_store(&activeSkins,std::shared_ptr<const Profiles>(std::move(profiles)));
  }
  bool skinActive(unsigned profile)const{return std::atomic_load(&activeSkins)->count(profile)!=0;}
+ unsigned skinFrame(unsigned profile)const{
+  const auto frames=std::atomic_load(&skinFrames);
+  return frames&&profile<frames->size()?(*frames)[profile]:profile;
+ }
  void noteSkinMiss(SkinMiss why){skinMisses[unsigned(why)].fetch_add(1,std::memory_order_relaxed);}
  void noteSkinLayout(unsigned profile,uintptr_t pipeline,const char* details){
   std::lock_guard<std::mutex> lock(m);
@@ -936,6 +941,7 @@ public:
   bool conflict=false,compatConflict=false,iniChecked=false;
   SkinHit compatibility;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
+   profile=skinFrame(profile);
    if(hit&&(hit.profile!=profile||hit.slot!=slot)){
     const bool previous=skinActive(hit.profile),next=skinActive(profile);
     if(previous&&!next)return;

@@ -467,6 +467,8 @@ static void ordinaryTextureTrial(){
   "[TextureOverrideUnmappedSlot]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 14\n"
   "Resource\\GIMI\\Diffuse = ref ResourceBody\nrun = CommandList\\GIMI\\SetTextures\nps-t5 = ResourceBody\n"
   "[TextureOverrideFace]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 14\nthis = ResourceColor\n"
+  "[TextureOverrideReplay]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 16\n"
+  "handling = skip\nthis = ResourceColor\ndraw = from_caller\nthis = ResourceBody\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
@@ -489,6 +491,8 @@ static void ordinaryTextureTrial(){
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),12,gpuHandle(original)}));
  calls.clear();resourceOnCmdDraw(command,14,1,0,0);
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),14,gpuHandle(original)}));
+ calls.clear();resourceOnCmdDraw(command,16,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),16,gpuHandle(original)}));
  calls.clear();onCmdDrawIndexed(command,26226,1,0,0,0);onCmdDrawIndexed(command,4386,1,26226,0,0);
  assert((calls==std::vector<uintptr_t>{26226,gpuHandle(clone),4386,gpuHandle(original)}));
  assert(tracker.renderedOriginalIni[0].load());
@@ -791,6 +795,30 @@ static void startupTextureBudgetTrial(){
  assert(dev.skinPreload.size()==3);
  std::cout<<"Vulkan startup textures: PASS (small complete sets fit a shared budget across model and texture MODs)\n";
 }
+static void animationFrameTrial(){
+ auto& tracker=T();
+ auto spec=std::make_shared<ms::AnimationSpec>();
+ spec->sequenced=true;spec->frames.resize(2);spec->sequence={0,1};spec->loop=0;
+ skinAnimations={{spec,{{1},{2}}}};
+ tracker.skinMods={"Still","Animated","Animated"};tracker.setSkinReplacement(true,true,tracker.skinMods);
+ TintDevice dev;dev.skin.profiles.resize(sharedSkins.size());dev.skin.profiles[1].ready=true;
+ selectSkinFrames(nullptr);
+ assert(tracker.skinFrame(2)==1);
+ dev.renderFrame=1;selectSkinFrames(&dev,true);
+ dev.renderFrame=2;selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==1);
+ dev.skin.profiles[2].ready=true;
+ dev.renderFrame=3;selectSkinFrames(&dev,true);
+ dev.renderFrame=4;selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(0)==0&&tracker.skinFrame(1)==2&&tracker.skinFrame(2)==2);
+ selectSkinFrames(&dev); // Re-publishing an unrelated pack preserves the playback position.
+ assert(tracker.skinFrame(1)==2);
+ dev.renderFrame=5;selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==1);
+ skinAnimations.clear();selectSkinFrames(&dev);
+ assert(tracker.skinFrame(2)==2&&dev.animationClocks.empty());
+ std::cout<<"Vulkan animation: PASS (waits for cached frames, Present steps geometry profiles, stable republish)\n";
+}
 #endif
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
@@ -819,5 +847,6 @@ int main(){
  gpuLifetimeTrial();
  earlySkinTrial();
  startupTextureBudgetTrial();
+ animationFrameTrial();
 #endif
 }
