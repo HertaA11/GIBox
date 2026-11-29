@@ -1973,7 +1973,7 @@ struct Runtime::Impl {
   return out;}
  struct VulkanActivity {uint64_t draws=0,lastAt=0;};
  std::vector<VulkanActivity> vulkanActivity,vulkanTextureActivity;
- std::vector<bool> vulkanFirstSkinSaid,vulkanWaitingSkinSaid,vulkanFirstTextureSaid;
+ std::vector<bool> vulkanFirstSkinSaid,vulkanWaitingSkinSaid,vulkanFirstTextureSaid,vulkanOriginalSaid;
  std::vector<unsigned> vulkanReportedUi;
  uint64_t vulkanStatusVersion=~0ull;
  void syncVulkanStatus(const vkcap::Tracker& gpu){
@@ -1982,6 +1982,7 @@ struct Runtime::Impl {
   vulkanActivity.assign(gpu.skinMods.size(),{});vulkanTextureActivity.assign(gpu.renderMods.size(),{});
   vulkanFirstSkinSaid.assign(gpu.skinMods.size(),false);vulkanWaitingSkinSaid.assign(gpu.skinMods.size(),false);
   vulkanFirstTextureSaid.assign(gpu.renderMods.size(),false);
+  vulkanOriginalSaid.assign(gpu.renderMods.size(),false);
   vulkanReportedUi.assign(gpu.renderMods.size(),0);
  }
  void vulkanTextureStatus(std::vector<std::string>& active,uint64_t now){
@@ -1996,6 +1997,10 @@ struct Runtime::Impl {
    if(draws&&!vulkanFirstTextureSaid[i]){
     log("vulkan-texture-draw",gpu.renderMods[i]+"：已按绘制上下文换绑贴图");
     vulkanFirstTextureSaid[i]=true;
+   }
+   if(!vulkanOriginalSaid[i]&&gpu.renderedOriginalIni[i].load(std::memory_order_relaxed)){
+    log("vulkan-ini-draw",gpu.renderMods[i]+"：已执行原始 INI 的 Vulkan 绘制规则");
+    vulkanOriginalSaid[i]=true;
    }
    const auto ui=gpu.renderedUi[i].load(std::memory_order_relaxed);
    const auto newlyDrawn=ui&~vulkanReportedUi[i];

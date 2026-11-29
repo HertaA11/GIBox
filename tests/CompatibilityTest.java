@@ -3,6 +3,7 @@ package com.gibox.tool;
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
 
@@ -203,6 +204,25 @@ public final class CompatibilityTest {
         ok("gibox-texture-mod".equals(tj.get("format"))&&!new File(texOut,"model.json").exists()&&new File(texOut,"textures/0.rgba").length()==4&&ModelManifest.exists(texOut)&&mm.textureMod&&mm.id==10000107
             &&mm.vars.get("$colour").equals(Arrays.asList(0,1))&&mm.defaults.get("$colour")==0&&Variants.read(texOut).values.containsKey("$colour")&&!TextureDiag.file(diagDir,"texture-mod-out").exists()
             &&String.valueOf(tj.get("diag")).contains("TextureOverrideBodyA")&&ml.toString().contains("纯贴图 MOD：2 / 2 条规则有可写入的贴图")&&ml.toString().contains("完成："),"a texture-only mod imports as one: "+ml+"\n"+tj);
+        String rawIni="[TextureOverrideRaw]\nhash = 12345678\nrun = CommandListPaint\n[CommandListPaint]\n"
+            +"ResourceAlias = ref ResourcePaint\nthis = ref ResourceAlias\n[ResourceAlias]\n[ResourcePaint]\nfilename = Pigment.dds\n";
+        File rawMod=GimiPatternsTest.mod(base,"raw-texture",rawIni),rawOut=new File(base,"raw-texture-out");
+        GimiPatternsTest.put(rawMod,"Pigment.dds",new byte[]{11});
+        ModelConverter.TextureDecoder packedDecoder=new ModelConverter.TextureDecoder(){
+            public byte[] decode(byte[] image)throws Exception{return DECODE.decode(image);}
+            public byte[] decodeModel(byte[] image,boolean linear,int color){
+                ByteBuffer b=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN);
+                b.putInt(2).putInt(2).putInt(2).putInt(2);b.put(new byte[16]);b.putInt(0x02030405);return b.array();
+            }
+            public byte[] packDdsBlocks(byte[] image){
+                return ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(2).putInt(2).putInt(2).putInt(1).array();
+            }
+        };
+        ModelConverter.convert(rawMod,null,rawOut,Characters.SCENE,new ModelConverter.Options().textureMods(true),packedDecoder,new StringBuilder());
+        Map<String,Object> nativePack=Json.obj(Json.read(new File(rawOut,"texture.json"),4L<<20),"direct texture");
+        ok("source.ini".equals(nativePack.get("gpuIni"))&&new String(Files.readAllBytes(new File(rawOut,"source.ini").toPath()),StandardCharsets.UTF_8).equals(rawIni)&&
+            new File(rawOut,"textures/0.rgba").length()==16&&new File(rawOut,"textures/0.mips").length()==4&&
+            new File(rawOut,"textures/0.blocks").length()==16,"keep the original resource program and both DDS upload encodings");
         // NPC and monster mods retain the scene classification, including meshes with only Vulkan draw rules.
         File sceneOut=new File(base,"texture-scene-out");StringBuilder sl=new StringBuilder();
         ModelConverter.convert(texVar,null,sceneOut,Characters.SCENE,new ModelConverter.Options().variants(true).textureMods(true),DECODE,sl);

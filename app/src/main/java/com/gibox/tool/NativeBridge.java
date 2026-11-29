@@ -19,6 +19,10 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return decodeModelDds(image, linear, colorSpace);
     }
+    static synchronized byte[] compressedTexture(byte[] image) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return packDdsBlocks(image);
+    }
     static byte[] decodePng(byte[] source) {
         android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true; android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, bounds);
@@ -58,4 +62,5 @@ public final class NativeBridge {
     public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
+    private static native byte[] packDdsBlocks(byte[] dds);
 }

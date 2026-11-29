@@ -97,6 +97,16 @@ final class TextureDiag {
                 .append(" kind=").append(kind).append(" textures=[").append(t).append("] drawindexed=").append(draws).append(external.isEmpty() ? "" : " external=" + external).append('\n');
         }
         // Resources the bindings name: file, existence and header (size, format, mips); textures are not decoded.
+        for(ModelConverter.Section section:ini.sections.values()){
+            if(!lower(section.name).startsWith("resource")||usedResources.size()>=256)continue;
+            for(String line:section.lines){
+                String[] a=kv(line);
+                if(a!=null&&a[0].equals("filename")&&lower(a[1].replace("\"","").trim()).matches(".*\\.(dds|png)$")){
+                    usedResources.add(lower(section.name));
+                    break;
+                }
+            }
+        }
         List<Object> resources = new ArrayList<>();
         for (String rn : usedResources) { Map<String, Object> x = new LinkedHashMap<>(); x.put("name", rn); ModelConverter.Section s = ini.sections.get(rn);
             if (s == null) { x.put("error", "no such resource section in this INI"); resources.add(x); continue; }

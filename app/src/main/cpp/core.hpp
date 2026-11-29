@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -40,13 +41,20 @@ struct Material {std::string name;unsigned slot;};
 struct Skin {Bytes data;std::set<unsigned> used;};
 struct Submesh {unsigned start,count;};
 enum class TextureColor : unsigned {Role,Linear,Srgb};
+enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7};
 struct Texture {
  unsigned w,h;Bytes pixels;unsigned mips=1;TextureColor color=TextureColor::Role;
+ TextureStorage storage=TextureStorage::Rgba8;
  bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
 };
 inline unsigned textureMipCount(unsigned w,unsigned h){unsigned n=0;for(auto side=std::max(w,h);side;side>>=1)++n;return n;}
-inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips){uint64_t bytes=0;
- for(unsigned level=0;level<mips;level++){bytes+=4ull*w*h;w=std::max(w/2,1u);h=std::max(h/2,1u);}return bytes;
+inline uint64_t textureLevelBytes(unsigned w,unsigned h,TextureStorage storage){
+ if(storage==TextureStorage::Rgba8)return 4ull*w*h;
+ const unsigned blockBytes=storage==TextureStorage::BC1||storage==TextureStorage::BC4?8:16;
+ return uint64_t((w+3)/4)*((h+3)/4)*blockBytes;
+}
+inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips,TextureStorage storage=TextureStorage::Rgba8){uint64_t bytes=0;
+ for(unsigned level=0;level<mips;level++){bytes+=textureLevelBytes(w,h,storage);w=std::max(w/2,1u);h=std::max(h/2,1u);}return bytes;
 }
 // Halved with a 2x2 box filter (edge pixels averaged with what exists) until neither side exceeds maxSide: exactly what
 // the converter and the texture-only import do in Java (ModelConverter.texture, TextureMod, 1024). Done here, in native
@@ -116,6 +124,7 @@ inline void remap(Skin& s,const std::vector<int>& map){
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
 Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role);
+std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);
 
 // Identity of an original Mesh asset, readable without CPU vertex data:

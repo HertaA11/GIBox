@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "logfmt.hpp"
 #include "logic_import.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <jni.h>
@@ -296,3 +297,16 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeD
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeModelDds(JNIEnv* env,jclass,jbyteArray input,jboolean linear,jint color){
  return decodeDdsPayload(env,input,true,linear,static_cast<ms::TextureColor>(std::clamp(color,0,2)));
 }
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDdsBlocks(JNIEnv* env,jclass,jbyteArray input){try{
+ ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);
+ ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
+ ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
+ if(env->ExceptionCheck())return nullptr;
+ auto packed=ms::packBlockDds(data);if(!packed)return nullptr;
+ const uint32_t values[]={packed->w,packed->h,packed->mips,unsigned(packed->color),unsigned(packed->storage)};
+ std::array<uint8_t,20> header{};for(size_t i=0;i<std::size(values);i++){ms::put32(header.data()+4*i,values[i]);}
+ auto out=env->NewByteArray(jsize(header.size()+packed->pixels.size()));if(!out)return nullptr;
+ env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
+ env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed->pixels.size()),reinterpret_cast<const jbyte*>(packed->pixels.data()));
+ return out;
+ }catch(const std::exception& e){exception(env,e);return nullptr;}}

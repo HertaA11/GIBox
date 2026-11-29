@@ -344,7 +344,13 @@ inline std::vector<std::string> materialLines(const Renderer& r){std::vector<std
 // ---------------------------------------------------------------- texture-only mods (0.7.52)
 // models/<name>/texture.json (TextureMod.java): the rules (the diagnostic document as "diag"), the variants and the
 // decoded textures (textures/<n>.rgba, RGBA8, rows top to bottom as on the PC).
-struct ModTexture {std::string resource,file;unsigned width=0,height=0;};
+struct ModTexture {
+ struct Blocks {std::string file;unsigned width,height,mips;TextureColor color;TextureStorage format;};
+ std::string resource,file;unsigned width=0,height=0,mips=1;
+ TextureColor color=TextureColor::Role;
+ std::string mipFile;
+ std::optional<Blocks> blocks;
+};
 struct TextureMod {std::string name,generation;unsigned character=0;std::map<std::string,std::vector<int>> vars;std::map<std::string,int> defaults;std::vector<ModTexture> textures;Doc doc;};
 inline TextureMod parseMod(const std::string& text,const std::string& dir){Json j=JsonParser(text).parse();
  require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");require(num(j,"version",0)==1,"纯贴图 MOD 版本 "+std::to_string(num(j,"version",0))+" 不受支持");
@@ -357,7 +363,27 @@ inline TextureMod parseMod(const std::string& text,const std::string& dir){Json 
  const auto& t=j.at("textures");require(t.type==Json::Array&&t.array.size()<=256,"纯贴图 MOD 的贴图列表无效");
  for(auto& x:t.array){ModTexture mt;mt.resource=str(x,"resource");mt.file=str(x,"file");auto w=num(x,"width",0),h=num(x,"height",0);
   bool safe=mt.file.size()>14&&mt.file.compare(0,9,"textures/")==0&&mt.file.compare(mt.file.size()-5,5,".rgba")==0&&mt.file.find_first_not_of("0123456789",9)==mt.file.size()-5;
-  require(!mt.resource.empty()&&safe&&w>0&&h>0&&w<=4096&&h<=4096,"纯贴图 MOD 的贴图无效："+mt.resource);mt.width=unsigned(w);mt.height=unsigned(h);m.textures.push_back(mt);}
+  require(!mt.resource.empty()&&safe&&w>0&&h>0&&w<=4096&&h<=4096,"纯贴图 MOD 的贴图无效："+mt.resource);
+  mt.width=unsigned(w);mt.height=unsigned(h);
+  auto integer=[](const Json& row,const char* key,unsigned lo,unsigned hi){
+   const auto value=num(row,key,-1);
+   require(value>=lo&&value<=hi,std::string("纯贴图资源字段无效：")+key);
+   return unsigned(value);
+  };
+  if(x.at("colorSpace").type!=Json::Null){mt.color=TextureColor(integer(x,"colorSpace",0,2));}
+  const auto stem=mt.file.substr(0,mt.file.size()-5);
+  if(x.at("mips").type!=Json::Null){
+   mt.mips=integer(x,"mips",2,textureMipCount(mt.width,mt.height));
+   mt.mipFile=str(x,"mipFile");require(mt.mipFile==stem+".mips","贴图 mipmap 路径无效");
+  }
+  const auto& blocks=x.at("blocks");
+  if(blocks.type!=Json::Null){
+   auto path=str(blocks,"file");require(path==stem+".blocks","压缩贴图路径无效");
+   const auto bw=integer(blocks,"width",1,8192),bh=integer(blocks,"height",1,8192);
+   mt.blocks=ModTexture::Blocks{std::move(path),bw,bh,integer(blocks,"mips",1,textureMipCount(bw,bh)),
+    TextureColor(integer(blocks,"colorSpace",0,2)),TextureStorage(integer(blocks,"format",1,8))};
+  }
+  m.textures.push_back(std::move(mt));}
  const auto& diag=j.at("diag");require(diag.type==Json::Object,"纯贴图 MOD 的规则（diag）无效");m.doc=parseDoc(diag,dir+"/texture.json");m.doc.name=m.name;m.doc.character=m.character;
  return m;}
 

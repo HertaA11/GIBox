@@ -16,6 +16,7 @@ public final class ModelConverter {
     public interface TextureDecoder {
         byte[] decode(byte[] image) throws Exception;
         default byte[] decodeModel(byte[] image, boolean linear, int colorSpace) throws Exception { return decode(image); }
+        default byte[] packDdsBlocks(byte[] image) throws Exception { return null; }
     }
     private static final int DDS_COLOR_DEFAULT=0,DDS_COLOR_LINEAR=1,DDS_COLOR_SRGB=2;
     private static void check(boolean ok,String message) { if(!ok) throw new IllegalArgumentException(message); }
@@ -366,10 +367,10 @@ public final class ModelConverter {
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("hash")){String h=lower(a[1]).trim();if(h.matches("[0-9a-f]{8}"))out.add(h);}}}
         return out;}
     static boolean textureOnly(Ini ini){boolean textures=false;
-        for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride")&&!lower(s.name).startsWith("commandlist"))continue;
+        for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride")&&!lower(s.name).startsWith("shaderoverride")&&!lower(s.name).startsWith("commandlist"))continue;
             for(String l:s.lines){String[] a=kv(l);if(a==null)continue;
                 if((a[0].equals("ib")||a[0].matches("vb[0-9]+"))&&!unbound(a[1])&&lower(a[1]).replaceFirst("^ref\\s+","").startsWith("resource"))return false;
-                if(a[0].matches("ps-t[0-9]+")||a[0].startsWith("resource\\gimi\\")||(a[0].equals("run")&&lower(a[1]).contains("settextures")))textures=true;}}
+                if(a[0].equals("this")||a[0].matches("ps-t[0-9]+")||a[0].startsWith("resource\\gimi\\")||(a[0].equals("run")&&lower(a[1]).contains("settextures")))textures=true;}}
         return textures;}
     static final int MAX_ASSIGNMENTS=4096;
     private static final Pattern CONDITION_VAR=Pattern.compile("\\$[a-z_][a-z0-9_]*");

@@ -321,7 +321,7 @@ class Tracker : public Registration {
   if(writes.size()<maxResourceWrites)writes.push_back(w);
   else pendingOverflow.insert(command);
  }
- std::optional<uint32_t> bufferResource(uintptr_t command,const ResourceBinding& ref,bool staging=false){
+ std::optional<uint32_t> bufferResource(uintptr_t command,const ResourceBinding& ref,bool staging=false,bool useMapped=true){
   if(pendingOverflow.count(command))return {};
   auto lookup=buffers.find(ref.handle);if(lookup==buffers.end()||ref.offset>=lookup->second.size)return {};
   auto& b=lookup->second;
@@ -333,7 +333,7 @@ class Tracker : public Registration {
    if(!w->image&&w->handle==ref.handle&&w->generation==b.generation&&overlaps(ref.offset,n,w->offset,w->size))
     return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
-  if(n<=limit)if(const auto* p=host(b,ref.offset,n))return crc32c(0,p,size_t(n));
+  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n))return crc32c(0,p,size_t(n));
   for(auto it=b.signatures.rbegin();it!=b.signatures.rend();++it)if(use(it->offset,it->size))return it->hash;
   return {};
  }
@@ -451,6 +451,7 @@ public:
  std::shared_ptr<const Profiles> activeRenderMods=std::make_shared<const Profiles>();
  std::deque<std::atomic<uint64_t>> renderDraws;
  std::deque<std::atomic<unsigned>> renderedUi;
+ std::deque<std::atomic<bool>> renderedOriginalIni;
  std::atomic<int> renderLoadingFit{0};
  bool inspectResources=false; // existing hash collection mode, set before installing the loader hooks
  std::atomic<bool> skinLogic{false};
@@ -467,6 +468,29 @@ public:
  }
  std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot);
+ }
+ std::vector<ResourceMatch> boundDrawResources(uintptr_t command){
+  std::lock_guard<std::mutex> lock(m);
+  std::vector<ResourceMatch> result;
+  const auto at=commands.find(command);if(at==commands.end())return result;
+  auto add=[&](const ResourceSlot& slot){
+   if(const auto hash=resourceHash(command,false,slot)){result.push_back({slot,*hash});}
+  };
+  for(unsigned i=0;i<at->second.vertices.size();i++){
+   const auto& vertex=at->second.vertices[i];
+   if(vertex.generation){
+    if(const auto hash=bufferResource(command,vertex,false,false)){result.push_back({{ResourceKind::Vertex,0,i},*hash});}
+   }
+  }
+  const auto& sets=at->second.graphics.sets;
+  for(unsigned i=0;i<sets.size();i++){
+   const auto d=descriptors.find(sets[i].handle);
+   if(d==descriptors.end()||d->second.generation!=sets[i].generation)continue;
+   for(const auto& slot:d->second.slots){
+    if(slot.second.kind==ResourceKind::Texture&&!slot.first.second){add({ResourceKind::Texture,i,slot.first.first});}
+   }
+  }
+  return result;
  }
  bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms){
   std::lock_guard<std::mutex> lock(m);
@@ -629,12 +653,14 @@ public:
  void publishRegistration(Registration next,const std::vector<uint32_t>& hashes){
   std::lock_guard<std::mutex> l(m);
   static_cast<Registration&>(*this)=std::move(next);
-  renderDraws.clear();renderedUi.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
+  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
   resizeProfileStats();
   replaceDrawHashes(hashes);
  }
  void resizeProfileStats(){
-  while(renderDraws.size()<renderMods.size()){renderDraws.emplace_back(0);renderedUi.emplace_back(0);}
+  while(renderDraws.size()<renderMods.size()){
+   renderDraws.emplace_back(0);renderedUi.emplace_back(0);renderedOriginalIni.emplace_back(false);
+  }
   while(profileDraws.size()<skinMods.size()){
    profileDraws.emplace_back(0);skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
    for(auto& time:skinTimes.back()){time.store(0,std::memory_order_relaxed);}

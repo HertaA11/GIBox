@@ -119,8 +119,19 @@ Bytes filterMip(const uint8_t* src,unsigned w,unsigned h,bool srgb){
 }
 }
 Texture decodeDds(const Bytes& b){const auto d=ddsInfo(b);return {d.w,d.h,ddsLevel(b,d,d.w,d.h,0,d.offset)};}
+std::optional<Texture> packBlockDds(const Bytes& b){
+ const auto d=ddsInfo(b);
+ if(d.format==DdsFormat::RGB)return {};
+ constexpr TextureStorage formats[]={TextureStorage::Rgba8,TextureStorage::BC1,TextureStorage::BC2,TextureStorage::BC3,
+  TextureStorage::BC4,TextureStorage::BC5,TextureStorage::BC6U,TextureStorage::BC6S,TextureStorage::BC7};
+ require(d.levels<=textureMipCount(d.w,d.h),"DDS mipmap 数超出尺寸允许的范围");
+ const auto storage=formats[unsigned(d.format)];
+ const auto size=textureBytes(d.w,d.h,d.levels,storage);
+ require(size<=b.size()-d.offset,"DDS mipmap 数据不完整");
+ return Texture{d.w,d.h,Bytes(b.begin()+d.offset,b.begin()+d.offset+size),d.levels,d.color,storage};
+}
 void buildTextureMips(Texture& texture,bool roleLinear){
- require(texture.w&&texture.h&&texture.mips==1&&texture.pixels.size()==4ull*texture.w*texture.h,"RGBA 贴图数据无效");
+ require(texture.storage==TextureStorage::Rgba8&&texture.w&&texture.h&&texture.mips==1&&texture.pixels.size()==4ull*texture.w*texture.h,"RGBA 贴图数据无效");
  const bool srgb=!texture.linear(roleLinear);
  unsigned w=texture.w,h=texture.h;size_t last=0;
  texture.pixels.reserve(textureBytes(w,h,textureMipCount(w,h)));

@@ -1010,6 +1010,7 @@ class AppState private constructor(private val context: Context) {
         override fun decode(image: ByteArray): ByteArray = NativeBridge.decodeTexture(image)
         override fun decodeModel(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
             NativeBridge.decodeModelTexture(image, linear, colorSpace)
+        override fun packDdsBlocks(image: ByteArray): ByteArray? = NativeBridge.compressedTexture(image)
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text

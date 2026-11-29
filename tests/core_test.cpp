@@ -165,6 +165,14 @@ int main(int argc,char**argv){
   assert(ref.mips==2&&ref.linear(false)&&ref.decoded(authored.pixels).mips==2);
   source.pop_back();rejects([&]{decodeModelDds(source,false);});
  }
+ {Bytes source(148+16);auto set=[&](size_t at,uint32_t value){put32(source.data()+at,value);};
+  set(0,0x20534444);set(4,124);set(12,3);set(16,4);set(28,2);set(76,32);set(80,4);set(84,0x30315844);
+  set(128,72);set(132,3);set(140,1);source[149]=0xf8;source[157]=0x07;
+  auto packed=packBlockDds(source);
+  assert(packed&&packed->storage==TextureStorage::BC1&&packed->color==TextureColor::Srgb&&packed->mips==2);
+  assert(packed->pixels==Bytes(source.begin()+148,source.end()));
+  source.pop_back();rejects([&]{packBlockDds(source);});
+ }
  // The App's DDS decode returns at most 1024 a side, halved as ModelConverter.texture / TextureMod halve in Java: 2x2
  // box average, an odd last row or column dropped, the halving repeated while either side is over.
  {Texture big{5,3,Bytes(5*3*4)};for(size_t i=0;i<big.pixels.size();i++)big.pixels[i]=uint8_t(i*7);auto s1=shrinkTexture(big,2);
