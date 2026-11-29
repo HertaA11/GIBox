@@ -41,6 +41,7 @@
 #include "loading_images.hpp"
 #include "pc_hashes.hpp"
 #include "texture_diag.hpp"
+#include "vk_custom_shader.hpp"
 #endif
 
 namespace {
@@ -94,6 +95,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdCopyImage) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdResolveImage) X(CmdClearColorImage)
 #define RESOURCE_BUFFER_HOOKS(X) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyBuffer2) X(CmdCopyBuffer2KHR) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
+#define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CreateDescriptorPool)
@@ -109,11 +111,13 @@ SKIN_HOOKS(UPLOAD_DECLARE)
 #define RESOURCE_DECLARE(F) std::atomic<PFN_vk##F> gpu##F{nullptr};
 RESOURCE_HOOKS(RESOURCE_DECLARE)
 RESOURCE_BUFFER_HOOKS(RESOURCE_DECLARE)
+SHADER_PASS_HOOKS(RESOURCE_DECLARE)
 #undef RESOURCE_DECLARE
 using BindIndexRange=void (VKAPI_PTR *)(VkCommandBuffer,VkBuffer,VkDeviceSize,VkDeviceSize,VkIndexType);
 std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffer2KHR{nullptr};
 using ms::vkcap::ResourceKind;
 using ms::vkcap::ResourceBinding;
+namespace customShader=ms::vkshader;
 template<class T>uint64_t gpuHandle(T handle){return uint64_t(reinterpret_cast<uintptr_t>(handle));}
 
 std::array<unsigned,3> imageBlock(VkFormat format){
@@ -282,6 +286,7 @@ struct CommandPins {
  std::set<VkDescriptorSet> sets;
  std::set<VkBuffer> buffers;
  std::set<uint64_t> catalogs;
+ std::set<VkPipeline> pipelines{};
 };
 uint64_t commandPinsRevision=1; // guarded by TintState::mutex
 uint64_t geometryRevision=1;
@@ -297,10 +302,12 @@ struct TintCmd {
  std::set<uint64_t> skinCatalogs{};
  std::set<VkBuffer> gpuBuffers{};
  std::set<VkDescriptorSet> gpuSets{};
+ std::set<VkPipeline> gpuPipelines{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
- void forgetPins(){if(!gpuSets.empty()||!gpuBuffers.empty()||!skinCatalogs.empty()){++commandPinsRevision;}}
+ void pinPipeline(VkPipeline value){if(gpuPipelines.insert(value).second){++commandPinsRevision;}}
+ void forgetPins(){if(!gpuSets.empty()||!gpuBuffers.empty()||!skinCatalogs.empty()||!gpuPipelines.empty()){++commandPinsRevision;}}
 };
 struct TextureGpu {
  VkImage image{};VkDeviceMemory memory{};VkImageView view{};uint64_t bytes=0;
@@ -388,6 +395,7 @@ struct TextureProgram {
   std::map<std::string,std::string> copies;
   std::map<uint32_t,unsigned> staticTextures;
   std::map<std::string,IniGeometryAsset> buffers;
+  std::map<std::string,customShader::ShaderPtr> customShaders;
  };
  uint64_t resourceVersion=0;
  std::string ini;
@@ -423,6 +431,22 @@ void addGimiTextureApi(std::vector<migoto::IniFile>& files){
   }
  }
  files.push_back({"GIBox-GIMI.ini",std::move(api)});
+}
+void addBuiltInShaders(std::vector<migoto::IniFile>& files){
+ const bool needed=std::any_of(files.begin(),files.end(),[](const auto& file){
+  return migoto::lower(file.text).find("builtincustomshader")!=std::string::npos;
+ });
+ if(!needed)return;
+ migoto::IniSet entries;
+ for(const auto& file:files){entries.add(file);}
+ std::string builtins;
+ for(const auto* spelling:{"Enable","Disable"}){
+  const auto name=std::string("BuiltInCustomShader")+spelling+"ScissorClipping";
+  if(entries.find(name))continue;
+  builtins+="["+name+"]\nscissor_enable = "+(std::strcmp(spelling,"Enable")==0?"true":"false")+
+    "\nrasterizer_state_merge = true\ndraw = from_caller\nhandling = skip\n";
+ }
+ if(!builtins.empty()){files.push_back({"",std::move(builtins)});}
 }
 using UploadPixels=std::vector<std::pair<std::shared_ptr<ms::Texture>,bool>>;
 constexpr uint64_t maxResidentSkinTextures=192ull<<20,skinTextureBatch=16ull<<20,gpuBudget=256ull<<20;
@@ -594,6 +618,29 @@ struct SkinDevice : SkinAllocations {
  std::map<std::pair<VkBuffer,VkBuffer>,SkinRuleCache> sourceMisses,earlySources;
 };
 struct StagedCatalog;
+struct ShaderPipelines {
+ static constexpr size_t maxVariants=128,maxRecipes=2048,maxCapturedBytes=48u<<20;
+ using Key=std::pair<VkPipeline,std::vector<uint64_t>>;
+ struct Cached {
+  std::shared_ptr<customShader::Graphics> source;
+  customShader::Variant variant;
+  uint64_t used=0;
+  bool done=false;
+ };
+ struct Request {Key key;std::vector<customShader::ShaderPtr> shaders;};
+ struct Result {Key key;customShader::Variant variant;};
+ std::shared_ptr<std::atomic<size_t>> capturedBytes=std::make_shared<std::atomic<size_t>>(0);
+ std::map<VkShaderModule,customShader::StagePtr> modules;
+ std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
+ std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
+ std::map<Key,Cached> cached;
+ std::deque<Request> pending;
+ std::future<Result> running;
+ VkPhysicalDevice physical{};
+ bool independentBlend=false;
+};
+// Pipeline creation on the worker can consume these game handles until the corresponding destroy hook.
+std::shared_mutex shaderObjects;
 struct TintDevice {
  struct Layout {uint32_t shape=0;std::array<uint32_t,8> sets{};};
  std::map<VkDescriptorSetLayout,uint32_t> layouts;
@@ -610,6 +657,7 @@ struct TintDevice {
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
  std::vector<IniGeometryAsset> warmIniBuffers,stagedIniBuffers;
+ ShaderPipelines shaders;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
  std::map<VkImageView,VkFormat> sampledFormats;
@@ -1608,6 +1656,13 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
 }
 void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins){
  auto& skin=dev.skin;
+ for(auto it=dev.shaders.cached.begin();it!=dev.shaders.cached.end();){
+  const auto& shader=it->second;
+  if(!shader.done||pins.pipelines.count(shader.variant.handle)||
+     (shader.source->alive.load(std::memory_order_acquire)&&dev.upload.clock-shader.used<900)){++it;continue;}
+  if(shader.variant.handle){tintDestroyPipeline.load()(device,shader.variant.handle,nullptr);}
+  it=dev.shaders.cached.erase(it);
+ }
  for(auto it=dev.iniBuffers.begin();it!=dev.iniBuffers.end();){
   if(it->first.use_count()>1||pins.buffers.count(it->second.buffer)){++it;continue;}
   releaseSkinBuffer(device,it->second);
@@ -1667,6 +1722,73 @@ void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins
   dev.upload.meshDemand=0;
  }
 }
+void serviceCustomShaders(VkDevice device,TintDevice& dev){
+ auto& programs=dev.shaders;
+ if(programs.running.valid()){
+  if(programs.running.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+  auto result=programs.running.get();
+  const auto at=programs.cached.find(result.key);
+  if(at!=programs.cached.end()&&at->second.source->alive.load(std::memory_order_acquire)){
+   at->second.variant=std::move(result.variant);at->second.done=true;
+  }else{
+   if(result.variant.handle){tintDestroyPipeline.load()(device,result.variant.handle,nullptr);}
+   if(at!=programs.cached.end()){programs.cached.erase(at);}
+  }
+ }
+ while(!programs.pending.empty()){
+  auto request=std::move(programs.pending.front());programs.pending.pop_front();
+  auto at=programs.cached.find(request.key);
+  if(at==programs.cached.end())continue;
+  auto source=at->second.source;
+  if(!source->alive.load(std::memory_order_acquire)){programs.cached.erase(at);continue;}
+  const customShader::BuildApi api{tintCreateShaderModule.load(),tintDestroyShaderModule.load(),tintCreateGraphicsPipelines.load(),
+                                  tintDestroyPipeline.load(),upGetPhysicalDeviceFormatProperties.load()};
+  try{
+   programs.running=std::async(std::launch::async,[device,physical=programs.physical,independent=programs.independentBlend,
+                                               source=std::move(source),request=std::move(request),api]{
+    std::shared_lock<std::shared_mutex> safe(shaderObjects);
+    auto variant=source->alive.load(std::memory_order_acquire)?
+     customShader::create(device,physical,independent,*source,request.shaders,api):
+     customShader::Variant{{},"原始管线已释放"};
+    return ShaderPipelines::Result{request.key,std::move(variant)};
+   });
+  }catch(const std::exception& ex){
+   at->second.done=true;at->second.variant.reason=ex.what();
+  }
+  return;
+ }
+}
+VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TextureProgram::Original& program,
+                          const std::vector<std::string>& stack,std::string& reason){
+ const bool needsPipeline=std::any_of(stack.begin(),stack.end(),[&](const auto& section){
+  const auto& shader=*program.customShaders.at(section);
+  return shader.vertex||shader.fragment||shader.state.blendTouched||shader.state.depthTouched||shader.state.rasterTouched;
+ });
+ if(!needsPipeline)return original;
+ auto& shaders=device.shaders;
+ const auto recipe=shaders.originals.find(original);
+ if(recipe==shaders.originals.end()||!recipe->second->alive.load(std::memory_order_acquire)){
+  reason="原始 Vulkan 管线布局或 RenderPass 无法安全重建";return {};
+ }
+ ShaderPipelines::Key key;key.first=original;key.second.reserve(stack.size());
+ for(const auto& section:stack){key.second.push_back(program.customShaders.at(section)->version);}
+ if(auto cached=shaders.cached.find(key);cached!=shaders.cached.end()){
+  if(cached->second.source!=recipe->second){reason="原始 Vulkan 管线正在更新";return {};}
+  cached->second.used=device.upload.clock;
+  if(cached->second.done){reason=cached->second.variant.reason;return cached->second.variant.handle;}
+  reason="兼容 Vulkan 管线正在后台准备";return {};
+ }
+ if(shaders.cached.size()>=ShaderPipelines::maxVariants){
+  reason="兼容 Vulkan 管线缓存暂满";return {};
+ }
+ ShaderPipelines::Request request{key,{}};
+ request.shaders.reserve(stack.size());
+ for(const auto& section:stack){request.shaders.push_back(program.customShaders.at(section));}
+ shaders.cached.emplace(std::move(key),ShaderPipelines::Cached{recipe->second,{},device.upload.clock,false});
+ shaders.pending.push_back(std::move(request));
+ reason="兼容 Vulkan 管线正在后台准备";
+ return {};
+}
 VkImageView skinImage(TextureUpload& u,unsigned id){
  if(id>=u.images.size()||u.overBudget.count(id))return {};
  if(auto view=u.images[id].view){
@@ -1682,7 +1804,9 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
 ::VkResult uploadOnCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo* c,const VkAllocationCallbacks* a,VkDevice* d){
  T().deviceCreates.fetch_add(1,std::memory_order_relaxed);
  const auto r=upCreateDevice.load()(p,c,a,d);
- if(r==VK_SUCCESS&&c&&d)tintObserve([&](auto& s){auto& u=s.devices[*d].upload;
+ if(r==VK_SUCCESS&&c&&d)tintObserve([&](auto& s){auto& device=s.devices[*d];auto& u=device.upload;
+  device.shaders.physical=p;
+  device.shaders.independentBlend=c->pEnabledFeatures&&c->pEnabledFeatures->independentBlend;
   VkFormatProperties fmt{};upGetPhysicalDeviceFormatProperties.load()(p,VK_FORMAT_R8G8B8A8_SRGB,&fmt);
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
   if((fmt.optimalTilingFeatures&required)!=required)return;
@@ -1695,6 +1819,7 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
     const auto& features=reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features;
     bc=features.textureCompressionBC;
     astc=features.textureCompressionASTC_LDR;
+    device.shaders.independentBlend=features.independentBlend;
    }
   }
   auto formats=[&](ms::TextureStorage first,ms::TextureStorage last){
@@ -1753,6 +1878,7 @@ void serviceUploads(VkQueue queue){
    else{releaseUpload(d,u);if(T().skinnedModel)releaseSkin(d,it->second.skin);T().textureUpload.store(-1,std::memory_order_relaxed);}
   }
   if(!u.queued||u.usedFamily!=family)return;
+  if(it->second.shaders.running.valid()||!it->second.shaders.pending.empty()){serviceCustomShaders(d,it->second);}
   if(u.fence&&upGetFenceStatus.load()(d,u.fence)==VK_SUCCESS){releaseUploadStaging(d,u);}
   if(sharedBackend){
    synchronizeCatalog(it->second);
@@ -1776,6 +1902,7 @@ void serviceUploads(VkQueue queue){
      pins.sets.insert(command.gpuSets.begin(),command.gpuSets.end());
      pins.buffers.insert(command.gpuBuffers.begin(),command.gpuBuffers.end());
      pins.catalogs.insert(command.skinCatalogs.begin(),command.skinCatalogs.end());
+     pins.pipelines.insert(command.gpuPipelines.begin(),command.gpuPipelines.end());
     }
     dev.cachedPins=std::move(pins);dev.cachedPinsRevision=commandPinsRevision;
    }
@@ -1920,7 +2047,12 @@ void tintOnDestroySampler(VkDevice d,VkSampler sampler,const VkAllocationCallbac
  tintDestroySampler.load()(d,sampler,a);
 }
 void tintOnDestroyPipelineLayout(VkDevice d,VkPipelineLayout layout,const VkAllocationCallbacks* a){
+ std::unique_lock<std::shared_mutex> lifetime(shaderObjects);
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelineLayouts.erase(layout);
+  for(auto i=dev.shaders.originals.begin();i!=dev.shaders.originals.end();){
+   if(i->second->state.layout!=layout){++i;continue;}
+   i->second->alive.store(false,std::memory_order_release);i=dev.shaders.originals.erase(i);
+  }
   for(auto i=dev.pipelines.begin();i!=dev.pipelines.end();)if(i->second==layout)i=dev.pipelines.erase(i);else ++i;
   dev.skin.layouts.erase(layout);for(auto i=dev.skin.compute.begin();i!=dev.skin.compute.end();)if(i->second==layout)i=dev.skin.compute.erase(i);else ++i;
  });tintDestroyPipelineLayout.load()(d,layout,a);
@@ -1943,6 +2075,16 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
  auto r=tintCreateShaderModule.load()(d,p,a,out);
  if(r==VK_SUCCESS&&T().gpuEnabled()&&p&&out)T().shaderCreated(gpuHandle(*out),p->pCode,p->codeSize);
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& modules=dev.materialShaders;modules.erase(*out);
+  auto& capture=dev.shaders;
+  capture.modules.erase(*out);
+  if(T().renderTextures&&p->pCode&&!p->pNext&&!p->flags&&p->codeSize>=20&&p->codeSize%4==0&&
+     p->codeSize<=customShader::maxModuleBytes&&
+     capture.capturedBytes->load(std::memory_order_relaxed)+p->codeSize<=ShaderPipelines::maxCapturedBytes){
+   auto stage=std::make_shared<customShader::Stage>();
+   stage->code.assign(p->pCode,p->pCode+p->codeSize/4);
+   stage->capturedBytes=capture.capturedBytes;capture.capturedBytes->fetch_add(p->codeSize,std::memory_order_relaxed);
+   capture.modules.emplace(*out,std::move(stage));
+  }
   if(p->codeSize%4==0){
    const auto words=p->codeSize/4;
    if(T().allSkins||T().renderTextures){
@@ -1963,7 +2105,57 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
 }
 void tintOnDestroyShaderModule(VkDevice d,VkShaderModule shader,const VkAllocationCallbacks* a){
  if(T().gpuEnabled())T().shaderDestroyed(gpuHandle(shader));
- tintObserve([&](auto& s){auto& dev=s.devices[d];dev.materialShaders.erase(shader);dev.skin.kernels.erase(shader);dev.skin.vertexCodes.erase(shader);dev.skin.vertexSemantics.erase(shader);});tintDestroyShaderModule.load()(d,shader,a);
+ tintObserve([&](auto& s){auto& dev=s.devices[d];dev.shaders.modules.erase(shader);dev.materialShaders.erase(shader);dev.skin.kernels.erase(shader);dev.skin.vertexCodes.erase(shader);dev.skin.vertexSemantics.erase(shader);});tintDestroyShaderModule.load()(d,shader,a);
+}
+template<class Info>void captureRenderPass(VkDevice device,const Info& info,VkRenderPass result){
+ if(!result||!info.pSubpasses||info.subpassCount>64)return;
+ auto format=[&](uint32_t attachment){
+  return info.pAttachments&&attachment<info.attachmentCount?info.pAttachments[attachment].format:VK_FORMAT_UNDEFINED;
+ };
+ std::vector<customShader::Attachments> subpasses(info.subpassCount);
+ for(unsigned i=0;i<info.subpassCount;i++){
+  const auto& sub=info.pSubpasses[i];auto& out=subpasses[i];
+  if(sub.pColorAttachments&&sub.colorAttachmentCount<=8)for(unsigned j=0;j<sub.colorAttachmentCount;j++){
+   out.color.push_back(format(sub.pColorAttachments[j].attachment));
+  }
+  if(sub.pDepthStencilAttachment){
+   const auto depth=format(sub.pDepthStencilAttachment->attachment);
+   switch(depth){
+    case VK_FORMAT_D16_UNORM_S8_UINT:case VK_FORMAT_D24_UNORM_S8_UINT:case VK_FORMAT_D32_SFLOAT_S8_UINT:
+     out.stencil=out.depth=depth;break;
+    case VK_FORMAT_S8_UINT:out.stencil=depth;break;
+    default:out.depth=depth;break;
+   }
+  }
+ }
+ tintObserve([&](auto& s){s.devices[device].shaders.attachments.insert_or_assign(result,std::move(subpasses));});
+}
+::VkResult resourceOnCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo* p,const VkAllocationCallbacks* a,VkRenderPass* out){
+ const auto result=gpuCreateRenderPass.load()(d,p,a,out);
+ if(result==VK_SUCCESS&&p&&out){captureRenderPass(d,*p,*out);}
+ return result;
+}
+::VkResult resourceOnCreateRenderPass2(VkDevice d,const VkRenderPassCreateInfo2* p,const VkAllocationCallbacks* a,VkRenderPass* out){
+ const auto result=gpuCreateRenderPass2.load()(d,p,a,out);
+ if(result==VK_SUCCESS&&p&&out){captureRenderPass(d,*p,*out);}
+ return result;
+}
+::VkResult resourceOnCreateRenderPass2KHR(VkDevice d,const VkRenderPassCreateInfo2* p,const VkAllocationCallbacks* a,VkRenderPass* out){
+ const auto result=gpuCreateRenderPass2KHR.load()(d,p,a,out);
+ if(result==VK_SUCCESS&&p&&out){captureRenderPass(d,*p,*out);}
+ return result;
+}
+void resourceOnDestroyRenderPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){
+ std::unique_lock<std::shared_mutex> lifetime(shaderObjects);
+ tintObserve([&](auto& s){
+  auto& shaders=s.devices[d].shaders;
+  shaders.attachments.erase(pass);
+  for(auto i=shaders.originals.begin();i!=shaders.originals.end();){
+   if(i->second->state.renderPass!=pass){++i;continue;}
+   i->second->alive.store(false,std::memory_order_release);i=shaders.originals.erase(i);
+  }
+ });
+ gpuDestroyRenderPass.load()(d,pass,a);
 }
 bool fixedSkinPipeline(const VkGraphicsPipelineCreateInfo& p){
  const auto* v=p.pVertexInputState;
@@ -2095,6 +2287,17 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
    dev.pipelines[out[i]]=p[i].layout;
    auto formats=fixedVertexFormats(p[i]);
    if(!formats.empty()){dev.vertexFormats.emplace(out[i],std::move(formats));}
+   auto& recipes=dev.shaders;
+   if(auto found=recipes.originals.find(out[i]);found!=recipes.originals.end()){
+    found->second->alive.store(false,std::memory_order_release);recipes.originals.erase(found);
+   }
+   if(recipes.originals.size()<ShaderPipelines::maxRecipes&&(!p[i].renderPass||gpuDestroyRenderPass.load())){
+    const auto pass=recipes.attachments.find(p[i].renderPass);
+    const auto* attachments=pass!=recipes.attachments.end()&&p[i].subpass<pass->second.size()?&pass->second[p[i].subpass]:nullptr;
+    if(auto recipe=customShader::Graphics::capture(p[i],recipes.modules,attachments)){
+     recipes.originals.emplace(out[i],std::move(recipe));
+    }
+   }
   }
   dev.skin.drawLayouts.erase(out[i]);dev.skin.rejectedLayouts.erase(out[i]);dev.skin.layoutSamples.erase(out[i]);
   for(uint32_t j=0;p[i].pStages&&j<p[i].stageCount;j++){const auto& stage=p[i].pStages[j];
@@ -2122,6 +2325,9 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
 void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCallbacks* a){
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
+  if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
+   recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
+  }
   dev.skin.drawLayouts.erase(pipeline);dev.skin.rejectedLayouts.erase(pipeline);dev.skin.layoutSamples.erase(pipeline);
   dev.skin.compute.erase(pipeline);});tintDestroyPipeline.load()(d,pipeline,a);
 }
@@ -2265,7 +2471,20 @@ void tintOnDestroyCommandPool(VkDevice d,VkCommandPool p,const VkAllocationCallb
  }else ++i;});
 }
 void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
+ {
+  std::unique_lock<std::shared_mutex> lifetime(shaderObjects);
+  tintObserve([&](auto& s){if(auto i=s.devices.find(d);i!=s.devices.end()){
+   for(auto& entry:i->second.shaders.originals){entry.second->alive.store(false,std::memory_order_release);}
+  }});
+ }
  tintObserve([&](auto& s){auto i=s.devices.find(d);if(i!=s.devices.end()){auto& dev=i->second;
+  if(dev.shaders.running.valid()){
+   const auto result=dev.shaders.running.get();
+   if(result.variant.handle){tintDestroyPipeline.load()(d,result.variant.handle,nullptr);}
+  }
+  for(const auto& entry:dev.shaders.cached){
+   if(entry.second.variant.handle){tintDestroyPipeline.load()(d,entry.second.variant.handle,nullptr);}
+  }
   if(dev.upload.fence&&upGetFenceStatus.load()(d,dev.upload.fence)!=VK_SUCCESS){upDeviceWaitIdle.load()(d);}
   if(dev.pool)tintDestroyDescriptorPool.load()(d,dev.pool,nullptr);
   for(auto sampler:dev.ownedSamplers){tintDestroySampler.load()(d,sampler,nullptr);}
@@ -2300,6 +2519,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
    for(auto value:from.skinCatalogs){to.pinCatalog(value);}
    for(auto value:from.gpuSets){to.pin(value);}
    for(auto value:from.gpuBuffers){to.pinBuffer(value);}
+   for(auto value:from.gpuPipelines){to.pinPipeline(value);}
   }
  });
 }
@@ -2995,6 +3215,7 @@ struct TextureDraw {
  };
  struct FirstImage {unsigned set,binding,id;};
  VkPipelineLayout layout{};
+ VkPipeline pipeline{},originalPipeline{};
  std::vector<Binding> bindings;
  std::vector<VertexBinding> vertices;
  std::optional<IndexBinding> index;
@@ -3414,8 +3635,15 @@ TextureExecution planTextureDraw(VkCommandBuffer command,const ms::vkcap::Render
    }
    const auto& selected=*resultFromIni;
    if(selected.unsupported||!selected.customShaders.empty()){
-    for(const auto& shader:selected.customShaders){noteUnsupportedIni(logic,profile,"run = "+shader+"：Vulkan CustomShader 未接入");}
+    for(const auto& shader:selected.customShaders){noteUnsupportedIni(logic,profile,"run = "+shader+"：找不到 CustomShader 段");}
     result.passthrough=original;return;
+   }
+   if(original)for(const auto& name:selected.shaderCalls){
+    const auto at=program.original->customShaders.find(name);
+    if(at==program.original->customShaders.end()||!at->second->reason.empty()){
+     const auto reason=at==program.original->customShaders.end()?"缺少着色器定义":at->second->reason;
+     noteUnsupportedIni(logic,profile,name+"："+reason);result.passthrough=true;return;
+    }
    }
    const bool strict=selected.skip||!selected.draws.empty();
    auto independent=[&](const auto& bindings){
@@ -3598,8 +3826,14 @@ TextureExecution planTextureDraw(VkCommandBuffer command,const ms::vkcap::Render
     const bool custom=independent(issued.bindings);
     const auto replay=issued.automatic&&custom?replayAutomaticGeometry(issued,draw,*program.original):replayDraw(issued,draw,custom);
     if(!replay){reason="绘制参数或几何范围未通过校验";reject(issued.where+" "+issued.line);return;}
+    VkPipeline variant{};
+    if(!issued.shaderStack.empty()){
+     variant=customPipeline(device,bind.pipeline,*program.original,issued.shaderStack,reason);
+     if(!variant){reject(issued.where+" "+issued.line);return;}
+    }
     auto bindings=resolveBindings(issued.bindings,*replay,custom,reason);
     if(!bindings){reject(issued.where+" "+issued.line);return;}
+    if(variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
     auto& passes=i<selected.preDraws?execution.before:execution.after;
     passes.emplace_back(*replay,std::move(*bindings));
    }
@@ -3615,6 +3849,10 @@ TextureExecution planTextureDraw(VkCommandBuffer command,const ms::vkcap::Render
     logic.engine.persistDirty=false;
    }
    if(original){undo.commit();}
+   if(!selected.shaderCalls.empty()){
+    for(const auto& pass:execution.before){if(pass.second.pipeline){bind.pinPipeline(pass.second.pipeline);}}
+    for(const auto& pass:execution.after){if(pass.second.pipeline){bind.pinPipeline(pass.second.pipeline);}}
+   }
    auto pinGeometry=[&](const TextureDraw& pass){
     for(const auto& vertex:pass.vertices){bind.pinBuffer(vertex.replacement);}
     if(pass.index){bind.pinBuffer(pass.index->replacement);}
@@ -3670,6 +3908,7 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
         replace?&vertex.replacementOffset:&vertex.originalOffset);
   }
  };
+ if(plan.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.pipeline);}
  bindTextureDraw(command,plan,true);
  bindVertices(true);
  if(plan.index){cmdBindIndexBuffer.load()(command,gpuHandle(plan.index->replacement),0,plan.index->replacementType);}
@@ -3679,6 +3918,7 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  if(plan.index){restoreIndexBuffer(command,plan.index->original,plan.index->originalOffset,plan.index->originalType,
                                    plan.index->originalSize,plan.index->originalRange);}
  bindVertices(false);
+ if(plan.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
  noteTextureDraw(command,plan);
 }
 void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecution::Pass>& passes){
@@ -4137,6 +4377,11 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
   if(n=="vkCmdDrawIndexed")return wrap(cmdDrawIndexed,real,&onCmdDrawIndexed);
  }
 #ifdef GIBOX_VK_TINT
+ if(T().renderTextures){
+#define SHADER_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
+  SHADER_PASS_HOOKS(SHADER_WRAP)
+#undef SHADER_WRAP
+ }
  if(T().renderTextures&&n=="vkCmdBindIndexBuffer2")return wrap(gpuCmdBindIndexBuffer2,real,&resourceOnCmdBindIndexRange<gpuCmdBindIndexBuffer2>);
  if(T().renderTextures&&n=="vkCmdBindIndexBuffer2KHR")return wrap(gpuCmdBindIndexBuffer2KHR,real,&resourceOnCmdBindIndexRange<gpuCmdBindIndexBuffer2KHR>);
  if((T().allSkins||T().renderTextures)&&n=="vkQueuePresentKHR")return wrap(logicQueuePresent,real,&logicOnQueuePresent);
@@ -4352,9 +4597,12 @@ struct TextureImport {
     }
    }
    addGimiTextureApi(original.files);
+   addBuiltInShaders(original.files);
    migoto::Engine verifier;verifier.load(original.files,true);
-   require(!verifier.diag.count(migoto::Diagnostic::Warning)&&!verifier.diag.count(migoto::Diagnostic::Error)&&
-           !verifier.diag.count(migoto::Diagnostic::Limitation),"含当前 Vulkan 解释器不支持的段或指令");
+   for(const auto& diagnostic:verifier.diag.list){
+    if(diagnostic.level==migoto::Diagnostic::Notice)continue;
+    throw std::runtime_error("当前 Vulkan 解释器不支持 "+diagnostic.where+" "+diagnostic.message);
+   }
    for(const auto& diagnostic:verifier.diag.list){
     if(diagnostic.message.find("找不到外部命令列表")==0||diagnostic.message.find("找不到 INI 资源")==0){
      skipped.push_back(diagnostic.where+"："+diagnostic.message);
@@ -4419,6 +4667,52 @@ struct TextureImport {
     }
    }
    require(!original.hashes.empty()||!original.shaders.empty()||!original.overrides.empty(),"没有可直接匹配的资源命令");
+   const auto& shaderFiles=doc.at("gpuShaders");
+   const bool hasShaderPack=doc.at("gpuShaderVersion").type==Json::Number&&
+                            doc.at("gpuShaderVersion").number==1&&shaderFiles.type==Json::Array&&shaderFiles.array.size()<=128;
+   std::map<std::pair<std::string,std::string>,customShader::StagePtr> compiled;
+   uint64_t compiledBytes=0;
+   if(hasShaderPack)for(size_t i=0;i<shaderFiles.array.size();i++){
+    const auto& row=shaderFiles.array[i];
+    const auto label=texdiag::str(row,"section")+" "+texdiag::str(row,"stage");
+    importRule(label,[&]{
+     const auto section=migoto::lower(jstr(row,"section",512)),stage=jstr(row,"stage",2);
+     require(migoto::customShaderSection(section)&&verifier.ini.sections.count(section)&&
+             (stage=="vs"||stage=="ps"),"SPIR-V 段或阶段无效");
+     const auto filename="shaders/"+std::to_string(i)+".spv";
+     const auto bytes=juint(row,"bytes",20,customShader::maxModuleBytes);
+     require(jstr(row,"file",64)==filename&&bytes%4==0&&compiledBytes+bytes<=(16u<<20),"SPIR-V 文件或长度无效");
+     auto input=read(file->dir+"/"+filename,size_t(bytes));
+     require(input.size()==bytes&&crc32(input.data(),input.size())==juint(row,"crc32",0,UINT32_MAX),"SPIR-V 数据不完整，请重新转换");
+     auto module=std::make_shared<customShader::Stage>();
+     module->code.resize(bytes/4);std::memcpy(module->code.data(),input.data(),bytes);
+     module->bindings=customShader::reflect(module->code,"main",stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:VK_SHADER_STAGE_FRAGMENT_BIT);
+     require(compiled.emplace(std::make_pair(section,stage),std::move(module)).second,"SPIR-V 阶段重复");
+     compiledBytes+=bytes;
+    });
+   }
+   for(const auto& row:doc.at("gpuShaderErrors").array){
+    if(row.type==Json::String){skipped.push_back("着色器转换 "+row.string.substr(0,1000));}
+   }
+   static std::atomic<uint64_t> shaderVersions{0};
+   for(const auto& [name,section]:verifier.ini.sections){
+    if(!migoto::customShaderSection(name))continue;
+    auto shader=std::make_shared<customShader::Shader>();
+    shader->version=++shaderVersions;
+    try{
+     shader->state=customShader::parseState(section);
+     for(const auto& line:section.lines){
+      const auto stage=migoto::lower(line.key);
+      if(stage!="vs"&&stage!="ps")continue;
+      require(hasShaderPack,"转换包缺少离线 SPIR-V，请用新版重新转换这个 MOD");
+      const auto module=compiled.find({name,stage});
+      require(module!=compiled.end(),"缺少可用 SPIR-V（"+stage+"），见转换日志");
+      auto& output=stage=="vs"?shader->vertex:shader->fragment;
+      if(!output){output=module->second;}
+     }
+    }catch(const std::exception& ex){shader->reason=ex.what();}
+    original.customShaders.emplace(name,std::move(shader));
+   }
    auto resource=[&](const std::string& name){
     auto found=verifier.resources.find(name);
     if(found==verifier.resources.end()&&!original.mainNs.empty()){
@@ -4485,7 +4779,7 @@ struct TextureImport {
     });
     original.images.emplace(found->first,image(asset.file,asset.width,asset.height,linear,false,0,&asset));
    }
-   require(!original.images.empty()||!original.buffers.empty(),"没有可用的 INI 资源文件");
+   require(!original.images.empty()||!original.buffers.empty()||!original.customShaders.empty(),"没有可用的 INI 资源文件");
    for(const auto& [dst,src]:verifier.copySources){
     const auto input=original.images.find(src);
     if(input==original.images.end()||verifier.copySources.count(src)||
@@ -4966,7 +5260,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    }
    else if(std::strcmp(manifest,"profile.json")==0){in.uiImage(doc);}
    else{in.loading(doc);}
-   const auto partiallyRegistered=(in.program.original&&!in.program.original->buffers.empty())||
+   const auto partiallyRegistered=(in.program.original&&(!in.program.original->buffers.empty()||!in.program.original->customShaders.empty()))||
                                   ((in.program.original||!in.program.rules.empty())&&!in.pending.empty());
    for(const auto& reason:in.skipped){
     notes.push_back(name+" / "+reason+(in.program.original?"，由原始 INI 的已识别绑定决定":
@@ -5188,6 +5482,10 @@ static uint64_t catalogMeshBytes(const Catalog& catalog){
  for(const auto& program:catalog.textures)if(program.original){
   for(const auto& entry:program.original->buffers){
    bytes+=entry.second->bytes.size()+entry.second->indexBlocks.size()*sizeof(IniGeometry::Range);
+  }
+  for(const auto& entry:program.original->customShaders){
+   if(entry.second->vertex){bytes+=entry.second->vertex->code.size()*4;}
+   if(entry.second->fragment){bytes+=entry.second->fragment->code.size()*4;}
   }
  }
  return bytes;
@@ -5416,6 +5714,7 @@ bool install(std::string& detail){
  if(vkcap::tracker().gpuEnabled()){RESOURCE_HOOKS(RESOURCE_LOAD)}
  if(vkcap::tracker().gpuBuffersEnabled()){RESOURCE_BUFFER_HOOKS(RESOURCE_LOAD)}
  if(vkcap::tracker().renderTextures){
+  SHADER_PASS_HOOKS(RESOURCE_LOAD)
   get(gpuCmdBindIndexBuffer2,"vkCmdBindIndexBuffer2");
   get(gpuCmdBindIndexBuffer2KHR,"vkCmdBindIndexBuffer2KHR");
  }
@@ -5426,6 +5725,7 @@ bool install(std::string& detail){
 #undef SKIN_HOOKS
 #undef RESOURCE_HOOKS
 #undef RESOURCE_BUFFER_HOOKS
+#undef SHADER_PASS_HOOKS
 #endif
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
  auto shape=[](void* at){uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);return isB(w0)||(isLanding(w0)&&isB(w1));};

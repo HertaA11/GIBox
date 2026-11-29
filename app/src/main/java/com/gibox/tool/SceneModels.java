@@ -107,7 +107,7 @@ final class SceneModels {
         opt.rehearsal(request->{try{return NativeBridge.rehearse(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException(e.getMessage());}});
         File library=null;boolean other=false;
         ModelConverter.Ini original=new ModelConverter.Ini(src,ini);
-        if(!ModelConverter.textureOnly(original)&&!ModelConverter.independentGeometry(original)) {
+        if(!ModelConverter.textureOnly(original)&&!ModelConverter.independentGeometry(original)&&!ModelConverter.standaloneShader(original)) {
             Collection<String> hashes=ModelConverter.overrideHashes(src,ini);Selection s=null;
             try{s=select(shared,hashes);}catch(Exception e){
                 if(otherHashes(hashes))throw e;

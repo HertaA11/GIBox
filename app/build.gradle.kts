@@ -21,7 +21,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
-                targets += "gibox"
+                targets += listOf("gibox", "gibox_shader")
                 arguments += "-DANDROID_STL=c++_static"
                 cppFlags += "-std=c++17"
             }
@@ -30,7 +30,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            version = "3.31.6"
         }
     }
     buildFeatures { compose = true }

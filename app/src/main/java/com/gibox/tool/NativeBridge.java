@@ -27,6 +27,11 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
     }
+    static synchronized byte[] graphicsShader(String root,String source,int stage) {
+        System.loadLibrary("gibox_shader");
+        return compileGraphicsSpirv(root,source,stage);
+    }
+    private static native byte[] compileGraphicsSpirv(String root,String source,int stage);
     static byte[] decodePng(byte[] source) {
         android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true; android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, bounds);

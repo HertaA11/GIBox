@@ -95,6 +95,35 @@ static void prePost(){
  e.draw(drawOf({{"ib",Ref::game(0x44444444)}},{"ib"}));CHECK_EQ(var(e,"$z"),10.0f);   // pre aborted before $z = 1; the post run is a new state
  e.draw(drawOf({{"ib",Ref::game(0x55555555)}},{"ib"}));CHECK(count(e,Diagnostic::Warning,"递归超过上限")>=1);}
 
+static void customShaders(){
+ Engine e;
+ e.load({{"","[TextureOverrideT]\nhash = 33333333\nhandling = skip\nrun = CustomShader\\Lib\\Outer\n"
+             "draw = from_caller\n"},
+         {"Library.ini","namespace = Lib\n[ResourceA]\n[ResourceB]\n"
+                        "[CustomShaderOuter]\nps = effect.hlsl\nps-t0 = ref ResourceA\n"
+                        "ps-t0 = ref ps-t1 unless_null\ndraw = 3,0\n"
+                        "pre run = CommandListInner\ndraw = 7,0\npost draw = 9,0\n"
+                        "[CommandListInner]\nrun = BuiltInCustomShaderInner\n"
+                        "[BuiltInCustomShaderInner]\ncull = none\nps-t0 = ref ResourceB\ndraw = 5,0\n"}},true);
+ e.start();
+ const auto result=e.draw(drawOf({{"ib",Ref::game(0x33333333)}},{"ib"}));
+ CHECK(!result.unsupported&&result.skip&&result.customShaders.empty());
+ CHECK_EQ(result.draws.size(),size_t(5));
+ CHECK_EQ(result.preDraws,size_t(5));
+ const std::string outer="customshader\\lib\\outer",inner="builtincustomshader\\lib\\inner";
+ CHECK(result.shaderCalls==std::vector<std::string>({outer,inner}));
+ if(result.draws.size()!=5)return;
+ const auto& draws=result.draws;
+ CHECK(draws[0].shaderStack==std::vector<std::string>({outer})&&draws[0].args.at(0)==3);
+ CHECK(draws[1].shaderStack==std::vector<std::string>({outer,inner})&&draws[1].args.at(0)==5);
+ CHECK(draws[2].shaderStack==std::vector<std::string>({outer})&&draws[2].args.at(0)==7);
+ CHECK(draws[3].shaderStack==std::vector<std::string>({outer})&&draws[3].args.at(0)==9);
+ CHECK(draws[4].shaderStack.empty()&&draws[4].fromCaller);
+ CHECK_EQ(draws[0].bindings.at("ps-t0").resource,"resource\\lib\\a");
+ CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
+ CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
+}
+
 // HackerDXGI.cpp RunFrameActions: [Present] pre, input, transitions, frame_number++, the game's Present, [Present]
 // post. A key's run list runs when the key is dispatched, before its values are applied; its post part after them.
 static void timing(){
@@ -300,7 +329,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

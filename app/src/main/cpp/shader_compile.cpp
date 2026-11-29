@@ -1,0 +1,133 @@
+#include <jni.h>
+#include <glslang/Public/ShaderLang.h>
+#include <glslang/Public/ResourceLimits.h>
+#include <SPIRV/GlslangToSpv.h>
+#include <SPIRV/spirv.hpp>
+#include <spirv-tools/libspirv.hpp>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+namespace fs=std::filesystem;
+constexpr size_t maxSource=2u<<20,maxCode=4u<<20;
+std::string readShader(const fs::path& path,size_t limit){
+ const auto bytes=fs::file_size(path);
+ if(!bytes||bytes>limit)throw std::runtime_error("Shader 文件为空或超过大小上限");
+ std::string contents(bytes,'\0');
+ std::ifstream in(path,std::ios::binary);
+ if(!in.read(contents.data(),contents.size()))throw std::runtime_error("Shader 文件不完整");
+ return contents;
+}
+bool inside(const fs::path& root,const fs::path& file){
+ const auto path=file.lexically_relative(root);
+ return !path.empty()&&*path.begin()!=".."&&!path.is_absolute();
+}
+class ModIncludes final : public glslang::TShader::Includer {
+ const fs::path root;
+ size_t total=0;
+ struct Include {
+  std::string text;
+  IncludeResult result;
+  Include(const fs::path& path,std::string contents):
+   text(std::move(contents)),result(path.string(),text.data(),text.size(),this){}
+ };
+ IncludeResult* include(const char* name,const fs::path& dir,size_t depth){
+  if(depth>24||total>=maxSource)return nullptr;
+  try{
+   std::string normalized=name;
+   for(auto& ch:normalized){if(ch=='\\'){ch='/';}}
+   if(fs::path(normalized).is_absolute())return nullptr;
+   const auto asset=fs::canonical(dir/normalized);
+   if(!inside(root,asset)||!fs::is_regular_file(asset))return nullptr;
+   auto contents=readShader(asset,maxSource-total);
+   total+=contents.size();
+   return &(new Include(asset,std::move(contents)))->result;
+  }catch(const std::exception&){return nullptr;}
+ }
+public:
+ explicit ModIncludes(fs::path dir):root(std::move(dir)){}
+ IncludeResult* includeLocal(const char* name,const char* from,size_t depth)override{
+  return include(name,fs::path(from).parent_path(),depth);
+ }
+ IncludeResult* includeSystem(const char* name,const char*,size_t depth)override{return include(name,root,depth);}
+ void releaseInclude(IncludeResult* value)override{if(value){delete static_cast<Include*>(value->userData);}}
+};
+std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage){
+ if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
+ if(stage!=0&&stage!=1)throw std::runtime_error("只接受图形 VS 和 PS");
+ auto contents=readShader(entry,maxCode);
+ if(contents.compare(0,4,"DXBC")==0||contents.compare(0,4,"DXIL")==0)
+  throw std::runtime_error("DXBC / DXIL 无法直接转换，请提供 HLSL 源码或 Vulkan SPIR-V");
+ std::vector<uint32_t> code;
+ constexpr char spvMagic[]={3,2,0x23,7};
+ if(contents.size()%4==0&&contents.size()>=20&&!std::memcmp(contents.data(),spvMagic,4)){
+  code.resize(contents.size()/4);
+  std::memcpy(code.data(),contents.data(),contents.size());
+ }else{
+  if(contents.size()>maxSource||contents.find('\0')!=std::string::npos||entry.extension()==".spv")
+   throw std::runtime_error("无效的 HLSL 或 SPIR-V 文件");
+  static const bool initialized=glslang::InitializeProcess();
+  if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
+  const auto language=stage==0?EShLangVertex:EShLangFragment;
+  glslang::TShader shader(language);
+  const auto path=entry.string();
+  const char* name=path.c_str();
+  const char* data=contents.data();
+  const int bytes=int(contents.size());
+  shader.setStringsWithLengthsAndNames(&data,&bytes,&name,1);
+  shader.setEntryPoint("main");
+  shader.setSourceEntryPoint("main");
+  shader.setPreamble(stage==0?"#define VERTEX_SHADER 1\n":"#define PIXEL_SHADER 1\n");
+  shader.setEnvInput(glslang::EShSourceHlsl,language,glslang::EShClientVulkan,100);
+  shader.setEnvClient(glslang::EShClientVulkan,glslang::EShTargetVulkan_1_1);
+  shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_3);
+  shader.setAutoMapLocations(true);
+  shader.setHlslIoMapping(true);
+  ModIncludes includes(root);
+  const auto messages=EShMessages(EShMsgReadHlsl|EShMsgSpvRules|EShMsgVulkanRules);
+  if(!shader.parse(GetDefaultResources(),100,false,messages,includes))throw std::runtime_error(shader.getInfoLog());
+  glslang::TProgram program;
+  program.addShader(&shader);
+  if(!program.link(messages)||!program.mapIO())throw std::runtime_error(program.getInfoLog());
+  glslang::GlslangToSpv(*program.getIntermediate(language),code);
+ }
+ if(code.empty()||code.size()>maxCode/4)throw std::runtime_error("SPIR-V 超出大小上限");
+ spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+ std::string error;
+ validator.SetMessageConsumer([&](auto,const char*,const spv_position_t&,const char* message){if(error.empty()){error=message;}});
+ if(!validator.Validate(code))throw std::runtime_error("SPIR-V 校验失败："+error);
+ const uint32_t model=stage==0?spv::ExecutionModelVertex:spv::ExecutionModelFragment;
+ for(size_t i=5;i<code.size();i+=code[i]>>16){
+  if((code[i]&0xffff)==spv::OpEntryPoint&&(code[i]>>16)>=5&&code[i+1]==model&&
+     std::memcmp(code.data()+i+3,"main",5)==0)return code;
+ }
+ throw std::runtime_error("缺少对应 Shader 阶段的 main 入口点");
+}
+std::string stringOf(JNIEnv* env,jstring value){
+ if(!value)throw std::runtime_error("Shader 路径缺失");
+ const auto data=env->GetStringUTFChars(value,nullptr);
+ if(!data)throw std::bad_alloc();
+ const std::string out(data);
+ env->ReleaseStringUTFChars(value,data);
+ return out;
+}
+}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileGraphicsSpirv(
+  JNIEnv* env,jclass,jstring root,jstring entry,jint stage){
+ try{
+  const auto code=shaderCode(fs::canonical(stringOf(env,root)),fs::canonical(stringOf(env,entry)),stage);
+  const auto size=jsize(code.size()*sizeof(uint32_t));
+  const auto result=env->NewByteArray(size);
+  if(result){env->SetByteArrayRegion(result,0,size,reinterpret_cast<const jbyte*>(code.data()));}
+  return result;
+ }catch(const std::exception& ex){
+  if(!env->ExceptionCheck()){
+   if(const auto type=env->FindClass("java/lang/IllegalArgumentException"))env->ThrowNew(type,ex.what());
+  }
+  return nullptr;
+ }
+}

@@ -631,6 +631,38 @@ static void ordinaryTextureTrial(){
  dev.vertexFormats[other][0].stride=16;
  calls.clear();resourceOnCmdDraw(command,6,1,0,0);
  assert(indexedCalls.empty()&&(calls==std::vector<uintptr_t>{6}));
+
+ // A CustomShader must keep the caller until every replay can execute, then restore the pipeline after each draw.
+ ini.buffers.clear();
+ ini.files={{"","[TextureOverrideShader]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 12\nhandling = skip\n"
+  "run = CustomShaderScoped\n[CustomShaderScoped]\ncull = none\ndraw = 6, 0\ndraw = 6, 6\n"}};
+ auto effect=std::make_shared<customShader::Shader>();
+ effect->version=1;
+ effect->state.rasterTouched=true;effect->state.cull=VK_CULL_MODE_NONE;
+ ini.customShaders.emplace("customshaderscoped",effect);
+ auto recipe=std::make_shared<customShader::Graphics>();
+ auto module=std::make_shared<customShader::Stage>();module->code={0x07230203};
+ for(auto& stage:recipe->stages){stage.module=module;}
+ dev.shaders.originals.emplace(other,recipe);
+ tintCreateShaderModule=+[](VkDevice,const VkShaderModuleCreateInfo*,const VkAllocationCallbacks*,VkShaderModule* out){
+  *out=fake<VkShaderModule>(532);return VK_SUCCESS;
+ };
+ tintDestroyShaderModule=+[](VkDevice,VkShaderModule,const VkAllocationCallbacks*){};
+ tintCreateGraphicsPipelines=+[](VkDevice,VkPipelineCache,uint32_t n,const VkGraphicsPipelineCreateInfo* p,
+                                 const VkAllocationCallbacks*,VkPipeline* out){
+  assert(n==1&&p->pRasterizationState->cullMode==VK_CULL_MODE_NONE);
+  *out=fake<VkPipeline>(533);return VK_SUCCESS;
+ };
+ tintDestroyPipeline=+[](VkDevice,VkPipeline,const VkAllocationCallbacks*){};
+ tintCmdBindPipeline=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipeline p){calls.push_back(gpuHandle(p));};
+ indexTextureHashes();dev.textureLogic.clear();
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{12})&&dev.shaders.pending.size()==1);
+ serviceCustomShaders(device,dev);dev.shaders.running.wait();serviceCustomShaders(device,dev);
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{533,6,504,533,6,504}));
+ assert(dev.shaders.pending.empty()&&tintState().commands.at(command).second.gpuPipelines.count(fake<VkPipeline>(533)));
+ std::cout<<"Vulkan CustomShader: PASS (background variant, all-pass fallback, repeated binds and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
 static void registryReloadTrial(){

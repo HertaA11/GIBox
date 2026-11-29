@@ -56,7 +56,8 @@ struct DrawInfo {
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
 };
-struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;};
+struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
+ std::vector<std::string> shaderStack{};};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -66,6 +67,7 @@ struct DrawResult {
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
+ std::vector<std::string> shaderCalls;
 };
 
 // Everything that happened, in order; tests compare these against upstream's semantics.
@@ -109,6 +111,7 @@ struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
+ std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
 };
@@ -290,7 +293,44 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
 struct Skip:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
-struct CustomShaderRun:Command {Kind kind()const override{return Kind::CustomShader;}std::string name,where;void run(RunState& s)override{s.e.note(Event::Unported,where,"run = "+name);if(s.result)s.result->customShaders.push_back(name);}};
+inline bool customShaderSection(const std::string& name){
+ return istarts(name,"CustomShader")||istarts(name,"BuiltInCustomShader");
+}
+inline bool customShaderSetting(const std::string& key){
+ static const std::set<std::string> settings{
+  "vs","hs","ds","gs","ps","cs","flags","max_executions_per_frame",
+  "blend","alpha","mask","alpha_to_coverage","sample_mask","blend_state_merge",
+  "depth_enable","depth_write_mask","depth_func","stencil_enable","stencil_read_mask","stencil_write_mask",
+  "stencil_front","stencil_back","stencil_ref","depth_stencil_state_merge",
+  "fill","cull","front","depth_bias","depth_bias_clamp","slope_scaled_depth_bias",
+  "depth_clip_enable","scissor_enable","multisample_enable","antialiased_line_enable","rasterizer_state_merge","topology","sampler"
+ };
+ return settings.count(key)||startsWith(key,"blend[")||startsWith(key,"alpha[")||
+        startsWith(key,"mask[")||startsWith(key,"blend_factor[");
+}
+struct CustomShaderRun:Command {
+ Kind kind()const override{return Kind::CustomShader;}
+ std::string name,where;
+ ListSection* target=nullptr;
+ void run(RunState& s)override{
+  if(!s.result||!target){
+   s.e.note(Event::Unported,where,"run = "+name);
+   if(s.result){s.result->customShaders.push_back(name);}
+   return;
+  }
+  if(s.shaderStack.size()>=32){
+   s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+"：CustomShader 嵌套超过上限");return;
+  }
+  const auto id=lower(target->name);
+  s.result->shaderCalls.push_back(id);
+  s.shaderStack.push_back(id);
+  s.e.note(Event::Run,where,target->name);
+  const bool saved=s.post;
+  s.post=false;s.e.runList(target->pre,s);
+  s.post=true;s.e.runList(target->post,s);
+  s.post=saved;s.shaderStack.pop_back();
+ }
+};
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
@@ -324,7 +364,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;
+ void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.shaderStack=s.shaderStack;
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
@@ -385,7 +425,7 @@ inline const std::set<std::string>& overrideKeys(){static const std::set<std::st
 inline void Engine::parseList(ListSection& ls,const std::vector<Line>& lines,const std::set<std::string>& whitelist){
  Scope scope;scope.levels.emplace_front();ls.pre.post=false;ls.post.post=true;ls.pre.section=ls.post.section=ls.name;
  for(auto& line:lines){std::string key=lower(line.key),val=lower(line.val),raw=lower(line.raw);
-  if(whitelist.count(key))continue;
+  if(whitelist.count(key)||(customShaderSection(ls.name)&&customShaderSetting(key)))continue;
   CommandList* target=&ls.pre;CommandList* explicitList=nullptr;std::string k=key;
   if(startsWith(key,"post ")){k=trim(key.substr(5));target=&ls.post;explicitList=&ls.post;}else if(startsWith(key,"pre ")){k=trim(key.substr(4));explicitList=&ls.pre;}
   try{if(!parseLine(ls,scope,line,k,val,raw,explicitList,*target))warning("["+ls.name+"] @ "+line.ns,"无法识别的条目："+line.raw);}
@@ -434,7 +474,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
  if(key=="run"){
   if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->where=where;c->line=line.raw;
    if(!referenceOnly){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
-   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+   else{c->target=listSection(val,ns);}
+   add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
     limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
@@ -477,6 +518,12 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     else if(option=="unless_null"){c->unlessNull=true;}
     else{c->copyOption=true;c->transform|=option!="copy";}
     rest=trim(rest.substr(space+1));
+   }
+   // GIMI libraries also put unless_null after the source, e.g. ref ps-t0 unless_null.
+   const auto suffix=rest.find_last_of(" \t");
+   if(referenceOnly&&suffix!=std::string::npos&&rest.substr(suffix+1)=="unless_null"){
+    c->unlessNull=true;
+    rest=trim(rest.substr(0,suffix));
    }
    auto missingResource=[&](const std::string& resource){
     if(!referenceOnly)return false;
@@ -561,7 +608,8 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
  for(auto& f:files)ini.add(f,[this](const std::string& cond,const std::string& ns){bool ok;float v=staticValue(lower(cond),ns,"include 条件",ok);return ok&&v!=0;});
  std::vector<Line> constants;parseConstantsGlobals(constants);
  // Every command list section exists before any is parsed, so a run may name one defined later.
- for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||(!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex")||istarts(s.name,"CustomShader")||istarts(s.name,"BuiltInCustomShader")||istarts(s.name,"Clear"))continue;
+ for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||
+  (!vulkanShaders&&(istarts(s.name,"ShaderOverride")||customShaderSection(s.name)))||istarts(s.name,"ShaderRegex")||istarts(s.name,"Clear"))continue;
   auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;lists[kv.first]=std::move(ls);}
  for(auto& kv:ini.sections){const Section& s=kv.second;
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);

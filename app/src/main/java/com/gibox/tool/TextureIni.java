@@ -12,12 +12,22 @@ final class TextureIni {
     private final LinkedHashMap<File,String> sources = new LinkedHashMap<>();
     final Map<String,File> files = new HashMap<>();
     private final Map<String,File> buffers = new LinkedHashMap<>();
+    private final Map<String,Map<String,File>> shaders = new LinkedHashMap<>();
+    private final List<String> shaderErrors = new ArrayList<>();
     boolean hasOverrides;
     private int bytes;
 
     private TextureIni(File root) throws Exception { this.root=root.getCanonicalFile(); }
 
     private static String lower(String value) { return value.toLowerCase(Locale.ROOT); }
+    static boolean shaderSection(String value) {
+        return value.startsWith("customshader")||value.startsWith("builtincustomshader");
+    }
+    private static String qualified(String section,String namespace) {
+        if(namespace.isEmpty())return section;
+        int n=section.startsWith("builtincustomshader")?"builtincustomshader".length():"customshader".length();
+        return section.substring(0,n)+"\\"+lower(namespace)+"\\"+section.substring(n);
+    }
 
     static boolean geometryAsset(String filename) {
         return lower(filename).matches(".*\\.(ib|vb[0-9]*|buf|bin)");
@@ -33,8 +43,8 @@ final class TextureIni {
             if(ini.sources.containsKey(file)||!Importer.inside(file,root))continue;
             String source=ModConfig.source(file);
             String low=lower(source);
-            if(namespace(source,"").isEmpty()||!low.contains("[commandlist")||
-                low.contains("[textureoverride")||low.contains("[shaderoverride")||low.contains("[customshader"))continue;
+            if(namespace(source,"").isEmpty()||(!low.contains("[commandlist")&&!low.contains("[customshader")&&!low.contains("[builtincustomshader"))||
+                low.contains("[textureoverride")||low.contains("[shaderoverride"))continue;
             ini.add(file,log);
         }
         @SuppressWarnings("unchecked")
@@ -56,6 +66,21 @@ final class TextureIni {
                     continue;
                 }
                 int eq=line.indexOf('=');
+                if(eq>=0&&shaderSection(section)){
+                    String key=lower(line.substring(0,eq).trim());
+                    if(!key.equals("vs")&&!key.equals("ps"))continue;
+                    String resource=qualified(section,ns);
+                    String path=line.substring(eq+1).replace("\"","").trim();
+                    Map<String,File> stages=ini.shaders.computeIfAbsent(resource,k->new LinkedHashMap<>());
+                    try{
+                        File stage=TextureDiag.resolve(ini.root,file.getParentFile(),path);
+                        if(!stage.isFile())throw new IllegalArgumentException("找不到 Shader 文件 "+path);
+                        stages.putIfAbsent(key,stage);
+                    }catch(IllegalArgumentException e){
+                        ini.shaderErrors.add(resource+" "+key+"："+e.getMessage());
+                    }
+                    continue;
+                }
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
                 boolean geometry=geometryAsset(path);
@@ -120,6 +145,14 @@ final class TextureIni {
     }
 
     boolean hasGeometry() { return hasOverrides&&!buffers.isEmpty(); }
+    boolean hasShaders() {
+        if(!hasOverrides)return false;
+        for(String source:sources.values()){
+            if(lower(source).matches("(?s).*\\[\\s*(builtin)?customshader.*")||
+               lower(source).matches("(?m)(?s).*^\\s*(?:pre\\s+|post\\s+)?run\\s*=\\s*builtincustomshader.*"))return true;
+        }
+        return false;
+    }
 
     void write(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
         List<Object> includes=new ArrayList<>();
@@ -132,6 +165,7 @@ final class TextureIni {
         }
         manifest.put("gpuIni","source.ini");
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);
+        if(hasShaders())writeShaders(dir,manifest,log);
         if(!buffers.isEmpty()){
             List<Object> assets=new ArrayList<>();
             long bytes=0;
@@ -155,5 +189,36 @@ final class TextureIni {
                 log.append("Vulkan 原始 INI：保留 ").append(assets.size()).append(" 个独立缓冲区，共 ").append(bytes).append(" 字节\n");
             }
         }
+    }
+
+    private void writeShaders(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
+        List<Object> stages=new ArrayList<>();
+        long bytes=0;
+        for(Map.Entry<String,Map<String,File>> section:shaders.entrySet()){
+            for(Map.Entry<String,File> stage:section.getValue().entrySet()){
+                String label=section.getKey()+" "+stage.getKey();
+                try{
+                    Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
+                    byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
+                        stage.getKey().equals("vs")?0:1);
+                    Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
+                    String file="shaders/"+stages.size()+".spv";
+                    Files.createDirectories(new File(dir,"shaders").toPath());
+                    Files.write(new File(dir,file).toPath(),code);
+                    java.util.zip.CRC32 crc=new java.util.zip.CRC32();
+                    crc.update(code);
+                    stages.add(Json.of("section",section.getKey(),"stage",stage.getKey(),"file",file,"bytes",code.length,"crc32",crc.getValue()));
+                    bytes+=code.length;
+                    log.append("vulkan-shader-compiled ").append(label).append(" ").append(code.length).append(" 字节\n");
+                }catch(Exception|LinkageError e){
+                    String message=String.valueOf(e.getMessage());
+                    shaderErrors.add(label+"："+message.substring(0,Math.min(1500,message.length())));
+                }
+            }
+        }
+        manifest.put("gpuShaderVersion",1);
+        manifest.put("gpuShaders",stages);
+        if(!shaderErrors.isEmpty())manifest.put("gpuShaderErrors",shaderErrors);
+        for(String error:shaderErrors)log.append("vulkan-shader-unsupported ").append(error).append('\n');
     }
 }

@@ -410,6 +410,21 @@ public final class ModelConverter {
         }
         return vertex&&!splitSkin&&(draw||typedVertex&&ordinaryIndexed);
     }
+    static boolean standaloneShader(Ini ini){
+        boolean shader=false;
+        for(Section section:ini.sections.values()){
+            final String name=lower(section.name);
+            shader|=TextureIni.shaderSection(name);
+            for(String line:section.lines){
+                String[] field=kv(line);
+                if(field==null)continue;
+                if(name.startsWith("resource")&&field[0].equals("filename")&&
+                   TextureIni.geometryAsset(field[1].replace("\"","")))return false;
+                if(field[0].matches("(?:(?:pre|post)\\s+)?run")&&TextureIni.shaderSection(lower(field[1])))shader=true;
+            }
+        }
+        return shader;
+    }
     static final int MAX_ASSIGNMENTS=4096;
     private static final Pattern CONDITION_VAR=Pattern.compile("\\$[a-z_][a-z0-9_]*");
     private static boolean controlSection(String name){String n=lower(name);return n.startsWith("key")||n.equals("present")||n.equals("constants");}
@@ -1462,7 +1477,7 @@ public final class ModelConverter {
         Ini ini=new Ini(src,o.ini);ini.pcTextures=o.pcTextures;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
-        if(o.textureMods&&(textureOnly(ini)||independentGeometry(ini)))return TextureMod.install(src,ini,id,dest,o,decoder,log);
+        if(o.textureMods&&(textureOnly(ini)||independentGeometry(ini)||standaloneShader(ini)))return TextureMod.install(src,ini,id,dest,o,decoder,log);
         check(!Characters.isScene(id)||!o.sceneTargets.isEmpty()||o.gpuScene,"场景网格 MOD 需要先按 hash 匹配目标和内置骨骼");
         log.append("模型主 INI：").append(ini.file.getName()).append('\n');
         for(File sibling:ModConfig.allInis(src))if(!sibling.getCanonicalFile().equals(ini.file.getCanonicalFile()))log.append("未导入辅助 INI：").append(src.toPath().relativize(sibling.toPath())).append("（帮助、菜单或独立贴图配置；不包含在本次模型转换中）\n");

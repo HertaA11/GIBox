@@ -20,7 +20,7 @@ jobs:
         with:
           gradle-version: '9.7.1'
       # compileSdk 37.1 and build-tools are downloaded by AGP (licenses accepted by setup-android).
-      - run: sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - run: sdkmanager 'ndk;27.2.12479018' 'cmake;3.31.6'
       - run: python3 tools/check_source.py && python3 tools/test_host.py
       - name: Decode signing keystore
         id: keystore
