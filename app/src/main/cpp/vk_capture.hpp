@@ -264,28 +264,99 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
 
 // The buffers, memory bindings and host mappings needed to find index data in CPU memory: a staging buffer copied
 // into an index buffer (read when the copy is recorded), or an index buffer in mapped memory (read at its first bind).
+struct RenderPerf {
+ using Clock=std::chrono::steady_clock;
+ enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,TimeCount };
+ enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,SkinHit,SkinMiss,SkinUnmatched,
+              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,CountCount };
+ std::atomic<bool> enabled{false};
+ std::array<std::atomic<uint64_t>,CountCount> counts{};
+ std::array<std::atomic<uint64_t>,TimeCount> samples{},times{};
+ std::array<std::atomic<uint64_t>,513> frames{};
+ std::atomic<uint64_t> previousPresent{0},frameNs{0};
+ static uint64_t nanos(){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();}
+ void count(Count id,uint64_t value=1){
+  if(enabled.load(std::memory_order_relaxed)){counts[id].fetch_add(value,std::memory_order_relaxed);}
+ }
+ bool sample(Time id)const{
+  static thread_local std::array<unsigned,TimeCount> sequence{};
+  return enabled.load(std::memory_order_relaxed)&&(!(sequence[id]++&63u)||id==Unity);
+ }
+ void duration(Time id,uint64_t ns){
+  samples[id].fetch_add(1,std::memory_order_relaxed);times[id].fetch_add(ns,std::memory_order_relaxed);
+ }
+ struct Scope {
+  RenderPerf& perf;Time id;uint64_t start;
+  Scope(RenderPerf& p,Time i):perf(p),id(i),start(p.sample(i)?nanos():0){}
+  ~Scope(){if(start){perf.duration(id,nanos()-start);}}
+ };
+ void present(){
+  if(!enabled.load(std::memory_order_relaxed))return;
+  const auto now=nanos(),last=previousPresent.exchange(now,std::memory_order_relaxed);
+  if(!last||now<=last)return;
+  const auto ns=now-last;
+  frames[std::min<uint64_t>((ns+249999)/250000,frames.size()-1)].fetch_add(1,std::memory_order_relaxed);
+  frameNs.fetch_add(ns,std::memory_order_relaxed);
+ }
+ std::string report(){
+  constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged",
+   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow"};
+  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit"};
+  std::string line;
+  std::array<uint64_t,CountCount> measured{};
+  for(size_t i=0;i<counts.size();i++){
+   measured[i]=counts[i].exchange(0,std::memory_order_relaxed);
+   line+=std::string(names[i])+"="+std::to_string(measured[i])+" ";
+  }
+  const auto rate=[&](Count hit,Count miss){const auto n=measured[hit]+measured[miss];return n?measured[hit]*100/n:0;};
+  line+="skin_cache_hit_pct="+std::to_string(rate(SkinHit,SkinMiss))+" draw_cache_hit_pct="+std::to_string(rate(DrawHit,DrawMiss))+" ";
+  for(size_t i=0;i<times.size();i++){
+   const auto n=samples[i].exchange(0,std::memory_order_relaxed),ns=times[i].exchange(0,std::memory_order_relaxed);
+   line+=std::string(timing[i])+"_samples="+std::to_string(n)+" "+timing[i]+"_avg_us="+std::to_string(n?ns/n/1000:0)+" ";
+  }
+  std::array<uint64_t,513> histogram{};
+  uint64_t total=0;
+  for(size_t i=0;i<frames.size();i++){histogram[i]=frames[i].exchange(0,std::memory_order_relaxed);total+=histogram[i];}
+  auto percentile=[&](unsigned p){
+   if(!total)return uint64_t(0);
+   const auto target=(total*p+99)/100;uint64_t accumulated=0;
+   for(size_t i=0;i<histogram.size();i++){accumulated+=histogram[i];if(accumulated>=target)return uint64_t(i)*250;}
+   return uint64_t(0);
+  };
+  const auto elapsed=frameNs.exchange(0,std::memory_order_relaxed);
+  return line+"frames="+std::to_string(total)+" frame_avg_us="+std::to_string(total?elapsed/total/1000:0)+
+         " frame_p95_us="+std::to_string(percentile(95))+" frame_p99_us="+std::to_string(percentile(99))+
+         " frame_tail_128ms="+std::to_string(histogram.back());
+ }
+};
 class Tracker : public Registration {
+public:
+ RenderPerf perf;
+private:
  struct UploadHash {uint32_t value=0;uint8_t widths=0;}; // bit 0: raw 16-bit input, bit 1: raw 32-bit input
  struct Upload {uint64_t seq,offset,bytes;std::array<UploadHash,12> hashes{};size_t count=0;};
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
- struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
+ struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
   std::vector<Upload> matches;std::vector<ResourceSpan> signatures;};
- struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0;};
+ struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes,format;uint64_t generation;
-  std::map<std::pair<unsigned,unsigned>,uint32_t> hashes{};};
+  std::map<std::pair<unsigned,unsigned>,uint32_t> hashes{};uint64_t readVersion=0;};
  struct View {uint64_t image,generation,id;unsigned mip,layer;};
- struct Pipeline {uint64_t layout=0;std::map<unsigned,uint32_t> stages;};
+ struct Pipeline {uint64_t layout=0;std::map<unsigned,uint32_t> stages;uint64_t readVersion=0;};
  using DescriptorKey=std::pair<unsigned,unsigned>;
  struct DescriptorLayout {std::vector<DescriptorKey> dynamic;std::map<unsigned,unsigned> counts;};
- struct DescriptorSet {uint64_t generation,pool;std::shared_ptr<const DescriptorLayout> layout{};std::map<DescriptorKey,ResourceBinding> slots{};};
+ struct DescriptorSet {uint64_t generation,pool;std::shared_ptr<const DescriptorLayout> layout{};std::map<DescriptorKey,ResourceBinding> slots{};uint64_t readVersion=0;};
  struct BoundSet {uint64_t handle=0,generation=0;std::map<DescriptorKey,uint32_t> offsets{};};
  struct Bindings {uint64_t pipeline=0,layout=0;std::array<BoundSet,8> sets{};};
+ enum class DependencyKind { Buffer,Image,View,Descriptor,Pipeline };
+ struct Dependency {DependencyKind kind;uint64_t handle,version;};
  struct Command {
   std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;
-  uint64_t observedAt=0;
+  uint64_t observedAt=0,checkedAt=0;
   std::vector<ResourceMatch> observed;
+  std::vector<Dependency> dependencies;
  };
  static constexpr uint32_t noWrite=~0u;
  struct PendingWrite {
@@ -326,7 +397,10 @@ class Tracker : public Registration {
  std::vector<SkinLayoutMiss> skinLayoutMisses;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0;
- uint64_t graphicsEpoch=1;
+ uint64_t graphicsEpoch=1,resourceVersion=0;
+ struct MappedHash {uint64_t generation,mapping;std::vector<uint8_t> data;uint32_t hash=0;};
+ std::unordered_map<uint64_t,MappedHash> mappedSkin;
+ size_t mappedSkinBytes=0;
  static constexpr uint32_t indexUsage=0x40,transferSrc=0x1,resourceUsages=0xf0;
  static constexpr size_t maxBlob=64u<<20,maxQueue=65536,maxResourceWrites=2048;
  static bool skinSize(uint64_t n){return n==335880||n==268704;}
@@ -336,22 +410,52 @@ class Tracker : public Registration {
   const auto rel=from-x->second.offset;if(rel>x->second.size||size>x->second.size-rel)return nullptr;
   return x->second.base+rel;}
  static bool overlaps(uint64_t a,uint64_t n,uint64_t b,uint64_t s){return a<b+s&&b<a+n;}
+ uint64_t dependencyVersion(DependencyKind kind,uint64_t handle)const{
+  switch(kind){
+   case DependencyKind::Buffer:{auto at=buffers.find(handle);return at==buffers.end()?0:at->second.readVersion;}
+   case DependencyKind::Image:{auto at=images.find(handle);return at==images.end()?0:at->second.readVersion;}
+   case DependencyKind::View:{auto at=views.find(handle);return at==views.end()?0:at->second.id;}
+   case DependencyKind::Descriptor:{auto at=descriptors.find(handle);return at==descriptors.end()?0:at->second.readVersion;}
+   case DependencyKind::Pipeline:{auto at=pipelines.find(handle);return at==pipelines.end()?0:at->second.readVersion;}
+  }
+  return 0;
+ }
+ void invalidate(Command& state,RenderPerf::Count reason){
+  if(state.observedAt){state.observedAt=0;perf.count(reason);}
+ }
+ uint32_t mappedCrc(const void* bytes,size_t size){
+  if(!perf.enabled.load(std::memory_order_relaxed))return crc32c(0,bytes,size);
+  const auto start=RenderPerf::nanos();
+  const auto hash=crc32c(0,bytes,size);
+  perf.count(RenderPerf::CrcCalls);perf.count(RenderPerf::CrcBytes,size);perf.count(RenderPerf::CrcNs,RenderPerf::nanos()-start);
+  return hash;
+ }
  void remember(const PendingWrite& w){
   if(w.image){auto i=images.find(w.handle);if(i==images.end()||i->second.generation!=w.generation)return;
-   const auto key=std::make_pair(w.mip,w.layer);if(w.hash)i->second.hashes[key]=*w.hash;else i->second.hashes.erase(key);return;}
+   const auto key=std::make_pair(w.mip,w.layer);if(w.hash)i->second.hashes[key]=*w.hash;else i->second.hashes.erase(key);
+   i->second.readVersion=++resourceVersion;return;}
   auto it=buffers.find(w.handle);if(it==buffers.end()||it->second.generation!=w.generation)return;
   auto& a=it->second.signatures;a.erase(std::remove_if(a.begin(),a.end(),[&](const auto& r){return overlaps(w.offset,w.size,r.offset,r.size);}),a.end());
   if(w.hash){if(a.size()>=16)a.erase(a.begin());a.push_back({w.offset,w.size,*w.hash});}
+  it->second.readVersion=++resourceVersion;
  }
  void saveWrite(uintptr_t command,const PendingWrite& w){
   if(!w.image){
    if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){++found->second.skinRevision;}
   }
-  if(!command){remember(w);++graphicsEpoch;return;}
-  if(auto at=commands.find(command);at!=commands.end()){at->second.observedAt=0;}
+  if(!command){remember(w);return;}
+  if(auto at=commands.find(command);at!=commands.end()&&at->second.observedAt){
+   const auto kind=w.image?DependencyKind::Image:DependencyKind::Buffer;
+   if(std::any_of(at->second.dependencies.begin(),at->second.dependencies.end(),[&](const auto& dependency){
+    return dependency.kind==kind&&dependency.handle==w.handle;
+   })){invalidate(at->second,RenderPerf::DrawContent);}
+  }
   auto& writes=pending[command];
   if(writes.ordered.size()<maxResourceWrites)writes.append(w);
-  else pendingOverflow.insert(command);
+  else{
+   pendingOverflow.insert(command);
+   if(auto at=commands.find(command);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
+  }
  }
  template<class Predicate>
  const PendingWrite* latestWrite(uintptr_t command,bool image,uint64_t handle,Predicate match)const{
@@ -375,7 +479,7 @@ class Tracker : public Registration {
    return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
   }))return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
-  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n))return crc32c(0,p,size_t(n));
+  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n))return mappedCrc(p,size_t(n));
   for(auto it=b.signatures.rbegin();it!=b.signatures.rend();++it)if(use(it->offset,it->size))return it->hash;
   return {};
  }
@@ -445,7 +549,9 @@ class Tracker : public Registration {
    for(const auto& rule:rules->second){skinIndexUploads.insert(rule.profile);}
   }
   if(auto route=skinRoutes.find(hash);route!=skinRoutes.end()){skinIndexUploads.insert(route->second.profile);}
+  if(!skinIndexUploads.empty()||!renderIndexUploads.empty()){indexUploadPending.store(true,std::memory_order_release);}
  }
+ std::atomic<bool> indexUploadPending{false};
  Profiles skinIndexUploads,renderIndexUploads;
  void add(const uint8_t* p,uint64_t n,uint64_t buffer,Buffer& dst,uint64_t offset,const char* via){st.uploads++;st.bytes+=n;
   if(!probing()&&out.size()>=maxQueue){st.dropped++;return;}
@@ -525,7 +631,9 @@ public:
  }
  bool gpuBuffersEnabled()const{return gpuEnabled()||(allSkins&&logicResources);}
  std::pair<Profiles,Profiles> takeIndexUploads(){
+  if(!indexUploadPending.load(std::memory_order_acquire))return {};
   std::lock_guard<std::mutex> lock(m);
+  indexUploadPending.store(false,std::memory_order_relaxed);
   std::pair<Profiles,Profiles> result;
   result.first.swap(skinIndexUploads);result.second.swap(renderIndexUploads);return result;
  }
@@ -559,19 +667,36 @@ public:
   return ref;
  }
  void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
+  RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
   result.clear();
   const auto at=commands.find(command);if(at==commands.end())return;
   auto& state=at->second;
-  if(state.observedAt==graphicsEpoch){result.assign(state.observed.begin(),state.observed.end());return;}
+  if(state.observedAt==graphicsEpoch){
+   if(state.checkedAt==resourceVersion||std::all_of(state.dependencies.begin(),state.dependencies.end(),[&](const auto& dependency){
+    return dependency.version==dependencyVersion(dependency.kind,dependency.handle);
+   })){
+    state.checkedAt=resourceVersion;
+    perf.count(RenderPerf::DrawHit);result.assign(state.observed.begin(),state.observed.end());return;
+   }
+   perf.count(RenderPerf::DrawContent);
+  }else if(state.observedAt){perf.count(RenderPerf::DrawOverflow);}
+  perf.count(RenderPerf::DrawMiss);
+  state.checkedAt=resourceVersion;
+  state.dependencies.clear();
+  auto depend=[&](DependencyKind kind,uint64_t handle,uint64_t version){
+   if(handle){state.dependencies.push_back({kind,handle,version});}
+  };
   for(unsigned i=0;i<at->second.vertices.size();i++){
    const auto& vertex=at->second.vertices[i];
    if(vertex.generation){
+    depend(DependencyKind::Buffer,vertex.handle,dependencyVersion(DependencyKind::Buffer,vertex.handle));
     if(const auto hash=bufferResource(command,vertex,false,false)){result.push_back({{ResourceKind::Vertex,0,i},*hash});}
    }
   }
   const auto& graphics=at->second.graphics;
   const auto pipeline=pipelines.find(graphics.pipeline);
+  depend(DependencyKind::Pipeline,graphics.pipeline,pipeline==pipelines.end()?0:pipeline->second.readVersion);
   if(pipeline!=pipelines.end()&&!pendingOverflow.count(command)){
    for(const auto& [stage,hash]:pipeline->second.stages){result.push_back({{ResourceKind::Shader,0,stage},hash});}
   }
@@ -581,13 +706,20 @@ public:
   const auto& sets=graphics.sets;
   for(unsigned i=0;i<sets.size();i++){
    const auto d=descriptors.find(sets[i].handle);
+   depend(DependencyKind::Descriptor,sets[i].handle,d==descriptors.end()?0:d->second.readVersion);
    if(d==descriptors.end()||d->second.generation!=sets[i].generation)continue;
    for(const auto& [key,resource]:d->second.slots){
     if(key.second||!resource.generation)continue;
     std::optional<uint32_t> hash;
     if(resource.kind==ResourceKind::Texture){
+     const auto view=views.find(resource.handle);
+     depend(DependencyKind::View,resource.handle,view==views.end()?0:view->second.id);
+     if(view!=views.end()){
+      depend(DependencyKind::Image,view->second.image,dependencyVersion(DependencyKind::Image,view->second.image));
+     }
      hash=textureResource(command,resource.handle,resource.generation);
     }else if(resource.kind==ResourceKind::Constant){
+     depend(DependencyKind::Buffer,resource.handle,dependencyVersion(DependencyKind::Buffer,resource.handle));
      auto buffer=resource;
      if(auto offset=sets[i].offsets.find(key);offset!=sets[i].offsets.end()){
       if(offset->second>~0ull-buffer.offset)continue;
@@ -626,15 +758,51 @@ public:
  std::optional<uint32_t> liveStorage(uintptr_t command,uint64_t handle,uint64_t bytes){
   std::lock_guard<std::mutex> lock(m);return bufferResource(command,{ResourceKind::Storage,handle,0,bytes});
  }
- SkinInputIdentity skinInput(uintptr_t command,uint64_t handle,uint64_t bytes,bool hash){
+ SkinInputIdentity skinInput(uintptr_t command,uint64_t handle,uint64_t bytes,bool validate){
+  SkinInputIdentity identity;
+  MappedHash snapshot{};
+  {
+   std::lock_guard<std::mutex> lock(m);
+   const auto found=buffers.find(handle);
+   if(found==buffers.end()||!bytes||pendingOverflow.count(command)||!found->second.bound||bytes>found->second.size)return {};
+   const auto& input=found->second;
+   identity={input.generation,input.skinRevision,bytes,{}};
+   if(!validate)return identity;
+   const auto* address=host(input,0,bytes);
+   if(!address||latestWrite(command,false,handle,[&](const auto& write){
+    return write.generation==input.generation&&write.offset<bytes;
+   })){
+    identity.hash=bufferResource(command,{ResourceKind::Vertex,handle,0,bytes},true,false);
+    return identity;
+   }
+   snapshot.generation=input.generation;snapshot.mapping=maps.at(input.memory).version;
+   const auto existing=mappedSkin.find(handle);
+   if(existing!=mappedSkin.end()&&existing->second.generation==snapshot.generation&&
+      existing->second.mapping==snapshot.mapping&&existing->second.data.size()==bytes&&
+      !std::memcmp(existing->second.data.data(),address,size_t(bytes))){
+    identity.hash=existing->second.hash;perf.count(RenderPerf::MappedEqual);return identity;
+   }
+   // Copy while vkUnmapMemory/vkFreeMemory cannot retire the address. CRC only traverses the owned copy.
+   snapshot.data.assign(address,address+bytes);
+  }
+  snapshot.hash=mappedCrc(snapshot.data.data(),snapshot.data.size());
   std::lock_guard<std::mutex> lock(m);
-  const auto found=buffers.find(handle);
-  if(found==buffers.end()||pendingOverflow.count(command)||!found->second.bound||bytes>found->second.size)return {};
-  const auto& input=found->second;
-  // Persist identity for uploaded resources. A host mapping can be modified without a recorded Vulkan write.
-  const auto address=host(input,0,bytes);
-  const auto raw=(hash||address)?bufferResource(command,{ResourceKind::Vertex,handle,0,bytes},true):std::nullopt;
-  return {input.generation,input.skinRevision,bytes,raw};
+  const auto current=buffers.find(handle);
+  if(current==buffers.end()||current->second.generation!=identity.generation||
+     current->second.skinRevision!=identity.revision||pendingOverflow.count(command))return {};
+  const auto mapping=maps.find(current->second.memory);
+  if(mapping==maps.end()||mapping->second.version!=snapshot.mapping)return {};
+  identity.hash=snapshot.hash;
+  constexpr size_t budget=16u<<20;
+  if(snapshot.data.size()<=budget){
+   if(auto old=mappedSkin.find(handle);old!=mappedSkin.end()){
+    mappedSkinBytes-=old->second.data.size();mappedSkin.erase(old);
+   }
+   if(mappedSkinBytes+snapshot.data.size()>budget){mappedSkin.clear();mappedSkinBytes=0;}
+   const auto size=snapshot.data.size();
+   mappedSkin.emplace(handle,std::move(snapshot));mappedSkinBytes+=size;
+  }
+  return identity;
  }
  bool equalMappedBuffer(uintptr_t command,uint64_t handle,const void* bytes,size_t length){
   std::lock_guard<std::mutex> lock(m);
@@ -710,6 +878,7 @@ private:
  void replaceDrawHashes(const std::vector<uint32_t>& hashes){
   auto previous=std::move(probes);probes.clear();pcIndexBytes16.clear();pcIndexBytes32.clear();
   skinIndexUploads.clear();renderIndexUploads.clear();
+  indexUploadPending.store(false,std::memory_order_relaxed);
   for(uint32_t hash:hashes){
    if(auto found=previous.find(hash);found!=previous.end()){
     probes.try_emplace(hash,std::move(found->second));previous.erase(found);
@@ -799,7 +968,7 @@ public:
   if(master&&request)for(size_t i=0;i<skinMods.size();i++){
    if(std::find(selected.begin(),selected.end(),skinMods[i])!=selected.end()){profiles->insert(unsigned(i));}
   }
-  std::atomic_store(&activeSkins,std::shared_ptr<const Profiles>(std::move(profiles)));
+  if(*std::atomic_load(&activeSkins)!=*profiles){std::atomic_store(&activeSkins,std::shared_ptr<const Profiles>(std::move(profiles)));}
  }
  bool skinActive(unsigned profile)const{return std::atomic_load(&activeSkins)->count(profile)!=0;}
  unsigned skinFrame(unsigned profile)const{
@@ -835,10 +1004,11 @@ public:
   std::shared_lock<std::shared_mutex> lock(registryMutex);
   return std::find(skinMods.begin(),skinMods.end(),name)!=skinMods.end();
  }
- void created(uint64_t buffer,uint64_t size,uint32_t usage){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;if(probing())b.generation=++bufferGeneration;buffers[buffer]=std::move(b);}
- void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);if(buffers.erase(buffer)){++graphicsEpoch;}}
- void bound(uint64_t buffer,uint64_t memory,uint64_t offset){std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;++b->second.skinRevision;b->second.signatures.clear();++graphicsEpoch;}
- void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);maps[memory]={static_cast<const uint8_t*>(p),offset,size};}
+ void created(uint64_t buffer,uint64_t size,uint32_t usage){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;b.readVersion=++resourceVersion;if(probing())b.generation=++bufferGeneration;buffers[buffer]=std::move(b);}
+ void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);if(buffers.erase(buffer)){++resourceVersion;}
+  if(auto old=mappedSkin.find(buffer);old!=mappedSkin.end()){mappedSkinBytes-=old->second.data.size();mappedSkin.erase(old);}}
+ void bound(uint64_t buffer,uint64_t memory,uint64_t offset){std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;}
+ void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};}
  void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);}
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
@@ -882,7 +1052,7 @@ public:
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
   if(pendingOverflow.count(secondary)){
    pendingOverflow.insert(primary);
-   if(auto at=commands.find(primary);at!=commands.end()){at->second.observedAt=0;}
+   if(auto at=commands.find(primary);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
   }
   if(p!=pending.end()&&primary!=secondary)for(const auto& w:p->second.ordered)saveWrite(primary,w);
  }
@@ -894,7 +1064,6 @@ public:
   return;
  }
   auto p=pending.find(command);if(p==pending.end())return;
-  ++graphicsEpoch;
   for(const auto& w:p->second.ordered)remember(w);}
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data){
   if(!gpuBuffersEnabled())return;
@@ -905,11 +1074,12 @@ public:
   saveWrite(command,{dst,d->second.generation,offset,size,0,0,false,hash});
  }
  void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,unsigned format=0){
-  std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration});}
- void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(images.erase(handle)){++graphicsEpoch;}}
+  std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration,{},++resourceVersion});}
+ void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(images.erase(handle)){++resourceVersion;}}
  void imageView(uint64_t handle,uint64_t image,unsigned mip,unsigned layer){std::lock_guard<std::mutex> l(m);views.erase(handle);
+  ++resourceVersion;
   auto i=images.find(image);if(i!=images.end()&&mip<i->second.mips&&layer<i->second.layers)views.emplace(handle,View{image,i->second.generation,++bufferGeneration,mip,layer});}
- void viewDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(views.erase(handle)){++graphicsEpoch;}}
+ void viewDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(views.erase(handle)){++resourceVersion;}}
  void imageChanged(uintptr_t command,uint64_t dst,unsigned mip,unsigned levels,unsigned layer,unsigned layers){
   if(!gpuEnabled())return;
   std::lock_guard<std::mutex> l(m);auto target=images.find(dst);if(target==images.end())return;const auto& image=target->second;
@@ -962,12 +1132,12 @@ public:
   if(data&&size&&size<=maxBlob)shaders.emplace(handle,crc32c(0,data,size));}
  void shaderDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);shaders.erase(handle);}
  void pipelineCreated(uint64_t handle,uint64_t layout,const std::vector<std::pair<unsigned,uint64_t>>& stages){std::lock_guard<std::mutex> l(m);
-  auto& pipeline=pipelines[handle];pipeline={layout,{}};
+  auto& pipeline=pipelines[handle];pipeline={layout,{},++resourceVersion};
   for(const auto& stage:stages)if(auto s=shaders.find(stage.second);s!=shaders.end())pipeline.stages[stage.first]=s->second;}
- void pipelineDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(pipelines.erase(handle)){++graphicsEpoch;}}
+ void pipelineDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(pipelines.erase(handle)){++resourceVersion;}}
  void bindPipeline(uintptr_t command,bool compute,uint64_t handle){std::lock_guard<std::mutex> l(m);auto& c=commands[command];
   auto& target=compute?c.compute:c.graphics;
-  if(!compute&&target.pipeline!=handle){c.observedAt=0;}
+  if(!compute&&target.pipeline!=handle){invalidate(c,RenderPerf::DrawBinding);}
   target.pipeline=handle;}
  void bindVertex(uintptr_t command,unsigned slot,uint64_t handle,uint64_t offset,uint64_t size=~0ull){
   if(slot>=32)return;
@@ -975,7 +1145,7 @@ public:
   auto& state=commands[command];
   const auto generation=b==buffers.end()?0:b->second.generation;
   const auto& old=state.vertices[slot];
-  if(std::tie(old.handle,old.offset,old.size,old.generation)!=std::tie(handle,offset,size,generation)){state.observedAt=0;}
+  if(std::tie(old.handle,old.offset,old.size,old.generation)!=std::tie(handle,offset,size,generation)){invalidate(state,RenderPerf::DrawBinding);}
   state.vertices[slot]={ResourceKind::Vertex,handle,offset,size,generation};
  }
  void descriptorLayout(uint64_t layout,std::vector<DescriptorKey> entries,std::map<unsigned,unsigned> counts){std::sort(entries.begin(),entries.end());
@@ -984,25 +1154,26 @@ public:
  void descriptorLayoutDestroyed(uint64_t layout){std::lock_guard<std::mutex> l(m);descriptorLayouts.erase(layout);}
  void descriptorAllocated(uint64_t handle,uint64_t pool,uint64_t layout){std::lock_guard<std::mutex> l(m);DescriptorSet set{++bufferGeneration,pool};
   if(auto i=descriptorLayouts.find(layout);i!=descriptorLayouts.end())set.layout=i->second;
+  set.readVersion=++resourceVersion;
   descriptors.insert_or_assign(handle,std::move(set));}
- void descriptorReleased(uint64_t handle){std::lock_guard<std::mutex> l(m);if(descriptors.erase(handle)){++graphicsEpoch;}}
- void descriptorPoolReset(uint64_t pool){std::lock_guard<std::mutex> l(m);for(auto d=descriptors.begin();d!=descriptors.end();)if(d->second.pool==pool){d=descriptors.erase(d);++graphicsEpoch;}else ++d;}
+ void descriptorReleased(uint64_t handle){std::lock_guard<std::mutex> l(m);if(descriptors.erase(handle)){++resourceVersion;}}
+ void descriptorPoolReset(uint64_t pool){std::lock_guard<std::mutex> l(m);for(auto d=descriptors.begin();d!=descriptors.end();)if(d->second.pool==pool){d=descriptors.erase(d);++resourceVersion;}else ++d;}
  void descriptorWrite(uint64_t handle,unsigned binding,unsigned element,ResourceBinding resource){std::lock_guard<std::mutex> l(m);
   auto d=descriptors.find(handle);if(d==descriptors.end())return;const auto key=std::make_pair(binding,element);
-  ++graphicsEpoch;
+  d->second.readVersion=++resourceVersion;
   if(!d->second.layout)return;
   const auto& counts=d->second.layout->counts;auto n=counts.find(binding);
   if(n==counts.end()||element>=n->second){d->second.slots.clear();return;}
   if(resource.kind==ResourceKind::Texture){auto v=views.find(resource.handle);if(v!=views.end())resource.generation=v->second.id;}
   else{auto b=buffers.find(resource.handle);if(b!=buffers.end())resource.generation=b->second.generation;}
   if(resource.generation&&(d->second.slots.size()<256||d->second.slots.count(key)))d->second.slots[key]=resource;else d->second.slots.erase(key);}
- void descriptorUnknown(uint64_t handle){std::lock_guard<std::mutex> l(m);auto d=descriptors.find(handle);if(d!=descriptors.end()){d->second.slots.clear();++graphicsEpoch;}}
+ void descriptorUnknown(uint64_t handle){std::lock_guard<std::mutex> l(m);auto d=descriptors.find(handle);if(d!=descriptors.end()){d->second.slots.clear();d->second.readVersion=++resourceVersion;}}
  void descriptorCopy(uint64_t source,unsigned srcBinding,unsigned srcElement,
                      uint64_t destination,unsigned dstBinding,unsigned dstElement,unsigned count){
   std::lock_guard<std::mutex> l(m);
   auto dst=descriptors.find(destination);
   if(dst==descriptors.end())return;
-  ++graphicsEpoch;
+  dst->second.readVersion=++resourceVersion;
   auto fits=[&](const DescriptorSet& set,unsigned binding,unsigned start){
    if(!set.layout)return false;
    const auto found=set.layout->counts.find(binding);
@@ -1026,14 +1197,24 @@ public:
  }
  void bindDescriptors(uintptr_t command,bool compute,uint64_t layout,unsigned first,const uint64_t* sets,unsigned count,const uint32_t* offsets,unsigned offsetCount){
   std::lock_guard<std::mutex> l(m);auto& c=commands[command];auto& b=compute?c.compute:c.graphics;
-  if(!compute){c.observedAt=0;}
-  if(b.layout!=layout){b.sets={};b.layout=layout;}
+  const auto changed=[&]{if(!compute){invalidate(c,RenderPerf::DrawBinding);}};
+  if(b.layout!=layout){b.sets={};b.layout=layout;changed();}
+  const auto resetTrailing=[&](unsigned first){
+   for(unsigned j=first;j<b.sets.size();j++){if(b.sets[j].handle){changed();b.sets[j]={};}}
+  };
   unsigned consumed=0;
   for(unsigned i=0;i<count&&first+i<b.sets.size();i++){
-   auto& to=b.sets[first+i];to={};auto set=descriptors.find(sets[i]);if(set==descriptors.end()){for(unsigned j=first+i;j<b.sets.size();j++)b.sets[j]={};return;}
-   if(!set->second.layout){for(unsigned j=first+i;j<b.sets.size();j++)b.sets[j]={};return;}
+   auto& to=b.sets[first+i];auto set=descriptors.find(sets[i]);
+   if(set==descriptors.end()||!set->second.layout){resetTrailing(first+i);return;}
    const auto& dynamic=set->second.layout->dynamic;
-   if(dynamic.size()>offsetCount-consumed||(!offsets&&!dynamic.empty())){for(unsigned j=first+i;j<b.sets.size();j++)b.sets[j]={};return;}
+   if(dynamic.size()>offsetCount-consumed||(!offsets&&!dynamic.empty())){resetTrailing(first+i);return;}
+   bool same=to.handle==sets[i]&&to.generation==set->second.generation&&to.offsets.size()==dynamic.size();
+   for(size_t j=0;same&&j<dynamic.size();j++){
+    const auto old=to.offsets.find(dynamic[j]);
+    same=old!=to.offsets.end()&&old->second==offsets[consumed+j];
+   }
+   if(same){consumed+=unsigned(dynamic.size());continue;}
+   changed();to={};
    to.handle=sets[i];to.generation=set->second.generation;
    for(const auto& key:dynamic)to.offsets.emplace(key,offsets[consumed++]);
   }

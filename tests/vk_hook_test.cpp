@@ -463,6 +463,14 @@ static void ordinaryTextureTrial(){
  // The raw host binds actual resources. Shader command lists can decide when to run the original texture override.
  auto rawHash=[](uint32_t value){char s[9];std::snprintf(s,sizeof s,"%08x",value);return std::string(s);};
  auto& direct=texturePrograms[0];direct.rules.clear();direct.original.emplace();auto& ini=*direct.original;
+ // A static original-hash rule uses the same descriptor clone without starting the INI engine.
+ ini.hashes={hash};ini.staticTextures={{hash,0}};
+ indexTextureHashes();dev.textureLogic.clear();
+ tracker.setRenderReplacement(true,{"texture-trial"},"original");
+ calls.clear();resourceOnCmdDraw(command,6,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),6,gpuHandle(original)}));
+ assert(dev.textureLogic.empty()&&set.images[3].imageView==gameView);
+ ini.staticTextures.clear();
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
@@ -736,6 +744,7 @@ static void partialTextureTrial(){
  vkhook::stageVulkanRegistry(shared,{name},{});
  auto directNotes=vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;});
  assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
+        texturePrograms[0].original->staticTextures.at(0x98765432u)==0&&
         std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
@@ -835,8 +844,14 @@ static void earlySkinTrial(){
 
  // A changed input that no longer matches the INI pair invalidates the learned association.
  pos.front()=26;
+ tracker.perf.enabled=true;
+ const auto misses=tracker.perf.counts[RenderPerf::SkinMiss].load();
+ const auto hits=tracker.perf.counts[RenderPerf::SkinHit].load();
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
  assert(native==2&&tracker.nativeSkinReused==reused+1&&dev.skin.sourceProfiles.empty()&&recording.sharedProduced.empty());
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ assert(native==3&&tracker.perf.counts[RenderPerf::SkinMiss]==misses+1&&tracker.perf.counts[RenderPerf::SkinHit]==hits+1);
+ tracker.perf.enabled=false;
 
  // A different MOD stream still gets its own Dispatch and leaves the game's output intact.
  pos.front()=25;
@@ -850,7 +865,7 @@ static void earlySkinTrial(){
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,[&]{assert(modDispatches==0);++native;});
- assert(native==3&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
+ assert(native==4&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
  std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, verified reuse, distinct-input fallback, identity invalidation, incremental catalog)\n";
 }
 static void startupTextureBudgetTrial(){

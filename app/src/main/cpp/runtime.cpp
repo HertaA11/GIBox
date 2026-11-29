@@ -534,8 +534,16 @@ struct Runtime::Impl {
   // still read and logged, not matched.
   std::vector<std::pair<Ptr,Ptr>> twins;   // (world renderer, full-LOD twin)
   for(Ptr r:world){try{if(!alive(r))continue;auto it=texDiagSeen.find(r);if(it==texDiagSeen.end()||!it->second.info.lod)continue;auto& w=it->second.info;
+    const auto prior=twins.size();
     for(auto& sn:seen){if(sn.renderer==r||!seenLive(sn)||!alive(sn.mesh)||lowerLod(sn.fp.mesh)||meshName(sn.fp.mesh)!=meshName(w.meshName)||normalize(rendererName(sn.renderer))!=normalize(w.name))continue;
-     if(avatarIdentity(sn.renderer)!=w.avatar){continue;}twins.push_back({r,sn.renderer});break;}}
+     if(avatarIdentity(sn.renderer)!=w.avatar){continue;}twins.push_back({r,sn.renderer});break;}
+    if(twins.size()==prior)for(Ptr other:sceneRenderers(now)){
+     if(r==other||!alive(other)||normalize(rendererName(other))!=normalize(w.name))continue;
+     Ptr mesh=meshGet(other);if(!alive(mesh))continue;
+     const auto& candidate=fingerprint(mesh).mesh;
+     if(lowerLod(candidate)||meshName(candidate)!=meshName(w.meshName)||avatarIdentity(other)!=w.avatar)continue;
+     twins.push_back({r,other});break;
+    }}
    catch(const std::exception&){}}
   std::vector<Ptr> reading=world;for(auto& t:twins)reading.push_back(t.second);
   std::set<Ptr> present;unsigned reads=0;bool freshLod=false;std::vector<texdiag::Renderer> live;
@@ -1941,20 +1949,22 @@ struct Runtime::Impl {
   throw std::runtime_error("未找到 SkinnedMeshRenderer 的 Il2CppType（类 "+std::to_string(elements.size()+1)+" 个，配对 "+std::to_string(pairs.size())+" 个，数组票数 "+std::to_string(votes.size())+"）");}
  // Every active SkinnedMeshRenderer (FindObjectsOfType), plus the world character's own list. Since 0.3.5 this is the
  // fallback (world character, renderers that did not come through the async hand-off), so it runs every 500 ms.
- std::vector<Ptr> allRenderers(uint64_t now){SceneRoots nextRoots;std::vector<Ptr> out;try{out=worldRenderers();if(ch.entity){Ptr visual=load<Ptr>(ch.entity+abi::entityVisual);if(visual)scenePin(nextRoots,load<Ptr>(visual+abi::visualRenderers));}}catch(const std::exception& ex){log("world-renderers",ex.what());}
+ std::vector<Ptr> allRenderers(uint64_t now){vkcap::RenderPerf::Scope timing(vkcap::tracker().perf,vkcap::RenderPerf::Unity);
+  SceneRoots nextRoots;std::vector<Ptr> out;try{out=worldRenderers();if(ch.entity){Ptr visual=load<Ptr>(ch.entity+abi::entityVisual);if(visual)scenePin(nextRoots,load<Ptr>(visual+abi::visualRenderers));}}catch(const std::exception& ex){log("world-renderers",ex.what());}
   scanWorld=int(out.size());scanAll=-1;
   if(!findOff&&now>=findAt){Ptr sample=0;for(Ptr r:out)if(alive(r)){sample=r;break;}if(!sample)for(auto& a:attachments)if(skinnedRenderer(a.first)){sample=a.first;break;}
    if(sample||rendererTypeObject){Owned tmp;try{Ptr found=e.call<Ptr>(abi::findObjectsOfType,rendererType(sample),Ptr(0));scanAll=0;if(found){scenePin(nextRoots,found);for(Ptr r:pointers(found,8192)){out.push_back(r);scanAll++;}}findFails=0;}
     catch(const std::exception& ex){log("find-error",ex.what());findAt=now+5000;if(++findFails>=3){findOff=true;log("find-disabled","改为只处理大世界中的当前角色");}}freeOwned(tmp);}}
   // World character first: it is the preferred template for builds.
   std::vector<Ptr> unique;std::set<Ptr> once;for(Ptr r:out)if(once.insert(r).second)unique.push_back(r);sceneClear(sceneCacheRoots);sceneCacheRoots=std::move(nextRoots);sceneCache=unique;sceneCacheAt=now;return unique;}
- std::vector<Ptr> sceneCache;uint64_t sceneCacheAt=0;   // the last scene scan, for previewTick (no scan of its own)
+ std::vector<Ptr> sceneCache;uint64_t sceneCacheAt=0;   // reuse the last replacement scan for other scene queries
  // Every active skinned renderer (FindObjectsOfType) for the hash collection and the NPC / monster texture mods (1.0.3):
  // the last scan of allRenderers when it is under a second old, else a scan of its own, at most every 2 s.
  std::vector<Ptr> sceneList;uint64_t sceneListAt=0;
  const std::vector<Ptr>& sceneRenderers(uint64_t now){if(now<sceneListAt)return sceneList;sceneListAt=now+2000;
   if(sceneCacheAt&&now>=sceneCacheAt&&now-sceneCacheAt<1000&&!sceneCache.empty()){sceneClear(sceneListRoots);for(Ptr a:sceneCacheRoots.arrays)scenePin(sceneListRoots,a);sceneList=sceneCache;return sceneList;}
   if(findOff){return sceneList;}Ptr sample=0;try{for(Ptr r:worldRenderers())if(alive(r)){sample=r;break;}}catch(const std::exception&){}if(!sample&&!rendererTypeObject)return sceneList;
+  vkcap::RenderPerf::Scope timing(vkcap::tracker().perf,vkcap::RenderPerf::Unity);
   Owned tmp;try{Ptr found=e.call<Ptr>(abi::findObjectsOfType,rendererType(sample),Ptr(0));sceneClear(sceneListRoots);sceneList.clear();if(found){scenePin(sceneListRoots,found);for(Ptr r:pointers(found,8192))sceneList.push_back(r);}}
   catch(const std::exception& ex){log("find-error",std::string("场景渲染器：")+ex.what());sceneListAt=now+10000;}freeOwned(tmp);return sceneList;}
  // A renderer of no avatar: the name at the top of its skeleton (the NPC's or monster's object), "(Clone)" dropped.
@@ -3318,10 +3328,14 @@ struct Runtime::Impl {
  // Archive/party previews: resolve the preview avatar to its own character ID; capture only missing built-ins or an explicit refresh.
  uint64_t previewScanAt=0;
  void previewTick(uint64_t now){
+  if(now<previewScanAt){return;}previewScanAt=now+2000;
+  try{capturePreviews(now);}catch(const std::exception& ex){log("bone-library-preview-error",ex.what());}
+ }
+ void capturePreviews(uint64_t now){
   auto world=worldOutfit();
+  if(world.empty()&&!bonePolicy&&!boneRefreshPending()){return;}
   std::vector<Ptr> pool;for(auto& sn:seen)if(seenLive(sn))pool.push_back(sn.renderer);
-  if(bonePolicy||boneRefreshPending()){const auto& all=sceneRenderers(now);pool.insert(pool.end(),all.begin(),all.end());}
-  else if(now<sceneCacheAt+3000)pool.insert(pool.end(),sceneCache.begin(),sceneCache.end());
+  const auto& all=sceneRenderers(now);pool.insert(pool.end(),all.begin(),all.end());
   std::map<Ptr,std::vector<Ptr>> byRoot;std::map<Ptr,std::string> rootOutfit;std::map<Ptr,unsigned> ids;std::set<Ptr> once;
   for(Ptr r:pool){if(!once.insert(r).second||!alive(r))continue;auto a=avatarOf(r);if(a.empty()||a==world)continue;
    unsigned id=previewId(a);
@@ -3559,13 +3573,18 @@ struct Runtime::Impl {
 
   if(!cerr.empty())log("control-error",cerr);}
  // The step a failing tick was in, for tick-error (0.7.106: a whole minute of "托管数组超出上限" said nothing more).
- const char* tickPhase="";std::string tickErrorSaid;uint64_t tickErrorAt=0;unsigned tickErrorRepeats=0;
+ const char* tickPhase="";std::string tickErrorSaid;uint64_t tickErrorAt=0,perfReportAt=0;unsigned tickErrorRepeats=0;
  void tick(uint64_t now){if(inTick)return;bindingNow=now;if(now<next){guard(now);animationTick(now);return;}inTick=true;next=now+100;tickPhase="开始";
   try{
    if(!tickTid.load())tickTid.store(threadId());
    if(loginRoot&&now>loginAt+1000)clearLoginDoor();
    // consume() may replace `models`: hand-off pointers into it are dropped first and set again below.
    seen.erase(std::remove_if(seen.begin(),seen.end(),[&](const Seen& sn){return !seenLive(sn);}),seen.end());
+   auto& perf=vkcap::tracker().perf;
+   if(perf.enabled.load(std::memory_order_relaxed)&&now>=perfReportAt){
+    if(perfReportAt){log("vulkan-perf",perf.report());}
+    perfReportAt=now+5000;
+   }
    tickPhase="读取文件与当前角色";wantedNow.clear();bindingTargets.clear();bindingReady=false;if(!worker.background()){workerTick(now);}consume();synthesis.collect();ch=current();bindingStats();tickPhase="骨骼库与预览";
    if(ch.entity&&loginRoot){clearLoginDoor();discoverAt=0;}
    if(ch.config!=shownCharacter){shownCharacter=ch.config;log("character",ch.entity?std::to_string(ch.config):std::string("无"));}
@@ -3603,7 +3622,8 @@ struct Runtime::Impl {
     libraryRetry[ch.config]=now+500;
     try{if(!exportBones(now,true)){libraryRetry[ch.config]=now+500;auto& last=libraryWait[ch.config];if(last.first!=exportWait||now>=last.second+30000){last={exportWait,now};log("bone-library-wait",std::to_string(ch.config)+(exportWait.empty()?"":"："+exportWait));}}}
     catch(const std::exception& ex){libraryRetry[ch.config]=now+500;auto& last=libraryError[ch.config];if(last!=ex.what()){last=ex.what();log("bone-library-error",std::to_string(ch.config)+"："+ex.what()+"；自动重试");}}}
-   if(now>=previewScanAt){previewScanAt=now+2000;try{previewTick(now);}catch(const std::exception& ex){log("bone-library-preview-error",ex.what());}}
+   const bool previewIndependent=bonePolicy||boneRefreshPending();
+   if(previewIndependent){previewTick(now);}
    if(now>=restorePruneAt){restorePruneAt=now+500;pruneRestoreBackups();}
    if(!ctl.enabled){if(!lodPins.empty())lodUnpinAll("模型替换已关闭");bool done=true;if(!sets.empty()||!attachments.empty())done=releaseAll();status(done?"disabled":"waiting",done?"":"正在恢复原模型；暂时失败的渲染器会单独重试",{},{});inTick=false;return;}
    auto wanted=chooseModels();wantedNow=wanted;std::set<std::string> wantedPaths;for(auto* m:wanted)wantedPaths.insert(m->path);
@@ -3619,8 +3639,14 @@ struct Runtime::Impl {
     std::sort(idle.begin(),idle.end(),[](Set* a,Set* b){return a->used>b->used;});uint64_t kept=0;
     for(Set* x:idle){if((ch.entity&&loginOnly(x->sceneTargets))||now>x->used+idleMs||kept+x->bytes>idleBudget){releaseSet(x);}else{kept+=x->bytes;}}}
    std::vector<Set*> live;for(auto* m:wanted)if(Set* s=liveSet(*m))live.push_back(s);
-   tickPhase="场景扫描";if(now>=discoverAt){discoverAt=now+500;discover(live,now);if(rendererTypeObject&&!goClass)try{seedGameObjectClass();}catch(const std::exception& ex){log("spawn-ready-error",ex.what());}for(auto* m:wanted)try{learnTargets(*m);}catch(const std::exception& ex){log("target-error",ex.what());}
+   tickPhase="场景扫描";if(now>=discoverAt&&(
+    !wanted.empty()||!attachments.empty()||!swapped.empty()||
+    std::any_of(texDiagDocs.begin(),texDiagDocs.end(),[&](const auto& file){
+     return file.second.mod&&texModOn(file.second.mod->name);
+    }))){
+    discoverAt=now+500;discover(live,now);if(rendererTypeObject&&!goClass)try{seedGameObjectClass();}catch(const std::exception& ex){log("spawn-ready-error",ex.what());}for(auto* m:wanted)try{learnTargets(*m);}catch(const std::exception& ex){log("target-error",ex.what());}
     live.clear();for(auto* m:wanted)if(Set* s=liveSet(*m))live.push_back(s);}  // a moved target releases its set
+   if(!previewIndependent){previewTick(now);}
    tickPhase="款式与构建";prepareBindingTargets();
    // Variant choice from control.json, applied in place on built sets.
    for(Set* s:live)logicKeys(*s);

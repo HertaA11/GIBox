@@ -193,6 +193,26 @@ int main(){
   bind(7,offset);bind(8,offset);assert(matched(7).slot==3&&!matched(8));
   auto identities=gpu.takeResourceSamples();assert(identities.size()==6);
   gpu.submitted(7);assert(matched(8).slot==3);
+  gpu.perf.enabled=true;
+  std::vector<ResourceMatch> observed;
+  gpu.boundDrawResources(8,observed);
+  assert(std::any_of(observed.begin(),observed.end(),[&](const auto& resource){
+   return resource.slot.kind==ResourceKind::Texture&&resource.hash==texture;
+  }));
+  const auto bindings=observed.size();
+  const auto misses=gpu.perf.counts[RenderPerf::DrawMiss].load();
+  const auto hits=gpu.perf.counts[RenderPerf::DrawHit].load();
+  gpu.bindDescriptors(8,false,40,0,sets,1,&offset,1);
+  gpu.boundDrawResources(8,observed);assert(observed.size()==bindings);
+  gpu.descriptorWrite(44,0,0,{ResourceKind::Texture,21});
+  gpu.created(6,8,0x80);gpu.bound(6,16,0);
+  gpu.copied(1,6,&vertex,1,9);gpu.submitted(9);
+  gpu.boundDrawResources(8,observed);assert(observed.size()==bindings);
+  assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses&&gpu.perf.counts[RenderPerf::DrawHit]==hits+2);
+  gpu.bindDescriptors(8,false,40,0,sets,1,&wrong,1);
+  gpu.boundDrawResources(8,observed);
+  assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses+1);
+  bind(8,offset);
   gpu.descriptorWrite(44,0,0,{ResourceKind::Texture,21});
   gpu.descriptorCopy(44,0,0,42,0,0,1);assert(matched(8).slot==3);
   gpu.descriptorCopy(99,1,0,42,1,0,1);assert(!matched(8)); // the earlier binding stays known
@@ -209,6 +229,14 @@ int main(){
   gpu.bindDescriptors(8,false,40,0,sets,1,&wrong,1);assert(!matched(8));bind(8,offset);
   gpu.imageChanged(8,20,0,1,0,1);assert(!matched(8));
   gpu.beginCommands(8);bind(8,offset);assert(matched(8).slot==3); // discarded writes never reached the resource table
+  gpu.boundDrawResources(8,observed);
+  const auto changed=gpu.perf.counts[RenderPerf::DrawContent].load();
+  gpu.updated(6,3,0,4,stagingBytes.data());gpu.submitted(6);
+  gpu.boundDrawResources(8,observed);
+  assert(gpu.perf.counts[RenderPerf::DrawContent]==changed+1);
+  assert(std::any_of(observed.begin(),observed.end(),[&](const auto& resource){
+   return resource.slot.kind==ResourceKind::Vertex&&resource.hash==hash(0,4);
+  }));
   gpu.updated(9,3,0,4,stagingBytes.data());gpu.submitted(9);assert(!matched(8));
   gpu.copied(1,3,&vertex,1,10);gpu.submitted(10);assert(matched(8).slot==3);
   gpu.bindPipeline(8,true,32);gpu.bindDescriptors(8,true,40,0,sets,1,&offset,1);gpu.observeResources(8,true);
@@ -217,5 +245,24 @@ int main(){
   gpu.copiedImage(0,1,20,{24,3,0,0,2,2,true});assert(!matched(8));
   gpu.descriptorWrite(42,0,0,{ResourceKind::Texture,21});assert(matched(8).slot==3);
   gpu.descriptorPoolReset(43);assert(!matched(8));
+ }
+ {Tracker mapped;std::array<uint8_t,80> vertices{};
+  mapped.hotReload=true;mapped.perf.enabled=true;
+  mapped.created(1,vertices.size(),1);mapped.bound(1,11,0);
+  mapped.mapped(11,0,vertices.size(),vertices.data());
+  const auto first=mapped.skinInput(1,1,vertices.size(),true);
+  assert(first.generation&&first.hash&&mapped.skinInput(1,1,vertices.size(),true)==first);
+  assert(mapped.perf.counts[RenderPerf::CrcCalls]==1&&mapped.perf.counts[RenderPerf::MappedEqual]==1);
+  const auto shortRange=mapped.skinInput(1,1,40,true);
+  assert(shortRange.bytes==40&&shortRange.hash==crc32c(0,vertices.data(),40));
+  vertices.back()=42;
+  const auto changed=mapped.skinInput(1,1,vertices.size(),true);
+  assert(changed.generation==first.generation&&changed.revision==first.revision&&changed.hash!=first.hash);
+  assert(mapped.perf.counts[RenderPerf::CrcCalls]==3&&!mapped.skinInput(1,1,vertices.size(),false).hash);
+  mapped.unmapped(11);assert(!mapped.skinInput(1,1,vertices.size(),true).hash);
+  mapped.destroyed(1);mapped.created(1,vertices.size(),1);mapped.bound(1,11,0);
+  mapped.mapped(11,0,vertices.size(),vertices.data());
+  const auto recycled=mapped.skinInput(1,1,vertices.size(),true);
+  assert(recycled.generation!=changed.generation&&recycled.hash==changed.hash);
  }
  std::cout<<"Vulkan resource and draw tracking: PASS (PC IB aliases, all six Vulkan resource kinds, dynamic offsets, submissions, and lifetime)\n";}
