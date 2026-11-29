@@ -580,6 +580,57 @@ static void ordinaryTextureTrial(){
  assert(!dev.clones.at(fake<VkDescriptorSet>(526)).valid);
  calls.clear();resourceOnCmdDraw(command,26,1,0,0);
  assert((calls==std::vector<uintptr_t>{26}));
+ // Each original INI replay uses its own buffer bindings and restores the caller's offsets and index format.
+ dev.vertexFormats[other][1].stride=12;
+ dev.vertexFormats[other][1].rate=VK_VERTEX_INPUT_RATE_INSTANCE;
+ skinBoundIndex(command,fake<VkBuffer>(519),2,VK_INDEX_TYPE_UINT16);
+ cmdBindIndexBuffer=+[](void*,uint64_t buffer,uint64_t offset,int32_t type){
+  calls.insert(calls.end(),{uintptr_t(buffer),uintptr_t(offset),uintptr_t(type)});
+ };
+ cmdDrawIndexed=+[](void*,uint32_t n,uint32_t i,uint32_t start,int32_t base,uint32_t instance){
+  calls.push_back(n);
+  indexedCalls.push_back({int(n),int(i),int(start),base,int(instance)});
+ };
+ auto rawVertices=std::make_shared<IniGeometry>(),rawIndices=std::make_shared<IniGeometry>();
+ rawVertices->stride=12;rawVertices->bytes.resize(8*12);
+ rawVertices->typedFormat=VK_FORMAT_R32G32B32_SFLOAT;
+ rawIndices->indexWidth=4;rawIndices->stride=4;
+ rawIndices->bytes={0,0,0,0, 1,0,0,0, 7,0,0,0, 2,0,0,0};
+ rawIndices->buildIndexRanges();
+ ini.shaders.clear();ini.overrides.clear();ini.hashes={hash};
+ ini.buffers={{"resourcenewvb",rawVertices},{"resourcenewib",rawIndices}};
+ dev.iniBuffers[rawVertices]={fake<VkBuffer>(530),{},96,96};
+ dev.iniBuffers[rawIndices]={fake<VkBuffer>(531),{},16,16};
+ const auto rawBindings="ResourceAlias = ref ResourceNewVB\nvb0 = ref ResourceAlias\nib = ref ResourceNewIB\n";
+ ini.files={{"","[ResourceAlias]\n[ResourceNewVB]\n[ResourceNewIB]\n"
+  "[TextureOverrideGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nhandling = skip\n"+rawBindings+
+  "drawindexedinstanced = 3, 2, 1, -1, 3\ndraw = 2, 6\n"
+  "[TextureOverrideRejectGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 7\nhandling = skip\n"+rawBindings+
+  "drawindexed = 3, 1, 0\ndrawindexed = 4, 1, 0\n"
+  "[TextureOverrideAutoGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 8\nhandling = skip\n"+rawBindings+
+  "drawindexedinstanced = auto\n"}};
+ indexTextureHashes();dev.textureLogic.clear();
+ indexedCalls.clear();calls.clear();resourceOnCmdDraw(command,6,1,0,0);
+ assert((indexedCalls==std::vector<std::array<int,5>>{{3,2,1,-1,3}}));
+ assert((calls==std::vector<uintptr_t>{530,0,531,0,VK_INDEX_TYPE_UINT32,3,519,2,VK_INDEX_TYPE_UINT16,528,16,
+                                      530,0,531,0,VK_INDEX_TYPE_UINT32,2,519,2,VK_INDEX_TYPE_UINT16,528,16}));
+ const auto& pins=tintState().commands.at(command).second.gpuBuffers;
+ assert(pins.count(fake<VkBuffer>(530))&&pins.count(fake<VkBuffer>(531)));
+ gpuCmdBindIndexBuffer2=+[](VkCommandBuffer,VkBuffer buffer,VkDeviceSize offset,VkDeviceSize size,VkIndexType type){
+  calls.insert(calls.end(),{uintptr_t(gpuHandle(buffer)),uintptr_t(offset),uintptr_t(type),uintptr_t(size)});
+ };
+ resourceOnCmdBindIndexRange<gpuCmdBindIndexBuffer2>(command,fake<VkBuffer>(519),2,18,VK_INDEX_TYPE_UINT16);
+ indexedCalls.clear();calls.clear();resourceOnCmdDraw(command,6,1,0,0);
+ assert((calls==std::vector<uintptr_t>{530,0,531,0,VK_INDEX_TYPE_UINT32,3,519,2,VK_INDEX_TYPE_UINT16,18,528,16,
+                                      530,0,531,0,VK_INDEX_TYPE_UINT32,2,519,2,VK_INDEX_TYPE_UINT16,18,528,16}));
+ indexedCalls.clear();calls.clear();resourceOnCmdDraw(command,7,1,0,0);
+ assert(indexedCalls.empty()&&(calls==std::vector<uintptr_t>{7}));
+ calls.clear();resourceOnCmdDraw(command,8,3,0,2);
+ assert((indexedCalls==std::vector<std::array<int,5>>{{4,3,0,0,2}}));
+ indexedCalls.clear();
+ dev.vertexFormats[other][0].stride=16;
+ calls.clear();resourceOnCmdDraw(command,6,1,0,0);
+ assert(indexedCalls.empty()&&(calls==std::vector<uintptr_t>{6}));
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
 static void registryReloadTrial(){
@@ -746,6 +797,25 @@ static void partialTextureTrial(){
  assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
         texturePrograms[0].original->staticTextures.at(0x98765432u)==0&&
         std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
+ const std::string geometry=R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g6","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[],
+  "gpuBuffers":[{"resource":"resourcegeometry","file":"buffers/0.bin","bytes":6}],
+  "diag":{"format":"gibox-texture-diag","version":1,"rules":[]}})json";
+ std::filesystem::create_directories(dir+"/buffers");
+ write(dir+"/buffers/0.bin",std::string("\x02\x00\x01\x00\x07\x00",6));
+ write(dir+"/source.ini","[TextureOverrideGeometry]\nhash = 98765432\nib = ResourceGeometry\n"
+                         "[ResourceGeometry]\nfilename = Scene.ib\nformat = DXGI_FORMAT_R16_UINT\n");
+ write(dir+"/texture.json",geometry);
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
+ assert(texturePrograms.size()==1&&T().ownsRenderMod(name)&&sharedImages.empty());
+ const auto& asset=*texturePrograms[0].original->buffers.at("resourcegeometry");
+ assert(asset.range(1,2)==std::make_optional(IniGeometry::Range{1,7})&&!asset.range(1,3));
+ IniGeometry large;large.indexWidth=2;large.bytes.resize(512*2,0);
+ large.bytes[128*2]=3;large.bytes[257*2]=9;large.bytes[384*2]=20;
+ large.buildIndexRanges();
+ assert(large.range(128,256)==std::make_optional(IniGeometry::Range{0,9})&&
+        large.range(257,128)==std::make_optional(IniGeometry::Range{0,20}));
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
  std::filesystem::remove_all(shared);

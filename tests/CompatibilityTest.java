@@ -227,6 +227,22 @@ public final class CompatibilityTest {
             new File(rawOut,"textures/0.rgba").length()==16&&new File(rawOut,"textures/0.mips").length()==4&&
             new File(rawOut,"textures/0.blocks").length()==16&&new File(rawOut,"gpu/t-0-10.bin").length()==32,
             "keep the original resource program and prepared GPU upload encodings");
+        String geometryIni="[TextureOverrideGeometry]\nhash = 12345678\nhandling = skip\n"
+            +"vb0 = ref ResourceTriangle\nib = ref ResourceIndices\ndrawindexedinstanced = 3, 2, 1, -1, 3\n"
+            +"[ResourceTriangle]\ntype = Buffer\nfilename = Triangle.vb\nstride = 12\nformat = DXGI_FORMAT_R32G32B32_FLOAT\n"
+            +"[ResourceIndices]\ntype = Buffer\nfilename = Indices.ib\nformat = DXGI_FORMAT_R16_UINT\n";
+        File geometrySrc=GimiPatternsTest.mod(base,"raw-geometry",geometryIni),geometryOut=new File(base,"raw-geometry-out");
+        byte[] vertexBytes=new byte[8*12],indexBytes={0,0,1,0,7,0,2,0};
+        vertexBytes[vertexBytes.length-1]=23;
+        GimiPatternsTest.put(geometrySrc,"Triangle.vb",vertexBytes);
+        GimiPatternsTest.put(geometrySrc,"Indices.ib",indexBytes);
+        ModelConverter.convert(geometrySrc,null,geometryOut,Characters.SCENE,new ModelConverter.Options().textureMods(true),DECODE,new StringBuilder());
+        Map<String,Object> geometryPack=Json.obj(Json.read(new File(geometryOut,"texture.json"),4L<<20),"direct geometry");
+        List<Object> geometryBuffers=Json.arr(geometryPack.get("gpuBuffers"),"buffers",2,2);
+        ok(Json.arr(geometryPack.get("textures"),"textures",0,0).isEmpty()
+            &&Arrays.equals(vertexBytes,Files.readAllBytes(new File(geometryOut,(String)Json.obj(geometryBuffers.get(0),"vertex").get("file")).toPath()))
+            &&Arrays.equals(indexBytes,Files.readAllBytes(new File(geometryOut,(String)Json.obj(geometryBuffers.get(1),"index").get("file")).toPath())),
+            "independent VB and IB import keeps original bytes and needs no textures or skeleton");
         File oldGpuModel=new File(base,"oversize-gpu-model");
         Files.createDirectories(oldGpuModel.toPath());
         Map<String,Object> retained=Json.of("file","gpu/valid.bin","width",1024,"height",1024,"format",7);

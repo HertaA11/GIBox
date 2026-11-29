@@ -11,12 +11,17 @@ final class TextureIni {
     private final File root;
     private final LinkedHashMap<File,String> sources = new LinkedHashMap<>();
     final Map<String,File> files = new HashMap<>();
+    private final Map<String,File> buffers = new LinkedHashMap<>();
     boolean hasOverrides;
     private int bytes;
 
     private TextureIni(File root) throws Exception { this.root=root.getCanonicalFile(); }
 
     private static String lower(String value) { return value.toLowerCase(Locale.ROOT); }
+
+    static boolean geometryAsset(String filename) {
+        return lower(filename).matches(".*\\.(ib|vb[0-9]*|buf|bin)");
+    }
 
     static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log) throws Exception {
         TextureIni ini=new TextureIni(root);
@@ -53,11 +58,16 @@ final class TextureIni {
                 int eq=line.indexOf('=');
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
-                if(!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
+                boolean geometry=geometryAsset(path);
+                if(!geometry&&!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
                 String resource=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
                 try{
                     File asset=TextureDiag.resolve(ini.root,file.getParentFile(),path);
                     if(!asset.isFile())continue;
+                    if(geometry){
+                        ini.buffers.putIfAbsent(resource,asset);
+                        continue;
+                    }
                     if(ini.files.putIfAbsent(resource,asset)!=null)continue;
                     Map<String,Object> row=Json.of("name",resource,"file",primary?path:ModConfig.relative(ini.root,asset),"exists",true);
                     TextureDiag.header(asset,row);
@@ -109,7 +119,9 @@ final class TextureIni {
         }
     }
 
-    void write(File dir,Map<String,Object> manifest) throws Exception {
+    boolean hasGeometry() { return hasOverrides&&!buffers.isEmpty(); }
+
+    void write(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
         List<Object> includes=new ArrayList<>();
         int i=0;
         for(Map.Entry<File,String> source:sources.entrySet()){
@@ -120,5 +132,28 @@ final class TextureIni {
         }
         manifest.put("gpuIni","source.ini");
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);
+        if(!buffers.isEmpty()){
+            List<Object> assets=new ArrayList<>();
+            long bytes=0;
+            Files.createDirectory(new File(dir,"buffers").toPath());
+            for(Map.Entry<String,File> entry:buffers.entrySet()){
+                File source=entry.getValue();
+                long size=source.length();
+                if(size<=0||size>(16L<<20)||bytes+size>(32L<<20)||assets.size()>=128){
+                    log.append("INI 缓冲区超出导入预算或为空：").append(entry.getKey()).append('\n');
+                    continue;
+                }
+                String file="buffers/"+assets.size()+".bin";
+                File target=new File(dir,file);
+                Files.copy(source.toPath(),target.toPath());
+                Json.check(target.length()==size,"INI 缓冲区复制时发生变化："+source.getName());
+                assets.add(Json.of("resource",entry.getKey(),"file",file,"bytes",size));
+                bytes+=size;
+            }
+            if(!assets.isEmpty()){
+                manifest.put("gpuBuffers",assets);
+                log.append("Vulkan 原始 INI：保留 ").append(assets.size()).append(" 个独立缓冲区，共 ").append(bytes).append(" 字节\n");
+            }
+        }
     }
 }

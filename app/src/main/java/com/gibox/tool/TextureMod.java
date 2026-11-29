@@ -27,6 +27,7 @@ final class TextureMod {
     private static final AtomicLong generation = new AtomicLong();
 
     static boolean is(File dir) { return new File(dir, FILE).isFile() && !new File(dir, "model.json").isFile(); }
+    static boolean hasGeometry(File dir) { return new File(dir, "buffers/0.bin").isFile(); }
 
     static File upgrade(Importer.Mod mod,File output,ModelConverter.TextureDecoder decoder,StringBuilder log) throws Exception {
         ModelManifest old=ModelManifest.readTextureMod(mod.model);
@@ -38,7 +39,7 @@ final class TextureMod {
         else{
             File entry=ModLibrary.mainIni(mod.source),src=ModConfig.switchedOn(mod.source,entry);
             ModelConverter.Ini ini=new ModelConverter.Ini(src,entry);
-            check(ModelConverter.textureOnly(ini),"原始配置已变更，需手动重新转换");
+            check(ModelConverter.textureOnly(ini)||ModelConverter.independentGeometry(ini),"原始配置已变更，需手动重新转换");
             ModelConverter.Options options=new ModelConverter.Options().source(mod.source.getAbsolutePath(),signature);
             built=install(src,ini,old.character(),output,options,decoder,log);
         }
@@ -51,7 +52,7 @@ final class TextureMod {
     private static Set<String> sourceTextures(File dir) throws Exception {
         Map<String,Object> doc=Json.obj(Json.read(new File(dir,FILE),16L<<20),FILE);
         Set<String> paths=new HashSet<>();
-        for(Object item:Json.arr(doc.get("textures"),"textures",1,256)){
+        for(Object item:Json.arr(doc.get("textures"),"textures",0,256)){
             Object source=Json.obj(item,"texture").get("source");
             if(source instanceof Map){
                 Object path=((Map<?,?>)source).get("file");
@@ -63,7 +64,7 @@ final class TextureMod {
 
     static File install(File src, ModelConverter.Ini ini, int id, File dest, ModelConverter.Options o, ModelConverter.TextureDecoder decoder, StringBuilder log) throws Exception {
         check(Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 需要选择角色，或选择“NPC / 怪物”");
-        log.append("纯贴图 MOD：").append(ini.file.getName()).append("（只换游戏模型上的贴图，不需要网格和骨骼）\n");
+        log.append(ModelConverter.independentGeometry(ini)?"Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
         Map<String, Object> doc = TextureDiag.analyze(src, ini.file, id, dest.getName(), log);
         File base=ini.file.getAbsoluteFile().getParentFile();
         File root=o.sourcePath==null?src:new File(o.sourcePath);
@@ -96,6 +97,7 @@ final class TextureMod {
             for (Object raw : (List<?>) doc.get("resources")) {
                 if(textures.size()==256){log.append("转换包已达到 256 张贴图，其余贴图未导入\n");break;}
                 @SuppressWarnings("unchecked") Map<String, Object> r = (Map<String, Object>) raw; String name = (String) r.get("name");
+                if(r.get("file") instanceof String&&TextureIni.geometryAsset((String)r.get("file")))continue;
                 if (!Boolean.TRUE.equals(r.get("exists"))) { log.append("贴图 ").append(name).append(" 没有文件").append(r.get("error") == null ? "" : "：" + r.get("error")).append("，跳过引用它的规则\n"); continue; }
                 try {
                     File f = ini!=null&&ini.files.containsKey(name)?ini.files.get(name):TextureDiag.resolve(base, (String) r.get("file"));
@@ -155,7 +157,7 @@ final class TextureMod {
             for (Object raw : (List<?>) doc.get("rules")) { Map<?, ?> r = (Map<?, ?>) raw; if ("control".equals(r.get("kind"))) continue; rules++; boolean any = false;
                 for (Object t : (List<?>) r.get("textures")) { Map<?, ?> b = (Map<?, ?>) t; any = any || (("diffuse".equals(b.get("role")) || "lightmap".equals(b.get("role")) || "normal".equals(b.get("role")) || r.containsKey("matchVulkan")) && decoded.contains(b.get("resource"))); }
                 if (any) usable++; }
-            check(usable>0||(ini!=null&&ini.hasOverrides&&!textures.isEmpty()),
+            check(usable>0||(ini!=null&&ini.hasOverrides&&!textures.isEmpty())||(ini!=null&&ini.hasGeometry()),
                 "纯贴图 MOD 里没有能写入的贴图：" + rules + " 条规则都不是能确认的 diffuse / lightmap，或其贴图无法读取");
             List<Object> vars = new ArrayList<>(); Map<String, Object> defaults = new LinkedHashMap<>();
             for (Object raw : (List<?>) doc.get("variables")) { Map<?, ?> v = (Map<?, ?>) raw; List<?> values = (List<?>) v.get("values"); if (values == null || values.isEmpty() || values.size() > 64 || vars.size() >= 16) continue;
@@ -165,7 +167,8 @@ final class TextureMod {
             manifest.put("format", "gibox-texture-mod"); manifest.put("version", VERSION); manifest.put("name", dest.getName());
             manifest.put("generation", "t" + System.currentTimeMillis() + "-" + generation.incrementAndGet()); manifest.put("character", Json.of("id", id));
             if (o.sourcePath != null) manifest.put("source", Json.of("path", o.sourcePath, "signature", o.sourceSignature == null ? "" : o.sourceSignature));
-            if(ini!=null)ini.write(tmp,manifest);
+            if(ini!=null)ini.write(tmp,manifest,log);
+            check(!textures.isEmpty()||manifest.containsKey("gpuBuffers"),"没有可打包的 INI 顶点或索引资源");
             manifest.put("variants", Json.of("vars", vars, "default", defaults)); manifest.put("textures", textures); manifest.put("diag", doc);
             log.append("纯贴图 MOD：").append(usable).append(" / ").append(rules).append(" 条规则有可写入的贴图，").append(textures.size()).append(" 张贴图共 ").append(bytes >> 20).append(" MiB");
             if(ini!=null)log.append("；Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源");

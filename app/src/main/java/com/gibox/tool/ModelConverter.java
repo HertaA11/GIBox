@@ -375,6 +375,41 @@ public final class ModelConverter {
                 if(a[0].equals("checktextureoverride")||(a[0].equals("run")&&lower(a[1]).startsWith("commandlist")))forwarded=true;
                 if(a[0].startsWith("draw"))draws=true;}}
         return textures||(forwarded&&!draws);}
+    static boolean independentGeometry(Ini ini){
+        boolean vertex=false,typedVertex=false,draw=false,ordinaryIndexed=false,splitSkin=false;
+        for(Section section:ini.sections.values()){
+            String name=lower(section.name);
+            if(name.startsWith("resource")){
+                String filename="",format="",type="";
+                for(String line:section.lines){
+                    String[] field=kv(line);
+                    if(field==null)continue;
+                    if(field[0].equals("filename"))filename=lower(field[1].replace("\"",""));
+                    if(field[0].equals("format"))format=lower(field[1]).replaceFirst("^dxgi_format_","");
+                    if(field[0].equals("type"))type=lower(field[1]);
+                }
+                splitSkin|=filename.contains("position.buf")||filename.contains("blend.buf")||filename.contains("texcoord.buf");
+                boolean typed=type.equals("buffer")&&TextureIni.geometryAsset(filename)&&
+                    format.matches("r[0-9]+g[0-9]+[a-z0-9]*_[a-z0-9]+");
+                vertex|=typed||filename.matches(".*\\.vb[0-9]*");
+                typedVertex|=typed;
+            }else if(name.startsWith("textureoverride")||name.startsWith("shaderoverride")||name.startsWith("commandlist")){
+                for(String line:section.lines){
+                    String[] field=kv(line);
+                    if(field!=null){
+                        String key=field[0].replaceFirst("^(pre|post)\\s+","");
+                        draw|=key.equals("draw")||key.equals("drawinstanced")||key.equals("drawindexedinstanced");
+                        if(key.equals("drawindexed")){
+                            ordinaryIndexed=true;
+                            String[] args=field[1].split(",");
+                            draw|=args.length==3&&!args[2].trim().equals("0");
+                        }
+                    }
+                }
+            }
+        }
+        return vertex&&!splitSkin&&(draw||typedVertex&&ordinaryIndexed);
+    }
     static final int MAX_ASSIGNMENTS=4096;
     private static final Pattern CONDITION_VAR=Pattern.compile("\\$[a-z_][a-z0-9_]*");
     private static boolean controlSection(String name){String n=lower(name);return n.startsWith("key")||n.equals("present")||n.equals("constants");}
@@ -1427,7 +1462,7 @@ public final class ModelConverter {
         Ini ini=new Ini(src,o.ini);ini.pcTextures=o.pcTextures;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
-        if(o.textureMods&&textureOnly(ini))return TextureMod.install(src,ini,id,dest,o,decoder,log);
+        if(o.textureMods&&(textureOnly(ini)||independentGeometry(ini)))return TextureMod.install(src,ini,id,dest,o,decoder,log);
         check(!Characters.isScene(id)||!o.sceneTargets.isEmpty()||o.gpuScene,"场景网格 MOD 需要先按 hash 匹配目标和内置骨骼");
         log.append("模型主 INI：").append(ini.file.getName()).append('\n');
         for(File sibling:ModConfig.allInis(src))if(!sibling.getCanonicalFile().equals(ini.file.getCanonicalFile()))log.append("未导入辅助 INI：").append(src.toPath().relativize(sibling.toPath())).append("（帮助、菜单或独立贴图配置；不包含在本次模型转换中）\n");

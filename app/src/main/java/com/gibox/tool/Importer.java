@@ -214,7 +214,12 @@ public final class Importer {
         log.append("角色：").append(Characters.nameOf(id)).append("（").append(id).append("）").append(r.library ? "，使用骨骼库：" + recorded.bones : lodLibrary.isEmpty() ? (outfit != null ? "，骨骼库中尚无此外观" : "，骨骼库中尚无此角色") + "：按游戏原骨骼顺序转换" : "，骨骼库中此角色的记录为低精度模型 " + lodLibrary + "，不使用：按游戏原骨骼顺序转换").append('\n');
         if (!r.library && avatar != null && !avatar.model.isEmpty()) opt.names(avatar.model);
         r.model = ModelConverter.convert(src, r.library ? recorded.bones : null, new File(modelsRoot, name), id, opt, decoder, log);
-        if (TextureMod.is(r.model)) { r.summary = Characters.nameOf(id) + "（" + id + "）：纯贴图 MOD，Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源"; return r; }
+        if (TextureMod.is(r.model)) {
+            r.summary = Characters.nameOf(id) + "（" + id + "）：" + (TextureMod.hasGeometry(r.model)
+                ? "Vulkan 原始 INI 绘制，按 hash 匹配独立几何资源"
+                : "纯贴图 MOD，Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源");
+            return r;
+        }
         String who = Characters.nameOf(id) + (outfit != null ? "·" + outfit.name : "");
         r.summary = who + "（" + id + "）" + (r.library ? "：骨骼库已有" + (outfit != null ? "此外观" : "该角色") + "，进入游戏即可替换" : opt.reusedSkeleton ? "：复用本 MOD 已有骨骼记录，目标网格信息已保留"
             : outfit != null && !outfit.original() ? "：骨骼库中尚无此外观，在大世界穿上该外观或在衣装页预览后识别部件"
