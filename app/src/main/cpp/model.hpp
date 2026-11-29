@@ -96,11 +96,21 @@ struct FrameLoop {AnimationSpec spec;float counter=0;size_t current=0,step=0;uin
  // Go on from a frame shown by something else (the logic core): in a sequence, from its place in the loop if it has
  // one (else the step stays where it was).
  void showFrom(size_t frame){current=frame;if(!spec.sequenced)return;for(size_t i=spec.loop;i<spec.sequence.size();i++)if(spec.sequence[i]==frame){step=i;return;}for(size_t i=0;i<spec.loop;i++)if(spec.sequence[i]==frame){step=i;return;}}
- bool tick(uint32_t engineFrame){if(!clock){last=engineFrame;clock=true;return false;}uint32_t elapsed=engineFrame-last;if(!elapsed)return false;last=engineFrame;
+ bool tick(uint32_t engineFrame){return tick(engineFrame,[](size_t){return true;});}
+ template<class Ready> bool tick(uint32_t engineFrame,Ready ready){if(!clock){last=engineFrame;clock=true;return false;}uint32_t elapsed=engineFrame-last;if(!elapsed)return false;last=engineFrame;
   if(elapsed>240){gaps++;return false;}bool changed=false;
   // present-sequence: one step of the rehearsed order per Present.
-  if(spec.sequenced){for(uint32_t n=0;n<elapsed;n++){step=step+1<spec.sequence.size()?step+1:spec.loop;size_t next=spec.sequence[step];changed|=next!=current;current=next;advances++;}return changed;}
-  for(uint32_t n=0;n<elapsed;n++){if(std::fmod(counter,spec.period)==0){int value=spec.frames[current].value;value=value<spec.last?value+spec.step:spec.first;size_t next=spec.index(value);changed|=next!=current;current=next;advances++;}counter+=spec.counterStep;require(std::isfinite(counter),"动画计数器溢出");}return changed;}};
+  if(spec.sequenced){for(uint32_t n=0;n<elapsed;n++){
+   const auto nextStep=step+1<spec.sequence.size()?step+1:spec.loop;
+   const auto next=spec.sequence[nextStep];
+   if(next!=current&&!ready(next))break;
+   step=nextStep;changed|=next!=current;current=next;advances++;
+  }return changed;}
+  for(uint32_t n=0;n<elapsed;n++){if(std::fmod(counter,spec.period)==0){
+   int value=spec.frames[current].value;value=value<spec.last?value+spec.step:spec.first;size_t next=spec.index(value);
+   if(next!=current&&!ready(next))break;
+   changed|=next!=current;current=next;advances++;
+  }counter+=spec.counterStep;require(std::isfinite(counter),"动画计数器溢出");}return changed;}};
 
 // ---------------------------------------------------------------- manifest summary (what the runtime scans every second)
 struct SourceDraw {std::string ib;unsigned slot=0;int64_t first=-1,count=-1;std::string gpu{},logicIb{};};

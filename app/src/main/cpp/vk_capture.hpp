@@ -147,6 +147,11 @@ struct RenderDraw {
 struct ResourceRule {IniSkinRule draw;std::vector<ResourceMatch> all;};
 enum UiTexture : unsigned {AvatarTexture=1,NamecardTexture=2,LoadingTexture=4};
 using Profiles=std::set<unsigned>;
+struct SkinFrameSelection {
+ uint64_t version=0;
+ std::vector<unsigned> profiles;
+ unsigned resolve(unsigned profile)const{return profile<profiles.size()?profiles[profile]:profile;}
+};
 struct Registration {
  std::vector<std::string> skinMods,renderMods;
  std::unordered_map<uint32_t,SkinRoute> skinRoutes;
@@ -277,7 +282,7 @@ class Tracker : public Registration {
  struct DescriptorSet {uint64_t generation,pool;std::shared_ptr<const DescriptorLayout> layout{};std::map<DescriptorKey,ResourceBinding> slots{};};
  struct BoundSet {uint64_t handle=0,generation=0;std::map<DescriptorKey,uint32_t> offsets{};};
  struct Bindings {uint64_t pipeline=0,layout=0;std::array<BoundSet,8> sets{};};
- struct Command {std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;};
+ struct Command {std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;};
  struct PendingWrite {uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;};
  std::mutex m;std::unordered_map<uint64_t,Buffer> buffers;std::unordered_map<uint64_t,Mapping> maps;std::vector<Blob> out;Stats st;uint64_t seq=0;
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
@@ -350,7 +355,21 @@ class Tracker : public Registration {
   if(image==images.end()||image->second.generation!=v.generation)return {};
   return imageHash(command,v.image,image->second,v.mip,v.layer);
  }
- std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot){
+ std::optional<ResourceBinding> descriptorResource(const Bindings& bound,const ResourceSlot& slot)const{
+  auto p=pipelines.find(bound.pipeline);if(p==pipelines.end()||p->second.layout!=bound.layout)return {};
+  if(slot.set>=bound.sets.size())return {};
+  const auto& set=bound.sets[slot.set];auto d=descriptors.find(set.handle);
+  if(d==descriptors.end()||d->second.generation!=set.generation)return {};
+  const auto key=std::make_pair(slot.binding,slot.element);auto it=d->second.slots.find(key);
+  if(it==d->second.slots.end()||it->second.kind!=slot.kind||!it->second.generation)return {};
+  auto ref=it->second;
+  if(auto off=set.offsets.find(key);off!=set.offsets.end()){
+   if(off->second>~0ull-ref.offset)return {};
+   ref.offset+=off->second;
+  }
+  return ref;
+ }
+ std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot,bool useMapped=true){
   if(pendingOverflow.count(command))return {};
   if(slot.kind==ResourceKind::Index){auto i=drawBindings.find(command);if(compute||i==drawBindings.end())return {};
    auto b=buffers.find(i->second.buffer);if(b==buffers.end()||b->second.generation!=i->second.generation)return {};
@@ -362,14 +381,9 @@ class Tracker : public Registration {
   auto p=pipelines.find(bound.pipeline);if(p==pipelines.end())return {};
   if(slot.kind==ResourceKind::Shader){const auto stage=p->second.stages.find(slot.binding);
    return stage!=p->second.stages.end()?std::optional<uint32_t>(stage->second):std::nullopt;}
-  if(p->second.layout!=bound.layout)return {};
-  if(slot.set>=bound.sets.size())return {};
-  const auto& set=bound.sets[slot.set];auto d=descriptors.find(set.handle);if(d==descriptors.end()||d->second.generation!=set.generation)return {};
-  const auto key=std::make_pair(slot.binding,slot.element);auto it=d->second.slots.find(key);
-  if(it==d->second.slots.end()||it->second.kind!=slot.kind||!it->second.generation)return {};
-  if(slot.kind==ResourceKind::Texture)return textureResource(command,it->second.handle,it->second.generation);
-  auto ref=it->second;if(auto off=set.offsets.find(key);off!=set.offsets.end()){if(off->second>~0ull-ref.offset)return {};ref.offset+=off->second;}
-  return bufferResource(command,ref);
+  const auto ref=descriptorResource(bound,slot);if(!ref)return {};
+  if(slot.kind==ResourceKind::Texture)return textureResource(command,ref->handle,ref->generation);
+  return bufferResource(command,*ref,false,useMapped);
  }
  void sampleResources(uintptr_t command,bool compute,uint32_t first=0,uint32_t count=0){
   if(!inspectResources||(resourcePasses[compute]++&31u))return;
@@ -482,12 +496,38 @@ public:
  std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot);
  }
+ std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);if(cmd==commands.end())return {};
+  auto ref=descriptorResource(cmd->second.graphics,slot);if(!ref)return {};
+  if(slot.kind==ResourceKind::Texture){
+   const auto view=views.find(ref->handle);if(view==views.end()||view->second.id!=ref->generation)return {};
+  }else{
+   const auto buffer=buffers.find(ref->handle);
+   if(buffer==buffers.end()||buffer->second.generation!=ref->generation||ref->offset>=buffer->second.size)return {};
+   const auto available=buffer->second.size-ref->offset;
+   if(ref->size==~0ull){ref->size=available;}
+   if(!ref->size||ref->size>available)return {};
+  }
+  return ref;
+ }
+ std::optional<ResourceBinding> boundDrawVertex(uintptr_t command,unsigned slot){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);if(cmd==commands.end()||slot>=cmd->second.vertices.size())return {};
+  auto ref=cmd->second.vertices[slot];
+  const auto buffer=buffers.find(ref.handle);
+  if(buffer==buffers.end()||buffer->second.generation!=ref.generation||ref.offset>=buffer->second.size)return {};
+  const auto available=buffer->second.size-ref.offset;
+  if(ref.size==~0ull){ref.size=available;}
+  if(!ref.size||ref.size>available)return {};
+  return ref;
+ }
  std::vector<ResourceMatch> boundDrawResources(uintptr_t command){
   std::lock_guard<std::mutex> lock(m);
   std::vector<ResourceMatch> result;
   const auto at=commands.find(command);if(at==commands.end())return result;
   auto add=[&](const ResourceSlot& slot){
-   if(const auto hash=resourceHash(command,false,slot)){result.push_back({slot,*hash});}
+   if(const auto hash=resourceHash(command,false,slot,false)){result.push_back({slot,*hash});}
   };
   for(unsigned i=0;i<at->second.vertices.size();i++){
    const auto& vertex=at->second.vertices[i];
@@ -500,7 +540,8 @@ public:
    const auto d=descriptors.find(sets[i].handle);
    if(d==descriptors.end()||d->second.generation!=sets[i].generation)continue;
    for(const auto& slot:d->second.slots){
-    if(slot.second.kind==ResourceKind::Texture&&!slot.first.second){add({ResourceKind::Texture,i,slot.first.first});}
+    const auto kind=slot.second.kind;
+    if((kind==ResourceKind::Texture||kind==ResourceKind::Constant)&&!slot.first.second){add({kind,i,slot.first.first});}
    }
   }
   return result;
@@ -592,7 +633,7 @@ private:
 public:
  std::shared_ptr<const SkinChoices> skinChoices;
  std::shared_ptr<const Profiles> activeSkins=std::make_shared<const Profiles>();
- std::shared_ptr<const std::vector<unsigned>> skinFrames;
+ std::shared_ptr<const SkinFrameSelection> skinFrames;
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
@@ -712,8 +753,22 @@ public:
  bool skinActive(unsigned profile)const{return std::atomic_load(&activeSkins)->count(profile)!=0;}
  unsigned skinFrame(unsigned profile)const{
   const auto frames=std::atomic_load(&skinFrames);
-  return frames&&profile<frames->size()?(*frames)[profile]:profile;
+  return frames?frames->resolve(profile):profile;
  }
+ std::shared_ptr<const SkinFrameSelection> recordingSkinFrames(uintptr_t command){
+  const auto current=std::atomic_load(&skinFrames);
+  if(!current)return {};
+  std::lock_guard<std::mutex> lock(m);
+  return pinSkinFrames(command,current);
+ }
+private:
+ std::shared_ptr<const SkinFrameSelection> pinSkinFrames(uintptr_t command,const std::shared_ptr<const SkinFrameSelection>& current){
+  if(!current)return {};
+  auto& pinned=commands[command].frames;
+  if(!pinned||pinned->version!=current->version){pinned=current;}
+  return pinned;
+ }
+public:
  void noteSkinMiss(SkinMiss why){skinMisses[unsigned(why)].fetch_add(1,std::memory_order_relaxed);}
  void noteSkinLayout(unsigned profile,uintptr_t pipeline,const char* details){
   std::lock_guard<std::mutex> lock(m);
@@ -940,8 +995,9 @@ public:
   int part=-1;
   bool conflict=false,compatConflict=false,iniChecked=false;
   SkinHit compatibility;
+  const auto pinned=pinSkinFrames(command,std::atomic_load(&skinFrames));
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
-   profile=skinFrame(profile);
+   if(pinned){profile=pinned->resolve(profile);}
    if(hit&&(hit.profile!=profile||hit.slot!=slot)){
     const bool previous=skinActive(hit.profile),next=skinActive(profile);
     if(previous&&!next)return;

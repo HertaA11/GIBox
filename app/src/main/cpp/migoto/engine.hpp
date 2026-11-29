@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <deque>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -34,10 +35,10 @@ namespace migoto {
 // What a slot or a [Resource] holds, as far as the logic can know: nothing set, null, a game resource known by its
 // hash, or a mod [Resource] section (its lowercase namespaced name).
 struct Ref {
- enum Kind {None,Null,Game,Mod} kind=None;uint32_t hash=0;std::string resource;
+ enum Kind {None,Null,Game,Mod} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
 
@@ -55,12 +56,13 @@ struct DrawInfo {
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
 };
-struct IssuedDraw {std::string kind,where;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;};
+struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
  size_t preDraws=0;
  bool unsupported=false;
+ std::vector<std::string> unsupportedCommands;
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
@@ -70,6 +72,19 @@ struct DrawResult {
 struct Event {enum Kind {Assign,Branch,Run,Bind,Draw,Skip,Abort,Match,Key,Unported} kind;std::string where,detail;float before=0,after=0;};
 
 class Engine;
+struct DrawUndo {
+ Engine* engine=nullptr;
+ bool persistDirty=false;
+ std::map<Var*,float> vars;
+ std::map<std::pair<int,char>,std::optional<float>> params;
+ std::map<std::string,std::optional<Ref>> resources;
+ DrawUndo()=default;
+ DrawUndo(const DrawUndo&)=delete;
+ DrawUndo& operator=(const DrawUndo&)=delete;
+ ~DrawUndo();
+ void begin(Engine&);
+ void commit(){engine=nullptr;}
+};
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
 enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Unported};
@@ -93,6 +108,7 @@ struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;
 
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
+ DrawUndo* undo=nullptr;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
 };
@@ -142,7 +158,7 @@ public:
    out.push_back(&t);}
   return out;}
  std::vector<const TextureOverride*> boundMatches(const Ref& ref,const DrawInfo* d,const std::string& slot){
-  auto out=matches(ref.hash,d);
+  auto out=ref.hashKnown?matches(ref.hash,d):std::vector<const TextureOverride*>{};
   if(!d||d->vulkanSlotMatches.empty())return out;
   const auto aliases=d->vulkanSlotMatches.find(slot);
   const auto prior=d->bindings.find(slot);
@@ -162,6 +178,8 @@ public:
 
  // ---- loading
  bool referenceOnly=false;
+ std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
+ std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
  void load(const std::vector<IniFile>& files,bool vulkanShaders=false);
  // [Constants]: globals back to their initial values, the pre list, persisted values (upstream runs d3dx_user.ini's
  // [Constants] lines inside the pre list, last), then the post list. On load and on every reload.
@@ -169,7 +187,7 @@ public:
  // One presented frame. Draws of the frame come before it (draw()); input queued since the last frame is dispatched
  // after [Present] pre, like DispatchInputEvents in RunFrameActions.
  void frame(double seconds);
- DrawResult draw(const DrawInfo& d);
+ DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  void keyUp(const std::string& section){queue(section,Input::Up);}
  void keyBack(const std::string& section){queue(section,Input::Back);}
@@ -189,7 +207,11 @@ public:
 
  // ---- execution (used by the commands)
  void runList(CommandList& l,RunState& s,bool recursive=true){
-  if(s.recursion>maxRecursion){warning(l.section,"命令列表递归超过上限，可能存在循环引用");return;}
+  if(s.recursion>maxRecursion){
+   warning(l.section,"命令列表递归超过上限，可能存在循环引用");
+   if(s.undo&&s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(l.section+"：命令列表递归超过上限");}
+   return;
+  }
   if(l.commands.empty())return;
   if(recursive)s.recursion++;
   for(size_t i=0;i<l.commands.size()&&!s.aborted;i++)l.commands[i]->run(s);
@@ -233,12 +255,29 @@ private:
  float staticValue(const std::string& text,const std::string& ns,const std::string& where,bool& ok);
 };
 
+inline void DrawUndo::begin(Engine& owner){engine=&owner;persistDirty=engine->persistDirty;}
+inline DrawUndo::~DrawUndo(){
+ if(!engine)return;
+ for(const auto& [var,value]:vars){var->value=value;}
+ for(const auto& [key,value]:params){
+  if(value){engine->params.find(key)->second=*value;}else{engine->params.erase(key);}
+ }
+ for(auto& [key,value]:resources){
+  if(value){engine->customResources.find(key)->second=std::move(*value);}else{engine->customResources.erase(key);}
+ }
+ engine->persistDirty=persistDirty;
+}
+
 // ------------------------------------------------------------------ commands
 inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,CommandList& pre,CommandList& post){
  if(explicitList)explicitList->commands.push_back(c);else if(sensible)sensible->commands.push_back(c);else{pre.commands.push_back(c);post.commands.push_back(c);}}
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
- void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
+ void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
+  const auto old=s.e.params.find(k);
+  if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
+  float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
+  if(s.undo){s.undo->vars.try_emplace(var,var->value);}
   float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if((var->flags&VarPersist)&&v!=b)s.e.persistDirty=true;}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
@@ -252,25 +291,40 @@ struct Skip:Command {std::string where;void run(RunState& s)override{s.e.note(Ev
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
 struct CustomShaderRun:Command {Kind kind()const override{return Kind::CustomShader;}std::string name,where;void run(RunState& s)override{s.e.note(Event::Unported,where,"run = "+name);if(s.result)s.result->customShaders.push_back(name);}};
-struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;}}};
+struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
-struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false;
+struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
+ bool copies()const{return copyOption||(dstResource&&!reference&&src!="null");}
  Ref resolve(RunState& s){if(src=="null")return Ref{Ref::Null,0,{}};
   if(slotName(src)||src=="this"){std::string slot=src=="this"?s.thisSlot:src;auto it=s.bindings->find(slot);return it==s.bindings->end()?Ref{}:it->second;}
-  auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;return Ref::mod(src);}
+  auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;
+  if(s.e.preparedCopies.count(src))return Ref{Ref::Null,0,{}};
+  return Ref::mod(src);}
  void run(RunState& s)override{Ref r=resolve(s);std::string to=dst=="this"?s.thisSlot:dst;
   if(s.e.referenceOnly){
-   if(copyOption){if(s.result){s.result->unsupported=true;}return;}
    if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
-   if(dstResource&&!reference&&r.kind!=Ref::Null){
-    if(s.result){s.result->unsupported=true;}return;
+   if(copies()&&r.kind!=Ref::Null){
+    const auto ready=s.e.preparedCopies.find(to);
+    if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
+     r=Ref::mod(ready->second);
+    }else{
+     if(s.result){
+      s.result->unsupported=true;
+      s.result->unsupportedCommands.push_back(where+" "+line+"：源资源无法提前复制，需在 Vulkan 渲染通道外执行");
+     }
+     return;
+    }
    }
   }
-  if(dstResource){s.e.customResources[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;}
+  if(dstResource){
+   const auto old=s.e.customResources.find(to);
+   if(s.undo){s.undo->resources.try_emplace(to,old==s.e.customResources.end()?std::nullopt:std::optional<Ref>(old->second));}
+   s.e.customResources[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
+  }
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;
+ void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
@@ -379,7 +433,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
  if(key=="run"){
   if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->where=where;c->line=line.raw;
-   limitation(where,"Android 上不运行自定义着色器（仅记录）");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+   if(!referenceOnly){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
+   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
     limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
@@ -420,7 +475,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     c->options+=(c->options.empty()?"":" ")+option;
     if(option=="ref"||option=="reference"){c->reference=true;}
     else if(option=="unless_null"){c->unlessNull=true;}
-    else{c->copyOption=true;}
+    else{c->copyOption=true;c->transform|=option!="copy";}
     rest=trim(rest.substr(space+1));
    }
    auto missingResource=[&](const std::string& resource){
@@ -433,6 +488,11 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
+   if(referenceOnly&&dstResource){
+    const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
+    const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
+    if(!inserted&&entry->second!=plainSource){entry->second.clear();}
+   }
    target.commands.push_back(c);return true;}}
  return false;}
 
@@ -572,8 +632,9 @@ inline void Engine::frame(double seconds){
  frameNumber++;   // G->frame_no++ at the end of RunFrameActions, before the game's Present
  {RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);}}
 
-inline DrawResult Engine::draw(const DrawInfo& d){
+inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
+ if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
    if(!istarts(name,"ShaderOverride"))continue;
@@ -582,10 +643,10 @@ inline DrawResult Engine::draw(const DrawInfo& d){
  };
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
- {RunState s(*this);s.draw=&d;s.result=&r;s.bindings=&r.bindings;shaders(s);for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot);}
+ {RunState s(*this);s.draw=&d;s.result=&r;s.undo=undo;s.bindings=&r.bindings;shaders(s);for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot);}
  r.preDraws=r.draws.size();const bool skip=r.skip;
  // AfterDraw: the post lists, looked up again by what each slot holds now.
- {RunState s(*this);s.post=true;s.draw=&d;s.result=&r;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
+ {RunState s(*this);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
  r.skip=skip;
  return r;}
 

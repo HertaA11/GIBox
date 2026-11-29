@@ -370,17 +370,20 @@ static void ordinaryTextureTrial(){
  tracker.renderMods={"texture-trial"};
  auto& dev=tintState().devices[device];
  const VkDescriptorSetLayoutBinding mixed[]={{3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-                                            {5,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
- const VkDescriptorSetLayoutCreateInfo mixedLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,2,mixed};
+                                            {5,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+                                            {6,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
+ const VkDescriptorSetLayoutCreateInfo mixedLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,3,mixed};
  const auto shape=mixedShape(dev,mixedLayout);assert(shape&&mixedShape(dev,mixedLayout)==shape);
  dev.pipelineLayouts[layout].sets[1]=shape;
  dev.pipelines[ui]=dev.pipelines[other]=layout;
  dev.upload.queued=true;dev.upload.images[0].view=modView;
  dev.families[{}]=0;
  tintState().commands[command]={device,TintCmd{}};
- auto& set=dev.sets[original];set.shape=shape;set.mixed=dev.mixedLayouts.at(shape);set.written=(1u<<3)|(1u<<5);
+ auto& set=dev.sets[original];set.shape=shape;set.mixed=dev.mixedLayouts.at(shape);
+ const auto written=(1u<<3)|(1u<<5)|(1u<<6);set.written=written;
  set.images[3]={sampler,gameView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
  set.buffers[5]={fake<VkBuffer>(521),0,16};
+ set.buffers[6]={fake<VkBuffer>(524),16,32};
  std::array<uint8_t,20> bytes{};
  bytes[0]=1;bytes[16]=2;bytes[17]=3;
  const auto hash=crc32c(0,bytes.data(),16),shader=crc32c(0,bytes.data()+16,4);
@@ -391,16 +394,20 @@ static void ordinaryTextureTrial(){
  tracker.pipelineCreated(gpuHandle(ui),gpuHandle(layout),{{16,514}});
  tracker.pipelineCreated(gpuHandle(other),gpuHandle(layout),{{16,515}});
  const auto copiedFrom=fake<VkDescriptorSet>(525);
- tracker.descriptorLayout(516,{},{{3,1},{5,1}});tracker.descriptorAllocated(gpuHandle(original),517,516);
+ tracker.created(521,16,0x10);tracker.created(524,48,0x10);
+ tracker.descriptorLayout(516,{},{{3,1},{5,1},{6,1}});tracker.descriptorAllocated(gpuHandle(original),517,516);
  tracker.descriptorAllocated(gpuHandle(copiedFrom),517,516);
  tracker.descriptorWrite(gpuHandle(copiedFrom),3,0,{ResourceKind::Texture,gpuHandle(gameView)});
+ tracker.descriptorWrite(gpuHandle(copiedFrom),5,0,{ResourceKind::Constant,521,0,16});
+ tracker.descriptorWrite(gpuHandle(copiedFrom),6,0,{ResourceKind::Constant,524,16,32});
  dev.sets.emplace(copiedFrom,set);set.written=0;
  const VkCopyDescriptorSet descriptorCopies[]={
   {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,3,0,original,3,0,1},
-  {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,5,0,original,5,0,1}};
+  {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,5,0,original,5,0,1},
+  {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,copiedFrom,6,0,original,6,0,1}};
  tintUpdateDescriptorSets=+[](VkDevice,uint32_t,const VkWriteDescriptorSet*,uint32_t,const VkCopyDescriptorSet*){};
- tintOnUpdateDescriptorSets(device,0,nullptr,2,descriptorCopies);
- assert(set.written==((1u<<3)|(1u<<5)));
+ tintOnUpdateDescriptorSets(device,0,nullptr,3,descriptorCopies);
+ assert(set.written==written);
  TextureProgram program;
  program.ini="[Constants]\nglobal persist $enabled = 1\n[ResourceColor]\n";
  program.defaults["$enabled"]=1;program.vars["$enabled"]={0,1};
@@ -422,10 +429,11 @@ static void ordinaryTextureTrial(){
  tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint point,VkPipelineLayout,uint32_t first,uint32_t n,const VkDescriptorSet* bound,uint32_t offsets,const uint32_t*){
   assert(point==VK_PIPELINE_BIND_POINT_GRAPHICS&&first==1&&n==1&&!offsets);calls.push_back(gpuHandle(*bound));};
  tintCreateDescriptorSetLayout=+[](VkDevice,const VkDescriptorSetLayoutCreateInfo* info,const VkAllocationCallbacks*,VkDescriptorSetLayout* out){
-  assert(info->bindingCount==2&&info->pBindings[0].binding==3&&info->pBindings[1].binding==5);*out=fake<VkDescriptorSetLayout>(518);return VK_SUCCESS;};
+  assert(info->bindingCount==3&&info->pBindings[0].binding==3&&info->pBindings[1].binding==5&&info->pBindings[2].binding==6);
+  *out=fake<VkDescriptorSetLayout>(518);return VK_SUCCESS;};
  tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){*out=fake<VkDescriptorSet>(507);return VK_SUCCESS;};
  tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t copies,const VkCopyDescriptorSet*){
-  assert(n==2&&!copies&&writes[0].dstBinding==3&&writes[0].pImageInfo->imageView==fake<VkImageView>(509)&&writes[0].pImageInfo->sampler==fake<VkSampler>(510));
+  assert(n==3&&!copies&&writes[0].dstBinding==3&&writes[0].pImageInfo->imageView==fake<VkImageView>(509)&&writes[0].pImageInfo->sampler==fake<VkSampler>(510));
   assert(writes[1].dstBinding==5&&writes[1].descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&writes[1].pBufferInfo->buffer==fake<VkBuffer>(521));};
  gpuCmdDraw=+[](VkCommandBuffer,uint32_t n,uint32_t,uint32_t,uint32_t){calls.push_back(n);};
  cmdDrawIndexed=+[](void*,uint32_t n,uint32_t,uint32_t,int32_t,uint32_t){calls.push_back(n);};
@@ -459,7 +467,8 @@ static void ordinaryTextureTrial(){
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
  direct.images["resourcebody"].push_back({1,1,1});
- const std::string source="[ResourceColor]\n[ResourceBody]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
+ const std::string source="[Constants]\nglobal persist $rejected = 0\n"
+  "[ResourceColor]\n[ResourceBody]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
   "[TextureOverrideRaw]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nrun = CommandListReplace\n"
   "[TextureOverrideIndex]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_first_index = 26226\n"+sampledSlot+" = ResourceColor\n"
   "[TextureOverrideVertex]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 12\n"
@@ -469,6 +478,19 @@ static void ordinaryTextureTrial(){
   "[TextureOverrideFace]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 14\nthis = ResourceColor\n"
   "[TextureOverrideReplay]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 16\n"
   "handling = skip\nthis = ResourceColor\ndraw = from_caller\nthis = ResourceBody\n"
+  "[TextureOverrideMulti]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 18\n"
+  "ResourceAlias = ref this\nthis = ResourceColor\ndraw = 7, 0\nthis = ref ResourceAlias\ndrawinstanced = 5, 1, 7, 0\n"
+  "[TextureOverrideAfter]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 18\npost draw = 6, 12\n"
+  "[TextureOverrideRejectedRange]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 20\n"
+  "handling = skip\n$rejected = 1\nthis = ResourceColor\ndraw = from_caller\ndraw = 21, 0\n"
+  "[TextureOverrideRejectedCopy]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 22\n"
+  "handling = skip\ndraw = 2, 0\nResourceAlias = copy this\ndraw = from_caller\n"
+  "[TextureOverrideIndexedDraws]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_index_count = 24\n"
+  "handling = skip\ndrawindexedinstanced = 6, 2, 0, -3, 1\ndrawindexedinstanced = 18, 1, 6, -3, 2\n"
+  "[TextureOverrideUniform]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 26\n"
+  "ResourceAlias = ref vs-cb49\nvs-cb49 = ref vs-cb50\ndraw = 9, 0\nvs-cb49 = ref ResourceAlias\n"
+  "[TextureOverrideVertexRef]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 28\n"
+  "ResourceAlias = ref vb0\nvb0 = ref vb1\ndraw = 10, 0\nvb0 = ref ResourceAlias\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
@@ -506,6 +528,49 @@ static void ordinaryTextureTrial(){
  const auto events=tracker.takeTextureEvents();
  assert(events.size()==1&&events[0].first=="vulkan-texture-first-bind"&&events[0].second.find("format=BC1_RGBA_SRGB_BLOCK mips=2 upload_bytes=16")!=std::string::npos&&
         events[0].second.find("route=original-ini set=1 binding=3")!=std::string::npos&&events[0].second.find("match_to_bind_us=")!=std::string::npos);
+ calls.clear();resourceOnCmdDraw(command,18,1,0,0);
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),7,gpuHandle(original),5,18,6}));
+ calls.clear();resourceOnCmdDraw(command,20,1,0,0);resourceOnCmdDraw(command,22,1,0,0);
+ assert((calls==std::vector<uintptr_t>{20,22}));
+ const auto rejected=tracker.takeTextureEvents();
+ assert(rejected.size()==2&&rejected[0].second.find("绘制参数或几何范围未通过校验")!=std::string::npos&&
+        rejected[1].second.find("ResourceAlias = copy this")!=std::string::npos);
+ assert(dev.textureLogic.at({0,true}).engine.global("$rejected","")->value==0);
+ static std::vector<std::array<int,5>> indexedCalls;
+ cmdDrawIndexed=+[](void*,uint32_t n,uint32_t i,uint32_t start,int32_t base,uint32_t instance){
+  indexedCalls.push_back({int(n),int(i),int(start),base,int(instance)});
+ };
+ onCmdDrawIndexed(command,24,2,0,-3,1);
+ assert((indexedCalls==std::vector<std::array<int,5>>{{6,2,0,-3,1},{18,1,6,-3,2}}));
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){*out=fake<VkDescriptorSet>(526);return VK_SUCCESS;};
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==3&&writes[0].pImageInfo->imageView==fake<VkImageView>(508)&&writes[1].dstBinding==5);
+  const auto& cb=*writes[1].pBufferInfo;
+  assert(cb.buffer==fake<VkBuffer>(524)&&cb.offset==16&&cb.range==32);
+ };
+ calls.clear();resourceOnCmdDraw(command,26,1,0,0);
+ assert((calls==std::vector<uintptr_t>{526,9,gpuHandle(original),26}));
+ const VkVertexInputBindingDescription streams[]={{0,12,VK_VERTEX_INPUT_RATE_VERTEX},{1,12,VK_VERTEX_INPUT_RATE_VERTEX}};
+ const VkVertexInputAttributeDescription attributes[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,0},{1,1,VK_FORMAT_R32G32B32_SFLOAT,0}};
+ const VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,nullptr,0,2,streams,2,attributes};
+ VkGraphicsPipelineCreateInfo pipeline{};pipeline.pVertexInputState=&input;
+ dev.vertexFormats[other]=fixedVertexFormats(pipeline);
+ const VkBuffer vertices[]={fake<VkBuffer>(528),fake<VkBuffer>(529)};
+ const VkDeviceSize offsets[]={16,32};
+ tracker.created(528,512,0x80);tracker.created(529,528,0x80);
+ recordVertexBindings(command,0,2,vertices,offsets);
+ upCmdBindVertexBuffers=+[](VkCommandBuffer,uint32_t first,uint32_t n,const VkBuffer* buffers,const VkDeviceSize* offsets){
+  assert(first==0&&n==1);calls.push_back(gpuHandle(*buffers));calls.push_back(*offsets);
+ };
+ calls.clear();resourceOnCmdDraw(command,28,1,0,0);
+ assert((calls==std::vector<uintptr_t>{529,32,10,528,16,28}));
+ dev.vertexFormats[other][1].stride=20;
+ calls.clear();resourceOnCmdDraw(command,28,1,0,0);
+ assert((calls==std::vector<uintptr_t>{28}));
+ tracker.destroyed(524);skinForgetBuffer(device,fake<VkBuffer>(524));
+ assert(!dev.clones.at(fake<VkDescriptorSet>(526)).valid);
+ calls.clear();resourceOnCmdDraw(command,26,1,0,0);
+ assert((calls==std::vector<uintptr_t>{26}));
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
 static void registryReloadTrial(){
@@ -647,11 +712,21 @@ static void partialTextureTrial(){
   "diag":{"format":"gibox-texture-diag","version":1,"rules":[{"section":"TextureOverrideExact","kind":"hash-unknown","hash":"98765432",
   "textures":[{"slot":"this","resource":"resourcealias","role":"unknown"}]}]}})json");
  write(dir+"/source.ini","[TextureOverrideExact]\nhash = 98765432\nmatch_vulkan = texture:12345678\nrun = CommandList\\PaintLib\\Apply\n");
- write(dir+"/source-1.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n[ResourceColor]\nfilename = Pigment.dds\n");
+ write(dir+"/source-1.ini","namespace = PaintLib\n[CommandListApply]\nResourceCopy = copy ResourceColor\n"
+                           "this = ref ResourceCopy\n[ResourceColor]\nfilename = Pigment.dds\n[ResourceCopy]\n");
  vkhook::stageVulkanRegistry(shared,{name},{});
  assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
  assert(texturePrograms.size()==1&&texturePrograms[0].rules.empty()&&texturePrograms[0].original&&
         texturePrograms[0].original->overrides.size()==1&&texturePrograms[0].original->overrides[0].textureHash==0x12345678u&&T().ownsRenderMod(name));
+ const auto& original=*texturePrograms[0].original;
+ assert(original.copies.size()==1&&sharedImages.size()==2&&imageKey(sharedImages[0])!=imageKey(sharedImages[1])&&
+        sharedImages[0].raw==sharedImages[1].raw);
+ migoto::Engine engine;engine.load(original.files,true);engine.preparedCopies=original.copies;engine.start();
+ migoto::DrawInfo observed;observed.live=true;observed.checks={"ps-t0"};
+ observed.bindings["ps-t0"]=migoto::Ref::game(0x12345678);
+ observed.vulkanSlotMatches["ps-t0"]={{0x98765432,"TextureOverrideExact"}};
+ const auto draw=engine.draw(observed);
+ assert(!draw.unsupported&&draw.bindings.at("ps-t0").resource==original.copies.begin()->second);
  write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":2,"name":"Mixed","generation":"g5","character":{"id":1},
   "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
   "diag":{"format":"gibox-texture-diag","version":1,"rules":[{"section":"TextureOverrideFace","kind":"hash-unknown","hash":"98765432",
@@ -673,8 +748,8 @@ static void gpuLifetimeTrial(){
  auto& dev=state.devices[device];auto& upload=dev.upload;
  const auto held=fake<VkImageView>(8004),idle=fake<VkImageView>(8005);
  const auto descriptor=fake<VkDescriptorSet>(8006);
- const ImageKey heldKey{"file","v1","texture.json","1",0,4,1,1,false,false,0,0};
- const ImageKey idleKey{"file","v2","texture.json","1",0,4,1,1,false,false,0,0};
+ const ImageKey heldKey{"file","v1","texture.json","1",0,4,1,1,false,false,0,0,""};
+ const ImageKey idleKey{"file","v2","texture.json","1",0,4,1,1,false,false,0,0,""};
  upload.images={{fake<VkImage>(8007),{},held,64},{fake<VkImage>(8008),{},idle,64}};
  upload.imageKeys={heldKey,idleKey};upload.imageBytes=128;
  upload.resident.emplace(heldKey,ResidentImage{upload.images[0],20});
@@ -797,6 +872,7 @@ static void startupTextureBudgetTrial(){
 }
 static void animationFrameTrial(){
  auto& tracker=T();
+ sharedSkins.assign(3,SharedSkin{});
  auto spec=std::make_shared<ms::AnimationSpec>();
  spec->sequenced=true;spec->frames.resize(2);spec->sequence={0,1};spec->loop=0;
  skinAnimations={{spec,{{1},{2}}}};
@@ -808,9 +884,16 @@ static void animationFrameTrial(){
  dev.renderFrame=2;selectSkinFrames(&dev,true);
  assert(tracker.skinFrame(1)==1);
  dev.skin.profiles[2].ready=true;
+ dev.upload.images.resize(1);sharedSkins[2].images={0};
  dev.renderFrame=3;selectSkinFrames(&dev,true);
+ const uintptr_t recording=0x1090;
+ assert(tracker.recordingSkinFrames(recording)->resolve(1)==1);
+ dev.upload.images[0].view=fake<VkImageView>(0x1091);
  dev.renderFrame=4;selectSkinFrames(&dev,true);
  assert(tracker.skinFrame(0)==0&&tracker.skinFrame(1)==2&&tracker.skinFrame(2)==2);
+ assert(tracker.recordingSkinFrames(recording)->resolve(1)==1);
+ tracker.beginCommands(recording);
+ assert(tracker.recordingSkinFrames(recording)->resolve(1)==2);
  selectSkinFrames(&dev); // Re-publishing an unrelated pack preserves the playback position.
  assert(tracker.skinFrame(1)==2);
  dev.renderFrame=5;selectSkinFrames(&dev,true);
