@@ -705,8 +705,8 @@ public final class ModelConverter {
         Map<String,Object> t=Json.of("width",w,"height",y,"data",location);
         if(levels>1)t.put("mips",levels);
         if(color!=DDS_COLOR_DEFAULT)t.put("colorSpace",color==DDS_COLOR_LINEAR?"linear":"srgb");
-        GpuTextures.write(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".png")?raw:null,
-                          linear,resource.colorSpace,use,flipRows,false,0,true);
+        GpuTextures.writeModel(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".dds"),
+                               pixels,w,y,levels,color,linear,use,flipRows);
         done.put(key,t);return t;
     }
     /** Draws of one variable assignment, each resolved to its target renderer. */
@@ -984,7 +984,7 @@ public final class ModelConverter {
             List<Object> parts=emitParts(b,blob);b.groups.clear();
             List<Object> materials=emitMaterials(b,decode,blob);blob.out.flush();
             return Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
-                           "gpuTextureVersion",GpuTextures.VERSION);
+                           "gpuTextureVersion",GpuTextures.MODEL_VERSION);
         }
     }
     /** A JSON request in, a JSON reply out (logic_import.hpp). */
@@ -1361,7 +1361,7 @@ public final class ModelConverter {
                 weights.clear();List<Object> materials=emitMaterials(registry,decoder,blob);blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
                 Map<String,Object> animationInfo=animation.json(frames);animationInfo.put("bonePolicy",o.animationBoneFallback?"retain-valid-experimental":"strict");
                 Map<String,Object> manifest=Json.of("format","gibox-model","version",4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
-                manifest.put("gpuTextureVersion",GpuTextures.VERSION);
+                manifest.put("gpuTextureVersion",GpuTextures.MODEL_VERSION);
                 if(swaps!=null)manifest.put("textures",swaps);
                 Map<String,Object> logic=logic(ini,src,animation,mapping,tmp,log);if(logic!=null)manifest.put("logic",logic);
                 if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

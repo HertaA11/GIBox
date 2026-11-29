@@ -8,6 +8,7 @@ import java.util.*;
 
 final class GpuTextures {
     static final int VERSION=1;
+    static final int MODEL_VERSION=2;
     static final int COLOR=0,NORMAL=1,EXACT=2,UI=3;
     private GpuTextures() {}
 
@@ -58,6 +59,71 @@ final class GpuTextures {
             append(root,key,row,variants,converted,fit,0);
         }
         if(!variants.isEmpty())row.put("gpu",variants);
+    }
+
+    static void writeModel(File root,String key,Map<String,Object> row,ModelConverter.TextureDecoder decoder,
+                           byte[] source,boolean dds,byte[] pixels,int width,int height,int mips,
+                           int color,boolean linear,int use,boolean flip) throws Exception {
+        if(!dds&&color==0)color=pngColor(source,0);
+        if(color!=0)row.put("colorSpace",color==1?"linear":"srgb");
+        List<Object> variants=new ArrayList<>();
+        if(dds&&!flip&&source.length>=20){
+            ByteBuffer header=ByteBuffer.wrap(source).order(ByteOrder.LITTLE_ENDIAN);
+            if(header.getInt(16)<=width&&header.getInt(12)<=height){
+                appendModel(root,key,row,variants,decoder.packDdsBlocks(source),width,height,color);
+            }
+        }
+        if(use!=EXACT){
+            ByteBuffer bounded=ByteBuffer.allocate(16+pixels.length).order(ByteOrder.LITTLE_ENDIAN);
+            bounded.putInt(width).putInt(height).putInt(mips).putInt(color).put(pixels);
+            try{
+                appendModel(root,key,row,variants,
+                    decoder.encodeGpu(bounded.array(),false,linear,color,use,false,false,0,-1),width,height,0);
+            }catch(IllegalArgumentException ignored){
+                // model.bin already contains the bounded RGBA mip chain.
+            }
+        }
+        if(!variants.isEmpty())row.put("gpu",variants);
+    }
+
+    private static void appendModel(File root,String key,Map<String,Object> row,List<Object> variants,
+                                    byte[] result,int width,int height,int color) throws Exception {
+        if(result==null||result.length<20)return;
+        ByteBuffer header=ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN);
+        if(header.getInt(0)>width||header.getInt(4)>height||header.getInt(16)==0)return;
+        append(root,key,row,variants,result,-1,color);
+    }
+
+    static boolean upgradeModel(File directory) throws Exception {
+        File file=new File(directory,"model.json");
+        if(!file.isFile())return false;
+        Map<String,Object> model=Json.obj(Json.read(file,16L<<20),file.getName());
+        Object version=model.get("gpuTextureVersion");
+        if(version instanceof Number&&((Number)version).intValue()>=MODEL_VERSION)return false;
+        if(model.get("materials") instanceof List<?>)for(Object item:(List<?>)model.get("materials")){
+            Map<String,Object> material=Json.obj(item,"material");
+            for(String role:new String[]{"main","lightmap","normalmap"}){
+                if(!material.containsKey(role))continue;
+                Map<String,Object> texture=Json.obj(material.get(role),role);
+                if(!(texture.get("gpu") instanceof List<?>))continue;
+                List<Object> usable=new ArrayList<>();
+                int width=((Number)texture.get("width")).intValue(),height=((Number)texture.get("height")).intValue();
+                for(Object raw:(List<?>)texture.get("gpu")){
+                    Map<String,Object> variant=Json.obj(raw,"gpu");
+                    if(((Number)variant.get("width")).intValue()<=width&&((Number)variant.get("height")).intValue()<=height){
+                        usable.add(raw);
+                    }
+                }
+                if(usable.isEmpty())texture.remove("gpu");else texture.put("gpu",usable);
+            }
+        }
+        model.put("gpuTextureVersion",MODEL_VERSION);
+        java.nio.file.Path temp=Files.createTempFile(directory.toPath(),".gpu-textures-",".tmp");
+        try{
+            Files.write(temp,Json.write(model).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Files.move(temp,file.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }finally{Files.deleteIfExists(temp);}
+        return true;
     }
 
     private static void append(File dir,String key,Map<String,Object> row,List<Object> variants,byte[] result,int fit,int colorOverride) throws Exception {

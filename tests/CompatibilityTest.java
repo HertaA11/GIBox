@@ -227,6 +227,21 @@ public final class CompatibilityTest {
             new File(rawOut,"textures/0.rgba").length()==16&&new File(rawOut,"textures/0.mips").length()==4&&
             new File(rawOut,"textures/0.blocks").length()==16&&new File(rawOut,"gpu/t-0-10.bin").length()==32,
             "keep the original resource program and prepared GPU upload encodings");
+        File oldGpuModel=new File(base,"oversize-gpu-model");
+        Files.createDirectories(oldGpuModel.toPath());
+        Map<String,Object> retained=Json.of("file","gpu/valid.bin","width",1024,"height",1024,"format",7);
+        Map<String,Object> invalid=Json.of("file","gpu/too-large.bin","width",4096,"height",4096,"format",0);
+        Map<String,Object> mainTexture=Json.of("width",1024,"height",1024,"data",Arrays.asList(0,8),"gpu",Arrays.asList(retained,invalid));
+        Map<String,Object> oldModel=Json.of("gpuTextureVersion",1,"generation","original","logic",Json.of("main","original"),
+            "materials",Collections.singletonList(Json.of("main",mainTexture)));
+        File oldGpuManifest=new File(oldGpuModel,"model.json");
+        Files.write(oldGpuManifest.toPath(),Json.write(oldModel).getBytes(StandardCharsets.UTF_8));
+        ok(GpuTextures.upgradeModel(oldGpuModel)&&!GpuTextures.upgradeModel(oldGpuModel),"repair the manifest once without reconverting");
+        Map<String,Object> repaired=Json.obj(Json.read(oldGpuManifest,4L<<20),"repaired model");
+        Map<String,Object> repairedMaterial=Json.obj(Json.arr(repaired.get("materials"),"materials",1,1).get(0),"material");
+        List<Object> gpu=Json.arr(Json.obj(repairedMaterial.get("main"),"main").get("gpu"),"gpu",1,1);
+        ok("gpu/valid.bin".equals(Json.obj(gpu.get(0),"variant").get("file"))&&"original".equals(repaired.get("generation"))&&
+            oldModel.get("logic").equals(repaired.get("logic")),"keep working GPU and INI data");
         String main="[Include]\ninclude = helper/Paint.ini\n[TextureOverrideEyes]\nhash = 12345678\n"
             +"match_vulkan = texture:87654321\nrun = CommandList\\PaintLib\\Apply\n";
         GimiPatternsTest.put(rawMod,"Citlali.ini",main);

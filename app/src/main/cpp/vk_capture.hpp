@@ -282,8 +282,31 @@ class Tracker : public Registration {
  struct DescriptorSet {uint64_t generation,pool;std::shared_ptr<const DescriptorLayout> layout{};std::map<DescriptorKey,ResourceBinding> slots{};};
  struct BoundSet {uint64_t handle=0,generation=0;std::map<DescriptorKey,uint32_t> offsets{};};
  struct Bindings {uint64_t pipeline=0,layout=0;std::array<BoundSet,8> sets{};};
- struct Command {std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;};
- struct PendingWrite {uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;};
+ struct Command {
+  std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;
+  uint64_t observedAt=0;
+  std::vector<ResourceMatch> observed;
+ };
+ static constexpr uint32_t noWrite=~0u;
+ struct PendingWrite {
+  uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;
+  uint32_t previous=noWrite;
+ };
+ struct PendingWrites {
+  std::vector<PendingWrite> ordered;
+  std::unordered_map<uint64_t,uint32_t> buffers,images;
+  uint32_t last(bool image,uint64_t handle)const{
+   const auto& index=image?images:buffers;
+   const auto it=index.find(handle);return it==index.end()?noWrite:it->second;
+  }
+  void append(PendingWrite write){
+   auto& index=write.image?images:buffers;
+   auto it=index.try_emplace(write.handle,noWrite).first;
+   write.previous=it->second;
+   ordered.push_back(std::move(write));
+   it->second=uint32_t(ordered.size()-1);
+  }
+ };
  std::mutex m;std::unordered_map<uint64_t,Buffer> buffers;std::unordered_map<uint64_t,Mapping> maps;std::vector<Blob> out;Stats st;uint64_t seq=0;
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
@@ -293,7 +316,7 @@ class Tracker : public Registration {
  std::unordered_map<uint64_t,std::shared_ptr<const DescriptorLayout>> descriptorLayouts;
  std::unordered_map<uint64_t,DescriptorSet> descriptors;
  std::unordered_map<uintptr_t,Command> commands;
- std::unordered_map<uintptr_t,std::vector<PendingWrite>> pending;
+ std::unordered_map<uintptr_t,PendingWrites> pending;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  std::vector<ResourceSample> resourceSamples;
@@ -303,6 +326,7 @@ class Tracker : public Registration {
  std::vector<SkinLayoutMiss> skinLayoutMisses;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0;
+ uint64_t graphicsEpoch=1;
  static constexpr uint32_t indexUsage=0x40,transferSrc=0x1,resourceUsages=0xf0;
  static constexpr size_t maxBlob=64u<<20,maxQueue=65536,maxResourceWrites=2048;
  static bool skinSize(uint64_t n){return n==335880||n==268704;}
@@ -323,10 +347,21 @@ class Tracker : public Registration {
   if(!w.image){
    if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){++found->second.skinRevision;}
   }
-  if(!command){remember(w);return;}
+  if(!command){remember(w);++graphicsEpoch;return;}
+  if(auto at=commands.find(command);at!=commands.end()){at->second.observedAt=0;}
   auto& writes=pending[command];
-  if(writes.size()<maxResourceWrites)writes.push_back(w);
+  if(writes.ordered.size()<maxResourceWrites)writes.append(w);
   else pendingOverflow.insert(command);
+ }
+ template<class Predicate>
+ const PendingWrite* latestWrite(uintptr_t command,bool image,uint64_t handle,Predicate match)const{
+  const auto at=pending.find(command);if(at==pending.end())return nullptr;
+  const auto& writes=at->second;
+  for(auto i=writes.last(image,handle);i!=noWrite;i=writes.ordered[i].previous){
+   const auto& write=writes.ordered[i];
+   if(match(write))return &write;
+  }
+  return nullptr;
  }
  std::optional<uint32_t> bufferResource(uintptr_t command,const ResourceBinding& ref,bool staging=false,bool useMapped=true){
   if(pendingOverflow.count(command))return {};
@@ -336,17 +371,18 @@ class Tracker : public Registration {
   const auto n=ref.size==~0ull?b.size-ref.offset:ref.size;
   if(!n||n>b.size-ref.offset)return {};
   const auto use=[&](uint64_t offset,uint64_t size){return offset==ref.offset&&(ref.size==~0ull||size==n);};
-  if(auto p=pending.find(command);p!=pending.end())for(auto w=p->second.rbegin();w!=p->second.rend();++w)
-   if(!w->image&&w->handle==ref.handle&&w->generation==b.generation&&overlaps(ref.offset,n,w->offset,w->size))
-    return use(w->offset,w->size)?w->hash:std::nullopt;
+  if(const auto* w=latestWrite(command,false,ref.handle,[&](const auto& write){
+   return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
+  }))return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
   if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n))return crc32c(0,p,size_t(n));
   for(auto it=b.signatures.rbegin();it!=b.signatures.rend();++it)if(use(it->offset,it->size))return it->hash;
   return {};
  }
  std::optional<uint32_t> imageHash(uintptr_t command,uint64_t handle,const Image& image,unsigned mip,unsigned layer){
-  if(auto p=pending.find(command);p!=pending.end())for(auto w=p->second.rbegin();w!=p->second.rend();++w)
-   if(w->image&&w->handle==handle&&w->generation==image.generation&&w->mip==mip&&w->layer==layer)return w->hash;
+  if(const auto* w=latestWrite(command,true,handle,[&](const auto& write){
+   return write.generation==image.generation&&write.mip==mip&&write.layer==layer;
+  }))return w->hash;
   auto hash=image.hashes.find({mip,layer});if(hash!=image.hashes.end())return hash->second;return {};
  }
  std::optional<uint32_t> textureResource(uintptr_t command,uint64_t handle,uint64_t generation){
@@ -522,29 +558,47 @@ public:
   if(!ref.size||ref.size>available)return {};
   return ref;
  }
- std::vector<ResourceMatch> boundDrawResources(uintptr_t command){
+ void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
   std::lock_guard<std::mutex> lock(m);
-  std::vector<ResourceMatch> result;
-  const auto at=commands.find(command);if(at==commands.end())return result;
-  auto add=[&](const ResourceSlot& slot){
-   if(const auto hash=resourceHash(command,false,slot,false)){result.push_back({slot,*hash});}
-  };
+  result.clear();
+  const auto at=commands.find(command);if(at==commands.end())return;
+  auto& state=at->second;
+  if(state.observedAt==graphicsEpoch){result.assign(state.observed.begin(),state.observed.end());return;}
   for(unsigned i=0;i<at->second.vertices.size();i++){
    const auto& vertex=at->second.vertices[i];
    if(vertex.generation){
     if(const auto hash=bufferResource(command,vertex,false,false)){result.push_back({{ResourceKind::Vertex,0,i},*hash});}
    }
   }
-  const auto& sets=at->second.graphics.sets;
+  const auto& graphics=at->second.graphics;
+  const auto pipeline=pipelines.find(graphics.pipeline);
+  if(pipeline!=pipelines.end()&&!pendingOverflow.count(command)){
+   for(const auto& [stage,hash]:pipeline->second.stages){result.push_back({{ResourceKind::Shader,0,stage},hash});}
+  }
+  if(pipeline==pipelines.end()||pipeline->second.layout!=graphics.layout||pendingOverflow.count(command)){
+   state.observed=result;state.observedAt=graphicsEpoch;return;
+  }
+  const auto& sets=graphics.sets;
   for(unsigned i=0;i<sets.size();i++){
    const auto d=descriptors.find(sets[i].handle);
    if(d==descriptors.end()||d->second.generation!=sets[i].generation)continue;
-   for(const auto& slot:d->second.slots){
-    const auto kind=slot.second.kind;
-    if((kind==ResourceKind::Texture||kind==ResourceKind::Constant)&&!slot.first.second){add({kind,i,slot.first.first});}
+   for(const auto& [key,resource]:d->second.slots){
+    if(key.second||!resource.generation)continue;
+    std::optional<uint32_t> hash;
+    if(resource.kind==ResourceKind::Texture){
+     hash=textureResource(command,resource.handle,resource.generation);
+    }else if(resource.kind==ResourceKind::Constant){
+     auto buffer=resource;
+     if(auto offset=sets[i].offsets.find(key);offset!=sets[i].offsets.end()){
+      if(offset->second>~0ull-buffer.offset)continue;
+      buffer.offset+=offset->second;
+     }
+     hash=bufferResource(command,buffer,false,false);
+    }
+    if(hash){result.push_back({{resource.kind,i,key.first},*hash});}
    }
   }
-  return result;
+  state.observed=result;state.observedAt=graphicsEpoch;
  }
  bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms){
   std::lock_guard<std::mutex> lock(m);
@@ -586,10 +640,7 @@ public:
   std::lock_guard<std::mutex> lock(m);
   const auto found=buffers.find(handle);
   if(found==buffers.end()||length>found->second.size||pendingOverflow.count(command))return false;
-  const auto writes=pending.find(command);
-  if(writes!=pending.end()&&std::any_of(writes->second.begin(),writes->second.end(),[&](const auto& write){
-   return !write.image&&write.handle==handle&&write.offset<length;
-  }))return false;
+  if(latestWrite(command,false,handle,[&](const auto& write){return write.offset<length;}))return false;
   const auto* address=host(found->second,0,length);
   return address&&!std::memcmp(address,bytes,length);
  }
@@ -785,8 +836,8 @@ public:
   return std::find(skinMods.begin(),skinMods.end(),name)!=skinMods.end();
  }
  void created(uint64_t buffer,uint64_t size,uint32_t usage){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;if(probing())b.generation=++bufferGeneration;buffers[buffer]=std::move(b);}
- void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);buffers.erase(buffer);}
- void bound(uint64_t buffer,uint64_t memory,uint64_t offset){std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;++b->second.skinRevision;b->second.signatures.clear();}
+ void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);if(buffers.erase(buffer)){++graphicsEpoch;}}
+ void bound(uint64_t buffer,uint64_t memory,uint64_t offset){std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;++b->second.skinRevision;b->second.signatures.clear();++graphicsEpoch;}
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);maps[memory]={static_cast<const uint8_t*>(p),offset,size};}
  void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);}
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
@@ -829,17 +880,22 @@ public:
  void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
-  if(pendingOverflow.count(secondary))pendingOverflow.insert(primary);
-  if(p!=pending.end()&&primary!=secondary)for(const auto& w:p->second)saveWrite(primary,w);
+  if(pendingOverflow.count(secondary)){
+   pendingOverflow.insert(primary);
+   if(auto at=commands.find(primary);at!=commands.end()){at->second.observedAt=0;}
+  }
+  if(p!=pending.end()&&primary!=secondary)for(const auto& w:p->second.ordered)saveWrite(primary,w);
  }
  void submitted(uintptr_t command){std::lock_guard<std::mutex> l(m);
  if(pendingOverflow.count(command)){
+  ++graphicsEpoch;
   for(auto& b:buffers){b.second.signatures.clear();++b.second.skinRevision;}
   for(auto& i:images){i.second.hashes.clear();}
   return;
  }
   auto p=pending.find(command);if(p==pending.end())return;
-  for(const auto& w:p->second)remember(w);}
+  ++graphicsEpoch;
+  for(const auto& w:p->second.ordered)remember(w);}
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data){
   if(!gpuBuffersEnabled())return;
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end()||offset>=d->second.size)return;
@@ -850,10 +906,10 @@ public:
  }
  void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,unsigned format=0){
   std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration});}
- void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);images.erase(handle);}
+ void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(images.erase(handle)){++graphicsEpoch;}}
  void imageView(uint64_t handle,uint64_t image,unsigned mip,unsigned layer){std::lock_guard<std::mutex> l(m);views.erase(handle);
   auto i=images.find(image);if(i!=images.end()&&mip<i->second.mips&&layer<i->second.layers)views.emplace(handle,View{image,i->second.generation,++bufferGeneration,mip,layer});}
- void viewDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);views.erase(handle);}
+ void viewDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(views.erase(handle)){++graphicsEpoch;}}
  void imageChanged(uintptr_t command,uint64_t dst,unsigned mip,unsigned levels,unsigned layer,unsigned layers){
   if(!gpuEnabled())return;
   std::lock_guard<std::mutex> l(m);auto target=images.find(dst);if(target==images.end())return;const auto& image=target->second;
@@ -908,12 +964,19 @@ public:
  void pipelineCreated(uint64_t handle,uint64_t layout,const std::vector<std::pair<unsigned,uint64_t>>& stages){std::lock_guard<std::mutex> l(m);
   auto& pipeline=pipelines[handle];pipeline={layout,{}};
   for(const auto& stage:stages)if(auto s=shaders.find(stage.second);s!=shaders.end())pipeline.stages[stage.first]=s->second;}
- void pipelineDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);pipelines.erase(handle);}
- void bindPipeline(uintptr_t command,bool compute,uint64_t handle){std::lock_guard<std::mutex> l(m);auto& c=commands[command];(compute?c.compute:c.graphics).pipeline=handle;}
+ void pipelineDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(pipelines.erase(handle)){++graphicsEpoch;}}
+ void bindPipeline(uintptr_t command,bool compute,uint64_t handle){std::lock_guard<std::mutex> l(m);auto& c=commands[command];
+  auto& target=compute?c.compute:c.graphics;
+  if(!compute&&target.pipeline!=handle){c.observedAt=0;}
+  target.pipeline=handle;}
  void bindVertex(uintptr_t command,unsigned slot,uint64_t handle,uint64_t offset,uint64_t size=~0ull){
   if(slot>=32)return;
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(handle);
-  commands[command].vertices[slot]={ResourceKind::Vertex,handle,offset,size,b==buffers.end()?0:b->second.generation};
+  auto& state=commands[command];
+  const auto generation=b==buffers.end()?0:b->second.generation;
+  const auto& old=state.vertices[slot];
+  if(std::tie(old.handle,old.offset,old.size,old.generation)!=std::tie(handle,offset,size,generation)){state.observedAt=0;}
+  state.vertices[slot]={ResourceKind::Vertex,handle,offset,size,generation};
  }
  void descriptorLayout(uint64_t layout,std::vector<DescriptorKey> entries,std::map<unsigned,unsigned> counts){std::sort(entries.begin(),entries.end());
   auto definition=std::make_shared<const DescriptorLayout>(DescriptorLayout{std::move(entries),std::move(counts)});
@@ -922,22 +985,24 @@ public:
  void descriptorAllocated(uint64_t handle,uint64_t pool,uint64_t layout){std::lock_guard<std::mutex> l(m);DescriptorSet set{++bufferGeneration,pool};
   if(auto i=descriptorLayouts.find(layout);i!=descriptorLayouts.end())set.layout=i->second;
   descriptors.insert_or_assign(handle,std::move(set));}
- void descriptorReleased(uint64_t handle){std::lock_guard<std::mutex> l(m);descriptors.erase(handle);}
- void descriptorPoolReset(uint64_t pool){std::lock_guard<std::mutex> l(m);for(auto d=descriptors.begin();d!=descriptors.end();)if(d->second.pool==pool)d=descriptors.erase(d);else ++d;}
+ void descriptorReleased(uint64_t handle){std::lock_guard<std::mutex> l(m);if(descriptors.erase(handle)){++graphicsEpoch;}}
+ void descriptorPoolReset(uint64_t pool){std::lock_guard<std::mutex> l(m);for(auto d=descriptors.begin();d!=descriptors.end();)if(d->second.pool==pool){d=descriptors.erase(d);++graphicsEpoch;}else ++d;}
  void descriptorWrite(uint64_t handle,unsigned binding,unsigned element,ResourceBinding resource){std::lock_guard<std::mutex> l(m);
   auto d=descriptors.find(handle);if(d==descriptors.end())return;const auto key=std::make_pair(binding,element);
+  ++graphicsEpoch;
   if(!d->second.layout)return;
   const auto& counts=d->second.layout->counts;auto n=counts.find(binding);
   if(n==counts.end()||element>=n->second){d->second.slots.clear();return;}
   if(resource.kind==ResourceKind::Texture){auto v=views.find(resource.handle);if(v!=views.end())resource.generation=v->second.id;}
   else{auto b=buffers.find(resource.handle);if(b!=buffers.end())resource.generation=b->second.generation;}
   if(resource.generation&&(d->second.slots.size()<256||d->second.slots.count(key)))d->second.slots[key]=resource;else d->second.slots.erase(key);}
- void descriptorUnknown(uint64_t handle){std::lock_guard<std::mutex> l(m);auto d=descriptors.find(handle);if(d!=descriptors.end())d->second.slots.clear();}
+ void descriptorUnknown(uint64_t handle){std::lock_guard<std::mutex> l(m);auto d=descriptors.find(handle);if(d!=descriptors.end()){d->second.slots.clear();++graphicsEpoch;}}
  void descriptorCopy(uint64_t source,unsigned srcBinding,unsigned srcElement,
                      uint64_t destination,unsigned dstBinding,unsigned dstElement,unsigned count){
   std::lock_guard<std::mutex> l(m);
   auto dst=descriptors.find(destination);
   if(dst==descriptors.end())return;
+  ++graphicsEpoch;
   auto fits=[&](const DescriptorSet& set,unsigned binding,unsigned start){
    if(!set.layout)return false;
    const auto found=set.layout->counts.find(binding);
@@ -961,6 +1026,7 @@ public:
  }
  void bindDescriptors(uintptr_t command,bool compute,uint64_t layout,unsigned first,const uint64_t* sets,unsigned count,const uint32_t* offsets,unsigned offsetCount){
   std::lock_guard<std::mutex> l(m);auto& c=commands[command];auto& b=compute?c.compute:c.graphics;
+  if(!compute){c.observedAt=0;}
   if(b.layout!=layout){b.sets={};b.layout=layout;}
   unsigned consumed=0;
   for(unsigned i=0;i<count&&first+i<b.sets.size();i++){
@@ -995,8 +1061,10 @@ public:
   int part=-1;
   bool conflict=false,compatConflict=false,iniChecked=false;
   SkinHit compatibility;
-  const auto pinned=pinSkinFrames(command,std::atomic_load(&skinFrames));
+  std::shared_ptr<const SkinFrameSelection> pinned;
+  bool frameRead=false;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
+   if(!frameRead){pinned=pinSkinFrames(command,std::atomic_load(&skinFrames));frameRead=true;}
    if(pinned){profile=pinned->resolve(profile);}
    if(hit&&(hit.profile!=profile||hit.slot!=slot)){
     const bool previous=skinActive(hit.profile),next=skinActive(profile);

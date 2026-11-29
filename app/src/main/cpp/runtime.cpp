@@ -276,6 +276,7 @@ struct Runtime::Impl {
  Recent<BindingRejectKey,uint64_t> bindingRejected{2048};uint64_t bindingNow=0,bindingStatsAt=0,bindingChecks=0,bindingCacheHits=0,bindingFiltered=0,bindingDeep=0;bool bindingStatsDirty=false;
  std::atomic<int> logLevel{int(Level::Info)};std::map<std::string,std::string> learnedGen;  // log threshold (control.json "logLevel"); generation the learned targets belong to
  Ptr rendererTypeObject=0,meshTypeObject=0;unsigned byvalOffset=0;bool typeDumped=false;bool findOff=false;unsigned findFails=0;uint64_t next=0,discoverAt=0,findAt=0;bool inTick=false;std::string lastStatus,lastStatusLogged;std::vector<std::string> notes;std::map<std::string,std::string> missingLogged;std::set<std::string> extraSlots,lodLogged;
+ uint64_t statusHeartbeatAt=0;
  struct LibraryFile {std::string stamp,root;std::vector<SkeletonRenderer> records;};std::map<std::string,LibraryFile> libraryRead;  // skeleton.json -> stamp, root, records  // model|part -> last target-missing reason
  // Last scan, for the wait reason: world character's renderers, FindObjectsOfType results (-1: not run), renderers left
  // out because an attach failed on them; scanCount numbers the scans. Per model: scan number, reason, details logged, time.
@@ -3478,7 +3479,9 @@ struct Runtime::Impl {
    for(auto& k:set->logic.driver->keyStates())one+=std::string(one.empty()?"":",")+"{\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
    ks+=std::string(ks.empty()?"":",")+quote(set->name)+":["+one+"]";}
   s.pop_back();s+=",\"boneRefreshRequest\":"+std::to_string(ctl.refreshBones)+",\"boneRefreshCharacter\":"+std::to_string(ctl.refreshBonesCharacter)+",\"boneRefreshState\":"+quote(refreshState)+",\"boneRefreshDetail\":"+quote(refreshDetail)+"}";
-  std::string full=s;full.pop_back();full+=",\"keys\":{"+ks+"}}";if(full==lastStatus)return;lastStatus=full;
+  std::string full=s;full.pop_back();full+=",\"keys\":{"+ks+"}}";
+  if(full==lastStatus&&bindingNow<statusHeartbeatAt)return;
+  lastStatus=full;statusHeartbeatAt=bindingNow+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
   auto dir=shared;worker.post([dir,full]{write(dir+"/status.json.tmp",full);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");});}
 

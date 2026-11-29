@@ -315,6 +315,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDds
  }catch(const std::exception& e){exception(env,e);return nullptr;}}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
  JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ if(started.load(std::memory_order_acquire))return nullptr;
  ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
              (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
  const auto n=env->GetArrayLength(input);
@@ -327,10 +328,18 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeG
  if(dds){pixels=ms::decodeGpuDds(data,colorSpace);}
  else{
   auto w=ms::u32(data.data()),h=ms::u32(data.data()+4);
-  ms::require(w&&h&&w<=8192&&h<=8192&&data.size()==8+4ull*w*h,"PNG RGBA 数据无效");
-  data.erase(data.begin(),data.begin()+8);
-  pixels=ms::Texture{w,h,std::move(data),1,colorSpace};
-  if(use!=ms::TextureUse::Exact){ms::buildTextureMips(*pixels,linear);}
+  ms::require(w&&h&&w<=8192&&h<=8192,"GPU RGBA 尺寸无效");
+  if(data.size()==8+4ull*w*h){
+   data.erase(data.begin(),data.begin()+8);
+   pixels=ms::Texture{w,h,std::move(data),1,colorSpace};
+   if(use!=ms::TextureUse::Exact){ms::buildTextureMips(*pixels,linear);}
+  }else{
+   ms::require(data.size()>=16&&w<=1024&&h<=1024,"GPU 模型贴图尺寸无效");
+   const auto mips=ms::u32(data.data()+8);
+   ms::require(mips&&mips<=ms::textureMipCount(w,h)&&data.size()==16+ms::textureBytes(w,h,mips),"GPU 模型贴图 mipmap 数据无效");
+   data.erase(data.begin(),data.begin()+16);
+   pixels=ms::Texture{w,h,std::move(data),mips,colorSpace};
+  }
  }
  if(!pixels)return nullptr;
  auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);

@@ -500,6 +500,7 @@ static void ordinaryTextureTrial(){
  ini.overrides.push_back({0x12345678,"TextureOverrideEye",eye,{ResourceKind::Texture},hash});
  TextureRoute shaderRoute;shaderRoute.vertices=6;shaderRoute.terms={{{ResourceKind::Shader,0,16},shader}};
  ini.shaders={{"ShaderOverrideExplicit",shaderRoute}};
+ indexTextureHashes();
  tracker.setRenderReplacement(true,{"texture-trial"},"original");
  tintOnCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,ui);
  calls.clear();resourceOnCmdDraw(command,6,1,0,0);
@@ -868,6 +869,23 @@ static void startupTextureBudgetTrial(){
  refreshWarmSelection(dev);
  assert((dev.upload.warm==std::set<unsigned>{2,3,4})&&dev.upload.warm==dev.upload.protectedWarm);
  assert(dev.skinPreload.size()==3);
+ sharedImages[0].ref.len=170ull<<20;
+ dev.warmDirty=true;
+ dev.upload.requested={0,1};
+ refreshWarmSelection(dev);
+ assert(dev.oversizedSkins==Profiles{0}&&dev.upload.requested.empty()&&!dev.upload.warm.count(0));
+ SkinImage model;
+ model.ref={1024,1024,0,ms::textureBytes(1024,1024,11),11,ms::TextureColor::Srgb};
+ model.ref.gpu={{"gpu/full-rgba.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::Rgba8}};
+ assert(!uploadVariant(model,{},8192));
+ assert(allocationEstimate(dev.upload,model)<6u*1024*1024);
+ model.ref.gpu.push_back({"gpu/full-bc.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::BC7});
+ assert(!uploadVariant(model,{VK_FORMAT_BC7_SRGB_BLOCK},8192));
+ model.ref.gpu.push_back({"gpu/capped-bc.bin",1024,1024,11,ms::TextureColor::Srgb,ms::TextureStorage::BC7});
+ const auto* compressed=uploadVariant(model,{VK_FORMAT_BC7_SRGB_BLOCK},8192);
+ assert(compressed&&compressed->file=="gpu/capped-bc.bin");
+ dev.upload.allocations[{1024,1024,11,VK_FORMAT_BC7_SRGB_BLOCK}]=8u<<20;
+ assert(!uploadVariant(model,{VK_FORMAT_BC7_SRGB_BLOCK},8192,dev.upload.allocations));
  std::cout<<"Vulkan startup textures: PASS (small complete sets fit a shared budget across model and texture MODs)\n";
 }
 static void animationFrameTrial(){

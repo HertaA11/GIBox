@@ -103,5 +103,13 @@ public final class SharedMods {
     public List<String> publish(File source)throws Exception{synchronized(modelLock){
         remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());List<String> failed=new ArrayList<>();for(String pkg:games.keySet())try{deploy(pkg,source.getName(),false);}catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}return failed;
     }}
+    public boolean upgradeModelTextures(String n)throws Exception{synchronized(modelLock){
+        name(n);
+        boolean changed=GpuTextures.upgradeModel(new File(cache,n));
+        for(String pkg:games.keySet()){
+            changed|=GpuTextures.upgradeModel(new File(new File(root(pkg),"models"),n));
+        }
+        return changed;
+    }}
     public void delete(String n)throws Exception{synchronized(modelLock){name(n);write(new File(deleted,n),"deleted");ModelConverter.remove(new File(cache,n));for(String pkg:games.keySet())Importer.deleteModel(n,new File(root(pkg),"models"));}}
 }

@@ -1,5 +1,6 @@
 package com.gibox.tool
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -289,21 +290,54 @@ class AppState private constructor(private val context: Context) {
 
     private val checkedTexturePacks = mutableSetOf<String>()
 
+    private fun gameRenderingRecently(): Boolean {
+        val time = System.currentTimeMillis()
+        if (Control.GAMES.any { pkg ->
+                val modified = File(Control.shared(pkg), "status.json").lastModified()
+                modified > 0L && time - modified < 15_000L
+            }) return true
+        return runCatching {
+            context.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty().any { process ->
+                Control.GAMES.any { pkg -> process.processName == pkg || process.processName.startsWith("$pkg:") }
+            }
+        }.getOrDefault(false)
+    }
+
     private fun upgradeTexturePacks(pkg: String, mods: List<Importer.Mod>): Boolean {
         val shared = sharedModels ?: return false
+        if (gameRenderingRecently()) return false
         if (!synchronized(checkedTexturePacks) { checkedTexturePacks.add(pkg) }) return false
+        val upgradeDecoder = object : ModelConverter.TextureDecoder by decoder {
+            override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
+                                   flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? = null
+        }
         var updated = false
         for (mod in mods) {
+            if (gameRenderingRecently()) {
+                synchronized(checkedTexturePacks) { checkedTexturePacks.remove(pkg) }
+                break
+            }
             val model = mod.model ?: continue
             val log = StringBuilder()
             try {
                 val manifest = ModelManifest.read(model)
+                if (File(model, "model.json").isFile) {
+                    if (manifest.gpuTextureVersion < GpuTextures.MODEL_VERSION && shared.upgradeModelTextures(mod.name)) {
+                        updated = true
+                        AppLog.info(pkg, LOGGER, "texture-pack-upgraded ${mod.name} GPU 模型贴图 v${GpuTextures.MODEL_VERSION}")
+                    }
+                    continue
+                }
                 if (manifest.gpuTextureVersion >= GpuTextures.VERSION) continue
                 AppLog.info(pkg, LOGGER, "texture-pack-upgrade ${mod.name} GPU 贴图 v${manifest.gpuTextureVersion} → v${GpuTextures.VERSION}")
                 val staging = java.nio.file.Files.createTempDirectory(model.parentFile!!.toPath(), ".texture-upgrade-").toFile()
                 try {
-                    val built = Importer.upgradeTexturePack(mod, manifest, staging, Control.bones(pkg), decoder, log,
+                    val built = Importer.upgradeTexturePack(mod, manifest, staging, Control.bones(pkg), upgradeDecoder, log,
                         !experiment("skip3dmConversion"))
+                    if (gameRenderingRecently()) {
+                        synchronized(checkedTexturePacks) { checkedTexturePacks.remove(pkg) }
+                        break
+                    }
                     val failed = shared.convert {
                         val current = ModelManifest.read(model)
                         if (current.gpuTextureVersion != manifest.gpuTextureVersion || current.generation != manifest.generation) null
@@ -1050,8 +1084,18 @@ class AppState private constructor(private val context: Context) {
             NativeBridge.decodeModelTexture(image, linear, colorSpace)
         override fun packDdsBlocks(image: ByteArray): ByteArray? = NativeBridge.compressedTexture(image)
         override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
-                               flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? =
-            NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
+                               flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? {
+            if (gameRenderingRecently()) return null
+            val thread = android.os.Process.myTid()
+            val priority = android.os.Process.getThreadPriority(thread)
+            val background = maxOf(priority, android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            if (background != priority) android.os.Process.setThreadPriority(thread, background)
+            return try {
+                NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
+            } finally {
+                if (background != priority) android.os.Process.setThreadPriority(thread, priority)
+            }
+        }
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text
