@@ -13,8 +13,14 @@ FetchContent_Declare(dobby_source
  GIT_REPOSITORY https://github.com/jmpews/Dobby.git
  GIT_TAG 0932d69c320e786672361ab53825ba8f4245e9d3)
 FetchContent_MakeAvailable(dobby_source)
-add_library(gibox SHARED runtime.cpp bootstrap.cpp dds.cpp vk_hook.cpp)
+set(ASTCENC_CLI OFF CACHE BOOL "" FORCE)
+set(ASTCENC_ISA_NEON ON CACHE BOOL "" FORCE)
+FetchContent_Declare(astcenc_source
+ GIT_REPOSITORY https://github.com/ARM-software/astc-encoder.git
+ GIT_TAG 27270637eb14e997baaa94a82a8839bae6f8f914)
+FetchContent_MakeAvailable(astcenc_source)
+add_library(gibox SHARED runtime.cpp bootstrap.cpp dds.cpp astc.cpp vk_hook.cpp)
 target_include_directories(gibox PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/bcdec")
-target_link_libraries(gibox PRIVATE dobby_static log dl)
+target_link_libraries(gibox PRIVATE dobby_static astcenc-neon-static log dl)
 target_compile_options(gibox PRIVATE -Wall -Wextra -fexceptions)
 target_link_options(gibox PRIVATE -Wl,-z,max-page-size=16384)

@@ -169,6 +169,10 @@ int main(int argc,char**argv){
   set(0,0x20534444);set(4,124);set(12,3);set(16,4);set(28,2);set(76,32);set(80,4);set(84,0x30315844);
   set(128,72);set(132,3);set(140,1);source[149]=0xf8;source[157]=0x07;
   auto packed=packBlockDds(source);
+  auto full=decodeGpuDds(source,TextureColor::Role);
+  assert(full&&full->w==4&&full->h==3&&full->mips==2&&full->color==TextureColor::Srgb&&
+         full->pixels.size()==textureBytes(4,3,2));
+  assert(textureBytes(7,7,3,TextureStorage::Astc6x6)==96);
   assert(packed&&packed->storage==TextureStorage::BC1&&packed->color==TextureColor::Srgb&&packed->mips==2);
   assert(packed->pixels==Bytes(source.begin()+148,source.end()));
   source.pop_back();rejects([&]{packBlockDds(source);});

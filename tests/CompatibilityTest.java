@@ -217,12 +217,16 @@ public final class CompatibilityTest {
             public byte[] packDdsBlocks(byte[] image){
                 return ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(2).putInt(2).putInt(2).putInt(1).array();
             }
+            public byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit){
+                return ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(2).putInt(2).putInt(2).putInt(10).array();
+            }
         };
         ModelConverter.convert(rawMod,null,rawOut,Characters.SCENE,new ModelConverter.Options().textureMods(true),packedDecoder,new StringBuilder());
         Map<String,Object> nativePack=Json.obj(Json.read(new File(rawOut,"texture.json"),4L<<20),"direct texture");
         ok("source.ini".equals(nativePack.get("gpuIni"))&&new String(Files.readAllBytes(new File(rawOut,"source.ini").toPath()),StandardCharsets.UTF_8).equals(rawIni)&&
             new File(rawOut,"textures/0.rgba").length()==16&&new File(rawOut,"textures/0.mips").length()==4&&
-            new File(rawOut,"textures/0.blocks").length()==16,"keep the original resource program and both DDS upload encodings");
+            new File(rawOut,"textures/0.blocks").length()==16&&new File(rawOut,"gpu/t-0-10.bin").length()==32,
+            "keep the original resource program and prepared GPU upload encodings");
         String main="[Include]\ninclude = helper/Paint.ini\n[TextureOverrideEyes]\nhash = 12345678\n"
             +"match_vulkan = texture:87654321\nrun = CommandList\\PaintLib\\Apply\n";
         GimiPatternsTest.put(rawMod,"Citlali.ini",main);

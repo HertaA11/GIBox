@@ -295,22 +295,22 @@ class AppState private constructor(private val context: Context) {
         var updated = false
         for (mod in mods) {
             val model = mod.model ?: continue
-            if (!TextureMod.`is`(model)) continue
             val log = StringBuilder()
             try {
-                val manifest = ModelManifest.readTextureMod(model)
-                if (manifest.version == TextureMod.VERSION) continue
-                AppLog.info(pkg, LOGGER, "texture-pack-upgrade ${mod.name} v${manifest.version} → v${TextureMod.VERSION}")
+                val manifest = ModelManifest.read(model)
+                if (manifest.gpuTextureVersion >= GpuTextures.VERSION) continue
+                AppLog.info(pkg, LOGGER, "texture-pack-upgrade ${mod.name} GPU 贴图 v${manifest.gpuTextureVersion} → v${GpuTextures.VERSION}")
                 val staging = java.nio.file.Files.createTempDirectory(model.parentFile!!.toPath(), ".texture-upgrade-").toFile()
                 try {
-                    val built = TextureMod.upgrade(mod, File(staging, mod.name), decoder, log) ?: continue
+                    val built = Importer.upgradeTexturePack(mod, manifest, staging, Control.bones(pkg), decoder, log,
+                        !experiment("skip3dmConversion"))
                     val failed = shared.convert {
-                        val current = ModelManifest.readTextureMod(model)
-                        if (current.version != manifest.version || current.generation != manifest.generation) null
+                        val current = ModelManifest.read(model)
+                        if (current.gpuTextureVersion != manifest.gpuTextureVersion || current.generation != manifest.generation) null
                         else shared.publish(built)
                     } ?: continue
                     updated = true
-                    AppLog.info(pkg, LOGGER, "texture-pack-upgraded ${mod.name} v${TextureMod.VERSION}")
+                    AppLog.info(pkg, LOGGER, "texture-pack-upgraded ${mod.name} GPU 贴图 v${GpuTextures.VERSION}")
                     for (reason in failed) AppLog.warning(pkg, LOGGER, "texture-pack-deploy ${mod.name}：$reason")
                 } finally { ModelConverter.remove(staging) }
             } catch (e: Exception) {
@@ -1049,6 +1049,9 @@ class AppState private constructor(private val context: Context) {
         override fun decodeModel(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
             NativeBridge.decodeModelTexture(image, linear, colorSpace)
         override fun packDdsBlocks(image: ByteArray): ByteArray? = NativeBridge.compressedTexture(image)
+        override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
+                               flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? =
+            NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text

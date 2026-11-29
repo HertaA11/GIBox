@@ -41,7 +41,8 @@ struct Material {std::string name;unsigned slot;};
 struct Skin {Bytes data;std::set<unsigned> used;};
 struct Submesh {unsigned start,count;};
 enum class TextureColor : unsigned {Role,Linear,Srgb};
-enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7};
+enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7,Astc4x4,Astc6x6};
+enum class TextureUse : unsigned {Color,Normal,Exact,Ui};
 struct Texture {
  unsigned w,h;Bytes pixels;unsigned mips=1;TextureColor color=TextureColor::Role;
  TextureStorage storage=TextureStorage::Rgba8;
@@ -51,7 +52,8 @@ inline unsigned textureMipCount(unsigned w,unsigned h){unsigned n=0;for(auto sid
 inline uint64_t textureLevelBytes(unsigned w,unsigned h,TextureStorage storage){
  if(storage==TextureStorage::Rgba8)return 4ull*w*h;
  const unsigned blockBytes=storage==TextureStorage::BC1||storage==TextureStorage::BC4?8:16;
- return uint64_t((w+3)/4)*((h+3)/4)*blockBytes;
+ const unsigned side=storage==TextureStorage::Astc6x6?6:4;
+ return uint64_t((w+side-1)/side)*((h+side-1)/side)*blockBytes;
 }
 inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips,TextureStorage storage=TextureStorage::Rgba8){uint64_t bytes=0;
  for(unsigned level=0;level<mips;level++){bytes+=textureLevelBytes(w,h,storage);w=std::max(w/2,1u);h=std::max(h/2,1u);}return bytes;
@@ -123,6 +125,8 @@ inline void remap(Skin& s,const std::vector<int>& map){
   float sum=0;for(int k=0;k<n;k++)sum+=slot[k].first;
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
+std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
+std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
 Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role);
 std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);

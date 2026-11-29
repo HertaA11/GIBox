@@ -9,6 +9,7 @@
 // Every count, range and value is checked before anything reaches the engine (limits below). The skeleton library
 // (skeletons/<id>/skeleton.json) is written here (skeletonJson) and read by the converter.
 #include "core.hpp"
+#include "gpu_texture.hpp"
 #include "json.hpp"
 #include <array>
 #include <cstdio>
@@ -207,6 +208,7 @@ struct PartFile {Part spec;Geometry geo;Bytes weights;std::set<unsigned> used;st
 // Where a texture sits in model.bin (checked against the file when the manifest is read); its pixels are read only for
 // the materials an assignment draws (readTextures), so a model with many variants does not hold every texture at once.
 struct TexRef {unsigned w=0,h=0;uint64_t off=0,len=0;unsigned mips=1;TextureColor color=TextureColor::Role;
+ std::vector<GpuTextureVariant> gpu{};
  bool present()const{return len>0;}bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
  Texture decoded(Bytes data)const{return {w,h,std::move(data),mips,color};}
 };
@@ -314,7 +316,7 @@ inline TexRef textureRef(const Json& t,uint64_t size,const std::string& what){
  auto color=TextureColor::Role;
  if(t.at("colorSpace").type!=Json::Null){auto mode=jstr(t,"colorSpace",8);require(mode=="linear"||mode=="srgb",what+"：色彩空间无效");color=mode=="linear"?TextureColor::Linear:TextureColor::Srgb;}
  require(v.type==Json::Array&&v.array.size()==2,"数据视图无效："+what);auto off=jnum(v.array[0],0,size,what+" 偏移"),len=jnum(v.array[1],0,size,what+" 长度");
- require(off%16==0,what+"：未按 16 字节对齐");require(len==textureBytes(w,h,mips),what+"：长度不符");require(off+len<=size,what+"：超出 model.bin 范围");return {w,h,off,len,mips,color};}
+ require(off%16==0,what+"：未按 16 字节对齐");require(len==textureBytes(w,h,mips),what+"：长度不符");require(off+len<=size,what+"：超出 model.bin 范围");return {w,h,off,len,mips,color,gpuTextureVariants(t)};}
 inline std::shared_ptr<Texture> texture(const Json& t,Blob& blob,const std::string& what){
  const auto ref=textureRef(t,blob.size(),what);
  return std::make_shared<Texture>(ref.decoded(blob.read(ref.off,ref.len)));}

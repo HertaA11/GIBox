@@ -19,6 +19,7 @@
 // A PC segment that starts inside an Android submesh (not at its start) means PC draws were merged into one submesh
 // and one material slot: reported as such, ambiguous when the merged segments ask for different textures.
 #include "core.hpp"
+#include "gpu_texture.hpp"
 #include "json.hpp"
 #include "pc_hashes.hpp"
 #include "runtime.hpp"
@@ -345,17 +346,18 @@ inline std::vector<std::string> materialLines(const Renderer& r){std::vector<std
 // models/<name>/texture.json (TextureMod.java): the rules (the diagnostic document as "diag"), the variants and the
 // decoded textures (textures/<n>.rgba, RGBA8, rows top to bottom as on the PC).
 struct ModTexture {
- struct Blocks {std::string file;unsigned width,height,mips;TextureColor color;TextureStorage format;};
+ using Blocks=GpuTextureVariant;
  std::string resource,file;unsigned width=0,height=0,mips=1;
  TextureColor color=TextureColor::Role;
  std::string mipFile;
  std::optional<Blocks> blocks;
+ std::vector<GpuTextureVariant> gpu;
 };
 struct TextureMod {std::string name,generation;unsigned character=0;std::map<std::string,std::vector<int>> vars;std::map<std::string,int> defaults;std::vector<ModTexture> textures;Doc doc;};
 inline TextureMod parseMod(const std::string& text,const std::string& dir){Json j=JsonParser(text).parse();
  require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");
  const auto version=num(j,"version",0);
- require(version==1||version==2,"纯贴图 MOD 版本 "+std::to_string(version)+" 不受支持");
+ require(version==1||version==2||version==3,"纯贴图 MOD 版本 "+std::to_string(version)+" 不受支持");
  TextureMod m;m.name=str(j,"name");m.generation=str(j,"generation");require(!m.name.empty()&&!m.generation.empty(),"纯贴图 MOD 的名称或生成号无效");
  auto c=num(j.at("character"),"id",0);require(validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
  const auto& v=j.at("variants");require(v.type==Json::Object,"纯贴图 MOD 的款式无效");const auto& d=v.at("default");
@@ -385,6 +387,7 @@ inline TextureMod parseMod(const std::string& text,const std::string& dir){Json 
    mt.blocks=ModTexture::Blocks{std::move(path),bw,bh,integer(blocks,"mips",1,textureMipCount(bw,bh)),
     TextureColor(integer(blocks,"colorSpace",0,2)),TextureStorage(integer(blocks,"format",1,8))};
   }
+  mt.gpu=gpuTextureVariants(x);
   m.textures.push_back(std::move(mt));}
  const auto& diag=j.at("diag");require(diag.type==Json::Object,"纯贴图 MOD 的规则（diag）无效");m.doc=parseDoc(diag,dir+"/texture.json");m.doc.name=m.name;m.doc.character=m.character;
  return m;}

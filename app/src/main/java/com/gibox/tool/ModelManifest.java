@@ -23,6 +23,7 @@ public final class ModelManifest {
     /** The value each variable starts with (version 2 "variants.default"; version 1: the default combination's). */
     public final Map<String, Integer> defaults = new LinkedHashMap<>();
     public int version;
+    public int gpuTextureVersion;
     /** Version 3 "replaceWhen": the variables that switch the whole replacement on, and the values it is on for. Empty: always on. */
     public final List<String> replaceVars = new ArrayList<>();
     public final List<List<Integer>> replaceAllow = new ArrayList<>();
@@ -70,6 +71,7 @@ public final class ModelManifest {
         Json.check("gibox-model".equals(m.get("format")), "不是 GIBox 模型：" + dir.getName());
         long version = Json.integer(m.get("version"), "version", 1, 1000000); Json.check(version >= 1 && version <= 4, "模型格式版本 " + version + " 不支持（新版 GIBox 转换的？）：" + dir.getName());
         ModelManifest r = new ModelManifest(); r.version = (int) version;
+        if(m.get("gpuTextureVersion") instanceof Number)r.gpuTextureVersion=((Number)m.get("gpuTextureVersion")).intValue();
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
         Map<String, Object> c = Json.obj(m.get("character"), "character");
         r.id = (int) Json.integer(c.get("id"), "character.id", 0, 10001999); Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
@@ -148,6 +150,7 @@ public final class ModelManifest {
         Json.check("gibox-texture-mod".equals(m.get("format")), "不是 GIBox 纯贴图 MOD：" + dir.getName());
         long version = Json.integer(m.get("version"), "version", 1, 1000000); Json.check(version <= TextureMod.VERSION, "纯贴图格式版本 " + version + " 不支持（新版 GIBox 转换的？）：" + dir.getName());
         ModelManifest r = new ModelManifest(); r.version = (int)version; r.textureMod = true;
+        if(version>=3)r.gpuTextureVersion=GpuTextures.VERSION;
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
         r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", Characters.SCENE, 10001999);
         Json.check(Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");

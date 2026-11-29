@@ -152,8 +152,12 @@ public final class Importer {
     }
     public static Result convert(File mod, int id, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder,
                                  StringBuilder log, boolean use3dm) throws Exception {
+        return convert(mod,id,modelsRoot,boneRoot,decoder,log,use3dm,true);
+    }
+    private static Result convert(File mod,int id,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
+                                  StringBuilder log,boolean use3dm,boolean saveSelection) throws Exception {
         if (!Characters.isScene(id) && !Characters.isLoading(id) && (id < 10000000 || id > 10001999)) throw new IllegalArgumentException("角色 ID 无效：" + id);
-        if(GliderMod.ini(mod)!=null){Json.check(Characters.isScene(id),"此风之翼包请导入到场景 MOD");Map<String,String> o=ModLibrary.overrides(mod);String name=ModLibrary.modelName(o.getOrDefault("name",mod.getName()));ModLibrary.setOverride(mod,"id",Integer.toString(id));return GliderMod.install(mod,new File(modelsRoot,name),decoder,log);}
+        if(GliderMod.ini(mod)!=null){Json.check(Characters.isScene(id),"此风之翼包请导入到场景 MOD");Map<String,String> o=ModLibrary.overrides(mod);String name=ModLibrary.modelName(o.getOrDefault("name",mod.getName()));if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));return GliderMod.install(mod,new File(modelsRoot,name),decoder,log);}
         File ini = ModLibrary.mainIni(mod), src = ModConfig.switchedOn(mod, ini);
         Map<String, String> o = ModLibrary.overrides(mod); String name = ModLibrary.modelName(o.containsKey("name") ? o.get("name") : mod.getName());
         if (Characters.isLoading(id)||Characters.isScene(id)) {
@@ -164,9 +168,9 @@ public final class Importer {
                 Json.check(Characters.isScene(id)||SceneModels.otherHashes(ModelConverter.overrideHashes(src,ini)),"「其他」支持加载图片、头像和名片、天空门及浪船");
                 result=SceneModels.convert(mod,src,ini,dest,boneRoot.getAbsoluteFile().getParentFile(),decoder,log);
             }
-            ModLibrary.setOverride(mod,"id",Integer.toString(result.id));return result;
+            if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(result.id));return result;
         }
-        ModLibrary.setOverride(mod,"id",Integer.toString(id));
+        if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));
         // The outfit (Outfits, 0.7.94): the one chosen with the character (modelswap.txt "outfit"), else the one the INI's
         // hashes name, else the original. A mod made for another outfit than the one chosen is refused: its bone indices
         // follow that outfit's bone list, and on another outfit the model is torn apart (Shenhe's Frostflower Dew mod on
@@ -218,6 +222,30 @@ public final class Importer {
         if (offlinePrefab == null) r.summary += "\n内置表暂无此角色/外观骨骼：打开游戏图鉴中的该角色并停留，或在大世界切换到该角色，软件会自动采集。采集后可在角色页导出骨骼，供补充内置表。";
         for (String l : log.toString().split("\n")) if (l.startsWith("款式变量") || l.startsWith("模型动画：") || l.startsWith("动画骨骼兼容：") || l.contains("个顶点没有权重")) r.summary += "\n" + l;
         return r;
+    }
+
+    static File upgradeTexturePack(Mod mod,ModelManifest old,File staging,File boneRoot,ModelConverter.TextureDecoder decoder,
+                                   StringBuilder log,boolean use3dm) throws Exception {
+        Json.check(mod.source!=null,"缺少原始 MOD 文件");
+        File built;
+        if(old.textureMod)built=TextureMod.upgrade(mod,new File(staging,mod.name),decoder,log);
+        else{
+            String signature=ModLibrary.signature(mod.source);
+            Json.check(old.sourceSignature==null||old.sourceSignature.isEmpty()||old.sourceSignature.equals(signature),
+                       "原始 MOD 已变更，需手动重新转换");
+            built=convert(mod.source,old.character(),staging,boneRoot,decoder,log,use3dm,false).model;
+            Json.check(signature.equals(ModLibrary.signature(mod.source)),"升级期间原始 MOD 已变更");
+            if(new File(mod.model,"model.json").isFile()){
+                Map<String,Object> before=Json.obj(Json.read(new File(mod.model,"model.json"),16L<<20),"model.json");
+                Map<String,Object> after=Json.obj(Json.read(new File(built,"model.json"),16L<<20),"model.json");
+                Json.check(Objects.equals(before.get("parts"),after.get("parts"))&&
+                           Objects.equals(before.get("animation"),after.get("animation"))&&
+                           Objects.equals(before.get("logic"),after.get("logic")),"升级会改变模型绘制或 INI 状态，需手动重新转换");
+            }
+        }
+        Json.check(built!=null&&built.getName().equals(mod.name)&&ModelConverter.sameCharacter(mod.model,built)&&
+                   ModelManifest.read(built).gpuTextureVersion>=GpuTextures.VERSION,"升级结果与原 MOD 不一致");
+        return built;
     }
 
     /** Mods folder entries, plus converted models without a source (older imports and manual conversions), by name. */

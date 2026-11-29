@@ -49,28 +49,45 @@ final class LoadingImages {
         try{new File(tmp,"images").mkdirs();List<Object> rows=new ArrayList<>();long total=0;
             for(File f:images.values()){
                 String file="images/"+rows.size()+".rgba";
-                Map<String,Object> row=writeImage(f,tmp,file,decoder,log,null);
+                float ratio=vulkan!=null&&vulkan.get("aspect") instanceof Number?((Number)vulkan.get("aspect")).floatValue():0;
+                Map<String,Object> row=writeImage(f,tmp,file,decoder,log,null,ratio);
                 total+=new File(tmp,file).length();Json.check(total<=256L<<20,"加载图片总计超过 256 MiB");rows.add(row);
             }
             Map<String,Object> doc=Json.of("format","gibox-loading-images","version",1,"name",dest.getName(),"generation","l"+System.currentTimeMillis(),"images",rows,"hideUi",hide,"source",Json.of("path",mod.getAbsolutePath(),"signature",ModLibrary.signature(mod)));
+            doc.put("gpuTextureVersion",GpuTextures.VERSION);
             if(vulkan!=null)doc.put("vulkan",vulkan);
             if(!vulkanHide.isEmpty())doc.put("vulkanHide",vulkanHide);
             Files.write(new File(tmp,FILE).toPath(),Json.write(doc).getBytes(StandardCharsets.UTF_8));Files.write(new File(tmp,"conversion.log").toPath(),log.toString().getBytes(StandardCharsets.UTF_8));
             ModelConverter.commit(tmp,dest,true);Importer.Result result=new Importer.Result();result.id=Characters.LOADING;result.model=dest;result.summary="加载图片："+rows.size()+" 张，每次加载随机切换；在 MOD 详情中可切换是否隐藏加载提示";return result;
         }finally{if(tmp.exists())ModelConverter.remove(tmp);}
     }
-    private static Map<String,Object> writeImage(File image,File dir,String file,ModelConverter.TextureDecoder decoder,StringBuilder log,String avatarColorSpace)throws Exception {
+    private static Map<String,Object> writeImage(File image,File dir,String file,ModelConverter.TextureDecoder decoder,StringBuilder log,String avatarColorSpace,float aspect)throws Exception {
         Json.check(image.isFile()&&image.length()<=64L<<20,"图片不存在或过大："+image.getName());
         String ext=image.getName().toLowerCase(Locale.ROOT);Json.check(ext.endsWith(".dds")||ext.endsWith(".png"),"图片仅支持 DDS / PNG");
         byte[] source=Files.readAllBytes(image.toPath());
         byte[] raw=decoder.decode(source);Json.check(raw.length>=8,"图片解码返回值无效");
         ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);int w=b.getInt(),h=b.getInt();
-        Json.check(w>0&&h>0&&w<=2048&&h<=2048&&raw.length==8+4L*w*h,"图片尺寸无效或超过 2048");
-        byte[] pixels=new byte[raw.length-8];for(int y=0;y<h;y++)System.arraycopy(raw,8+y*w*4,pixels,(h-1-y)*w*4,w*4);
+        Json.check(w>0&&h>0&&w<=8192&&h<=8192&&raw.length==8+4L*w*h,"图片尺寸无效或超过 8192");
+        final int originalW=w,originalH=h;
+        while(w>2048||h>2048){w=Math.max(1,w/2);h=Math.max(1,h/2);}
+        byte[] pixels=new byte[4*w*h];
+        if(w==originalW&&h==originalH){
+            for(int y=0;y<h;y++)System.arraycopy(raw,8+y*w*4,pixels,(h-1-y)*w*4,w*4);
+        }else{
+            for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+                int sourceAt=8+4*((y*originalH/h)*originalW+x*originalW/w);
+                System.arraycopy(raw,sourceAt,pixels,4*((h-1-y)*w+x),4);
+            }
+        }
         Files.write(new File(dir,file).toPath(),pixels);
         log.append("图片：").append(image.getName()).append(" → ").append(w).append('x').append(h).append('\n');
         Map<String,Object> row=Json.of("file",file,"width",w,"height",h);
-        if(avatarColorSpace!=null)row.put("linear",avatarLinear(source,avatarColorSpace));
+        boolean linear=avatarColorSpace!=null&&avatarLinear(source,avatarColorSpace);
+        if(avatarColorSpace!=null)row.put("linear",linear);
+        int color="linear".equalsIgnoreCase(avatarColorSpace)?1:"srgb".equalsIgnoreCase(avatarColorSpace)?2:0;
+        if(aspect<.25f||aspect>4.f||!Float.isFinite(aspect))aspect=0;
+        GpuTextures.write(dir,"ui-"+file.substring(7,file.length()-5),row,decoder,source,ext.endsWith(".dds")?null:raw,
+                          linear,color,GpuTextures.UI,true,avatarColorSpace!=null,aspect,true);
         return row;
     }
     private static boolean avatarLinear(byte[] source,String override){
@@ -91,6 +108,7 @@ final class LoadingImages {
         Map<String,Object> j=Json.obj(Json.read(new File(dir,FILE),1L<<20),FILE);Json.check("gibox-loading-images".equals(j.get("format"))&&Json.integer(j.get("version"),"version",1,1)==1,"加载图片格式无效");
         for(Object row:Json.arr(j.get("images"),"images",1,64)){Map<String,Object> r=Json.obj(row,"image");Json.check(Json.str(r.get("file"),"file",64).matches("images/[0-9]+\\.rgba"),"加载图片路径无效");Json.integer(r.get("width"),"width",1,2048);Json.integer(r.get("height"),"height",1,2048);}
         ModelManifest m=new ModelManifest();m.id=Characters.LOADING;m.version=2;m.name=Json.str(j.get("name"),"name",512);m.generation=Json.str(j.get("generation"),"generation",64);
+        if(j.get("gpuTextureVersion") instanceof Number)m.gpuTextureVersion=((Number)j.get("gpuTextureVersion")).intValue();
         m.vars.put("$skip_ui",Arrays.asList(0,1));m.defaults.put("$skip_ui",Boolean.TRUE.equals(j.get("hideUi"))?1:0);
         if(j.get("source") instanceof Map){Map<String,Object> s=Json.obj(j.get("source"),"source");m.sourcePath=Json.str(s.get("path"),"source.path",4096);m.sourceSignature=Json.str(s.get("signature"),"source.signature",128);}return m;
     }
@@ -128,11 +146,12 @@ final class LoadingImages {
             try{
                 Json.check(new File(tmp,"images").mkdir(),"无法创建图片目录");
                 Map<String,Object> doc=Json.of("format","gibox-profile-images","version",1,"name",dest.getName(),"generation","p"+System.nanoTime(),"source",Json.of("path",mod.getAbsolutePath(),"signature",ModLibrary.signature(mod)));
+                doc.put("gpuTextureVersion",GpuTextures.VERSION);
                 List<String> installed=new ArrayList<>(),missing=new ArrayList<>();
                 for(Map.Entry<String,File> entry:images.entrySet()){
                     String kind=entry.getKey(),label=kind.equals("avatar")?"头像":"名片";File image=entry.getValue();
                     if(!image.isFile()){missing.add(image.getName());continue;}
-                    Map<String,Object> row=writeImage(image,tmp,"images/"+kind+".rgba",decoder,log,kind.equals("avatar")?avatarColorSpace:null);
+                    Map<String,Object> row=writeImage(image,tmp,"images/"+kind+".rgba",decoder,log,kind.equals("avatar")?avatarColorSpace:null,0);
                     if(vk.containsKey(kind))row.put("vulkan",vk.get(kind));
                     doc.put(kind,row);installed.add(label);
                 }
@@ -149,6 +168,7 @@ final class LoadingImages {
             Json.check("gibox-profile-images".equals(doc.get("format"))&&Json.integer(doc.get("version"),"version",1,1)==1,"头像和名片格式无效");
             Json.check(doc.containsKey("avatar")||doc.containsKey("namecard"),"头像和名片图片为空");
             ModelManifest m=new ModelManifest();m.id=Characters.LOADING;m.version=2;m.name=Json.str(doc.get("name"),"name",512);m.generation=Json.str(doc.get("generation"),"generation",64);
+            if(doc.get("gpuTextureVersion") instanceof Number)m.gpuTextureVersion=((Number)doc.get("gpuTextureVersion")).intValue();
             Map<String,Object> source=Json.obj(doc.get("source"),"source");m.sourcePath=Json.str(source.get("path"),"source.path",4096);m.sourceSignature=Json.str(source.get("signature"),"source.signature",128);
             return m;
         }

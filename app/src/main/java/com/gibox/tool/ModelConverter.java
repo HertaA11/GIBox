@@ -17,6 +17,7 @@ public final class ModelConverter {
         byte[] decode(byte[] image) throws Exception;
         default byte[] decodeModel(byte[] image, boolean linear, int colorSpace) throws Exception { return decode(image); }
         default byte[] packDdsBlocks(byte[] image) throws Exception { return null; }
+        default byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) throws Exception { return null; }
     }
     private static final int DDS_COLOR_DEFAULT=0,DDS_COLOR_LINEAR=1,DDS_COLOR_SRGB=2;
     private static void check(boolean ok,String message) { if(!ok) throw new IllegalArgumentException(message); }
@@ -671,11 +672,11 @@ public final class ModelConverter {
         for(int k=0;k<4;k++){out.putFloat(4*k,k<n?tw[order[k]]/sum:0f);out.putInt(16+4*k,k<n?ti[order[k]]:0);}}
     private static byte[] uv(float u,float v,boolean flipV){check(Float.isFinite(u)&&Float.isFinite(v),"非法 UV");return buf(new byte[8]).putFloat(u).putFloat(flipV?1-v:v).array();}
     /** RGBA8, most-detailed level first, with each level in the same row order as the mesh UVs. */
-    private static Map<String,Object> texture(Resource resource,boolean flipRows,boolean linear,TextureDecoder decoder,BlobWriter blob,Map<String,Map<String,Object>> done)throws Exception {
-        File f=resource.file;String key=textureIdentity(resource)+"|"+flipRows+"|"+linear;
+    private static Map<String,Object> texture(Resource resource,boolean flipRows,boolean linear,int use,TextureDecoder decoder,BlobWriter blob,Map<String,Map<String,Object>> done)throws Exception {
+        File f=resource.file;String key=textureIdentity(resource)+"|"+flipRows+"|"+linear+"|"+use;
         Map<String,Object> known=done.get(key);if(known!=null)return known;
         String ext=lower(f.getName());check(ext.endsWith(".dds")||ext.endsWith(".png"),"当前转换器支持 DDS / PNG 纹理："+f);
-        byte[] raw=decoder.decodeModel(read(f),linear,resource.colorSpace);check(raw.length>=8,"纹理解码返回值无效");
+        byte[] source=read(f),raw=decoder.decodeModel(source,linear,resource.colorSpace);check(raw.length>=8,"纹理解码返回值无效");
         ByteBuffer h=buf(raw);int w=h.getInt(),y=h.getInt(),levels=1,color=resource.colorSpace,offset=8;
         check(w>0&&y>0&&w<=8192&&y<=8192,"纹理解码尺寸无效");
         boolean chain=raw.length!=8+4L*w*y;
@@ -700,9 +701,12 @@ public final class ModelConverter {
                 first+=stride*mh;
             }
         }
-        Map<String,Object> t=Json.of("width",w,"height",y,"data",blob.put(pixels));
+        List<Object> location=blob.put(pixels);
+        Map<String,Object> t=Json.of("width",w,"height",y,"data",location);
         if(levels>1)t.put("mips",levels);
         if(color!=DDS_COLOR_DEFAULT)t.put("colorSpace",color==DDS_COLOR_LINEAR?"linear":"srgb");
+        GpuTextures.write(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".png")?raw:null,
+                          linear,resource.colorSpace,use,flipRows,false,0,true);
         done.put(key,t);return t;
     }
     /** Draws of one variable assignment, each resolved to its target renderer. */
@@ -932,8 +936,8 @@ public final class ModelConverter {
     /** model.bin: written front to back with its CRC-32; put() returns the [offset, length] view of what it wrote. */
     static final class BlobWriter implements Closeable {
         static final long MAX=768L<<20;
-        final OutputStream out;final java.util.zip.CRC32 crc=new java.util.zip.CRC32();long size;
-        BlobWriter(File f)throws IOException{out=new BufferedOutputStream(new FileOutputStream(f),1<<16);}
+        final File dir;final OutputStream out;final java.util.zip.CRC32 crc=new java.util.zip.CRC32();long size;
+        BlobWriter(File f)throws IOException{dir=f.getParentFile();out=new BufferedOutputStream(new FileOutputStream(f),1<<16);}
         private void raw(byte[] b)throws IOException{out.write(b);crc.update(b,0,b.length);size+=b.length;check(size<=MAX,"模型数据超过 768 MB");}
         List<Object> put(byte[] b)throws IOException{int pad=(int)((16-size%16)%16);if(pad>0)raw(new byte[pad]);long at=size;raw(b);return Arrays.<Object>asList(at,(long)b.length);}
         @Override public void close()throws IOException{out.close();}
@@ -966,9 +970,9 @@ public final class ModelConverter {
         for(MaterialDef m:b.materials.values()){
             Map<String,Object> e=Json.of("name",m.name);boolean flipRows=m.flipRows;
             if(m.diffuse==null&&m.light==null&&m.normal==null)e.put("original",true);
-            if(m.diffuse!=null)e.put("main",texture(m.diffuse,flipRows,false,decode,blob,textures));
-            if(m.light!=null)e.put("lightmap",texture(m.light,flipRows,true,decode,blob,textures));
-            if(m.normal!=null)e.put("normalmap",texture(m.normal,flipRows,true,decode,blob,textures));
+            if(m.diffuse!=null)e.put("main",texture(m.diffuse,flipRows,false,GpuTextures.COLOR,decode,blob,textures));
+            if(m.light!=null)e.put("lightmap",texture(m.light,flipRows,true,GpuTextures.EXACT,decode,blob,textures));
+            if(m.normal!=null)e.put("normalmap",texture(m.normal,flipRows,true,GpuTextures.NORMAL,decode,blob,textures));
             materials.add(e);
         }
         return materials;
@@ -979,7 +983,8 @@ public final class ModelConverter {
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
             List<Object> parts=emitParts(b,blob);b.groups.clear();
             List<Object> materials=emitMaterials(b,decode,blob);blob.out.flush();
-            return Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials);
+            return Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
+                           "gpuTextureVersion",GpuTextures.VERSION);
         }
     }
     /** A JSON request in, a JSON reply out (logic_import.hpp). */
@@ -1356,6 +1361,7 @@ public final class ModelConverter {
                 weights.clear();List<Object> materials=emitMaterials(registry,decoder,blob);blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
                 Map<String,Object> animationInfo=animation.json(frames);animationInfo.put("bonePolicy",o.animationBoneFallback?"retain-valid-experimental":"strict");
                 Map<String,Object> manifest=Json.of("format","gibox-model","version",4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
+                manifest.put("gpuTextureVersion",GpuTextures.VERSION);
                 if(swaps!=null)manifest.put("textures",swaps);
                 Map<String,Object> logic=logic(ini,src,animation,mapping,tmp,log);if(logic!=null)manifest.put("logic",logic);
                 if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

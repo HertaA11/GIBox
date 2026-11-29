@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class TextureMod {
     private TextureMod() {}
     static final String FILE = "texture.json";
-    static final int VERSION = 2;
+    static final int VERSION = 3;
     static final int MAX_SIDE = 1024;
     private static void check(boolean ok, String message) { if (!ok) throw new IllegalArgumentException(message); }
     private static final AtomicLong generation = new AtomicLong();
@@ -82,11 +82,15 @@ final class TextureMod {
             File dir = new File(tmp, "textures"); check(dir.mkdirs(), "无法创建贴图目录");
             List<Object> textures = new ArrayList<>(); Set<String> decoded = new HashSet<>(); long bytes = 0; int n = 0;
             Map<String,Boolean> linearRoles=new HashMap<>();
+            Map<String,Integer> uses=new HashMap<>();
             for(Object raw:(List<?>)doc.get("rules"))for(Object binding:(List<?>)((Map<?,?>)raw).get("textures")){
                 Map<?,?> b=(Map<?,?>)binding;
                 if(b.get("resource") instanceof String){
-                    boolean linear="lightmap".equals(b.get("role"))||"normal".equals(b.get("role"));
-                    linearRoles.merge((String)b.get("resource"),linear,(a,c)->a&&c);
+                    String role=String.valueOf(b.get("role")),resource=(String)b.get("resource");
+                    boolean linear=role.equals("lightmap")||role.equals("normal")||role.equals("mask");
+                    linearRoles.merge(resource,linear,(a,c)->a&&c);
+                    int use=GpuTextures.use(role);
+                    uses.merge(resource,use,(a,c)->a.equals(c)?a:GpuTextures.EXACT);
                 }
             }
             for (Object raw : (List<?>) doc.get("resources")) {
@@ -140,6 +144,8 @@ final class TextureMod {
                         row.put("blocks",Json.of("file",compressed,"width",bw,"height",bh,"mips",bm,"colorSpace",bc,"format",format));
                         bytes+=blocks.length-20;
                     }
+                    int use=uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
+                    GpuTextures.write(tmp,"t-"+(n-1),row,decoder,source,dds?null:out,linear,0,use,false,false,0,false);
                     textures.add(row);decoded.add(name);
                     log.append("贴图 ").append(name).append("：").append(sw).append("x").append(sh).append(sw != w ? " 缩到 " + w + "x" + y : "").append("（RGBA，").append(pixels.length >> 10).append(" KiB）\n");
                 } catch (Exception e) { log.append("贴图 ").append(name).append(" 无法读取：").append(e.getMessage()).append("，跳过引用它的规则\n"); }

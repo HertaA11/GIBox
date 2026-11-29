@@ -119,6 +119,22 @@ Bytes filterMip(const uint8_t* src,unsigned w,unsigned h,bool srgb){
 }
 }
 Texture decodeDds(const Bytes& b){const auto d=ddsInfo(b);return {d.w,d.h,ddsLevel(b,d,d.w,d.h,0,d.offset)};}
+std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor){
+ const auto d=ddsInfo(b);
+ if(d.format==DdsFormat::BC6S||d.format==DdsFormat::BC6U)return {};
+ require(d.levels<=textureMipCount(d.w,d.h),"DDS mipmap 数超出尺寸允许的范围");
+ const bool canOverride=d.format<=DdsFormat::BC3||d.format==DdsFormat::BC7;
+ Texture out{d.w,d.h,{},d.levels,canOverride&&overrideColor!=TextureColor::Role?overrideColor:d.color};
+ out.pixels.reserve(textureBytes(d.w,d.h,d.levels));
+ size_t offset=d.offset;
+ unsigned w=d.w,h=d.h;
+ for(unsigned level=0;level<d.levels;level++){
+  auto pixels=ddsLevel(b,d,w,h,level,offset);
+  out.pixels.insert(out.pixels.end(),pixels.begin(),pixels.end());
+  offset+=ddsLevelSize(d,w,h,level);w=std::max(1u,w/2);h=std::max(1u,h/2);
+ }
+ return out;
+}
 std::optional<Texture> packBlockDds(const Bytes& b){
  const auto d=ddsInfo(b);
  if(d.format==DdsFormat::RGB)return {};

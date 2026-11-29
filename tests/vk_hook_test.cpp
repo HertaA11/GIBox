@@ -582,8 +582,10 @@ static void partialTextureTrial(){
  const std::string shared(root),name="Mixed",dir=shared+"/models/"+name,ui=shared+"/models/Profile",loading=shared+"/models/Loading";
  std::filesystem::create_directories(dir+"/textures");std::filesystem::create_directories(ui+"/images");
  std::filesystem::create_directories(loading+"/images");
+ std::filesystem::create_directories(dir+"/gpu");std::filesystem::create_directories(ui+"/gpu");
  write(dir+"/textures/0.rgba",std::string(16,'c'));write(dir+"/textures/1.rgba",std::string(16,'d'));
  write(dir+"/textures/0.mips",std::string(4,'m'));write(dir+"/textures/0.blocks",std::string(16,'b'));
+ write(dir+"/gpu/t-0-10.bin",std::string(32,'s'));write(ui+"/gpu/ui-avatar-9.bin",std::string(32,'s'));
  write(ui+"/images/avatar.rgba",std::string(16,'a'));
  write(loading+"/images/0.rgba",std::string(16,'l'));
  write(shared+"/pc-hashes.json",R"json({"format":"gibox-pc-hashes","version":1,"characters":[
@@ -593,7 +595,8 @@ static void partialTextureTrial(){
   ]}]})json");
  write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":1,"name":"Mixed","generation":"g1","character":{"id":10000107},
   "variants":{},"textures":[{"resource":"color","file":"textures/0.rgba","width":2,"height":2,"mips":2,"mipFile":"textures/0.mips",
-  "colorSpace":2,"blocks":{"file":"textures/0.blocks","width":2,"height":2,"mips":2,"colorSpace":2,"format":1}},
+  "colorSpace":2,"blocks":{"file":"textures/0.blocks","width":2,"height":2,"mips":2,"colorSpace":2,"format":1},
+  "gpu":[{"file":"gpu/t-0-10.bin","width":2,"height":2,"mips":2,"colorSpace":2,"format":10}]},
   {"resource":"unused","file":"textures/1.rgba","width":2,"height":2}],"diag":{"format":"gibox-texture-diag","version":1,"rules":[
    {"section":"A broken binding","kind":"segment","hash":"5b4cdc9c","first":0,"textures":[
     {"slot":"ps-t0","resource":"unused","role":"diffuse"},{"slot":"ps-t2","resource":"missing","role":"normal"}]},
@@ -601,7 +604,8 @@ static void partialTextureTrial(){
    {"section":"Unknown PC texture","kind":"hash-unknown","hash":"cafebeef","textures":[{"slot":"this","resource":"color","role":"diffuse"}]}
   ]}})json");
  write(ui+"/profile.json",R"json({"format":"gibox-profile-images","version":1,"generation":"g2",
-  "avatar":{"file":"images/avatar.rgba","width":2,"height":2,"vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6}},
+  "avatar":{"file":"images/avatar.rgba","width":2,"height":2,"gpu":[{"file":"gpu/ui-avatar-9.bin","width":2,"height":2,"mips":2,"colorSpace":2,"format":9}],
+  "vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6}},
   "namecard":{"file":"images/namecard.rgba","width":2,"height":2}})json");
  write(loading+"/loading.json",R"json({"format":"gibox-loading-images","version":1,"generation":"g3","images":[
   {"file":"images/0.rgba","width":2,"height":2}],"vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6,"aspect":2}})json");
@@ -622,9 +626,15 @@ static void partialTextureTrial(){
  assert(body.rules[1].first==26226&&body.rules[1].count==4386&&body.rules[1].total==30612);
  assert(!sharedImages[0].linear&&sharedImages[1].linear&&sharedImages[2].circle&&body.ini.find("ps-t21")!=body.ini.npos);
  const auto fallback=readSkinImages({sharedImages[0]})[0].first;
- const auto compressed=readSkinImages({sharedImages[0]},{VK_FORMAT_BC1_RGBA_SRGB_BLOCK})[0].first;
+ const auto compressed=readSkinImages({sharedImages[0]},{VK_FORMAT_BC1_RGBA_SRGB_BLOCK,VK_FORMAT_ASTC_6x6_SRGB_BLOCK})[0].first;
+ const auto astc=readSkinImages({sharedImages[0],sharedImages[2]},{VK_FORMAT_ASTC_6x6_SRGB_BLOCK,VK_FORMAT_ASTC_4x4_SRGB_BLOCK});
  assert(fallback&&fallback->storage==TextureStorage::Rgba8&&fallback->pixels.size()==20&&fallback->pixels.back()=='m'&&fallback->mips==2);
  assert(compressed&&compressed->storage==TextureStorage::BC1&&compressed->pixels==Bytes(16,uint8_t('b'))&&compressed->mips==2);
+ assert(astc[0].first->storage==TextureStorage::Astc6x6&&astc[1].first->storage==TextureStorage::Astc4x4);
+ assert(astc[0].first->pixels.size()==32&&astc[1].first->mips==2);
+ write(dir+"/gpu/t-0-10.bin","truncated");
+ const auto invalid=readSkinImages({sharedImages[0]},{VK_FORMAT_ASTC_6x6_SRGB_BLOCK})[0].first;
+ assert(invalid&&invalid->storage==TextureStorage::Rgba8&&invalid->pixels==fallback->pixels);
  vkhook::stageVulkanRegistry(shared,{},{});
  vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
  write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":2,"name":"Mixed","generation":"g4","character":{"id":1},

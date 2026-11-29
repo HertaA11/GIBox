@@ -297,16 +297,42 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeD
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeModelDds(JNIEnv* env,jclass,jbyteArray input,jboolean linear,jint color){
  return decodeDdsPayload(env,input,true,linear,static_cast<ms::TextureColor>(std::clamp(color,0,2)));
 }
+static jbyteArray gpuTexturePayload(JNIEnv* env,const ms::Texture& packed){
+ const uint32_t values[]={packed.w,packed.h,packed.mips,unsigned(packed.color),unsigned(packed.storage)};
+ std::array<uint8_t,20> header{};for(size_t i=0;i<std::size(values);i++){ms::put32(header.data()+4*i,values[i]);}
+ auto out=env->NewByteArray(jsize(header.size()+packed.pixels.size()));if(!out)return nullptr;
+ env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
+ env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed.pixels.size()),reinterpret_cast<const jbyte*>(packed.pixels.data()));
+ return out;
+}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDdsBlocks(JNIEnv* env,jclass,jbyteArray input){try{
  ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);
  ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
  ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
  if(env->ExceptionCheck())return nullptr;
  auto packed=ms::packBlockDds(data);if(!packed)return nullptr;
- const uint32_t values[]={packed->w,packed->h,packed->mips,unsigned(packed->color),unsigned(packed->storage)};
- std::array<uint8_t,20> header{};for(size_t i=0;i<std::size(values);i++){ms::put32(header.data()+4*i,values[i]);}
- auto out=env->NewByteArray(jsize(header.size()+packed->pixels.size()));if(!out)return nullptr;
- env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
- env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed->pixels.size()),reinterpret_cast<const jbyte*>(packed->pixels.data()));
- return out;
+ return gpuTexturePayload(env,*packed);
+ }catch(const std::exception& e){exception(env,e);return nullptr;}}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
+ JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
+             (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
+ const auto n=env->GetArrayLength(input);
+ ms::require(n>=8&&n<=(256<<20)+8,"GPU 贴图输入大小无效");
+ ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
+ if(env->ExceptionCheck())return nullptr;
+ const auto colorSpace=ms::TextureColor(color);
+ const auto use=ms::TextureUse(role);
+ std::optional<ms::Texture> pixels;
+ if(dds){pixels=ms::decodeGpuDds(data,colorSpace);}
+ else{
+  auto w=ms::u32(data.data()),h=ms::u32(data.data()+4);
+  ms::require(w&&h&&w<=8192&&h<=8192&&data.size()==8+4ull*w*h,"PNG RGBA 数据无效");
+  data.erase(data.begin(),data.begin()+8);
+  pixels=ms::Texture{w,h,std::move(data),1,colorSpace};
+  if(use!=ms::TextureUse::Exact){ms::buildTextureMips(*pixels,linear);}
+ }
+ if(!pixels)return nullptr;
+ auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);
+ return result?gpuTexturePayload(env,*result):nullptr;
  }catch(const std::exception& e){exception(env,e);return nullptr;}}
