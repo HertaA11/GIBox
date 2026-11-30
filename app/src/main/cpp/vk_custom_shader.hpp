@@ -450,6 +450,12 @@ struct Variant {
  std::vector<ExtraBinding> extra{};
  unsigned regexChannels=0;
 };
+inline bool regexHdr(const std::vector<VkFormat>& color){
+ return color.size()==1&&color[0]==VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+}
+inline bool regexGbuffer(const std::vector<VkFormat>& color){
+ return color.size()==3&&(color[1]==VK_FORMAT_R8G8B8A8_SRGB||color[1]==VK_FORMAT_B8G8R8A8_SRGB);
+}
 inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
  if(variant.handle){api.destroyPipeline(device,variant.handle,nullptr);}
  if(variant.layout){api.destroyLayout(device,variant.layout,nullptr);}
@@ -632,11 +638,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   Stage patched;
   unsigned regexChannels=0;
   if(regexEffect){
-   require(!fragment&&appendSet<8&&game.attachments.color.size()==3&&
-           (game.attachments.color[1]==VK_FORMAT_R8G8B8A8_SRGB||
-            game.attachments.color[1]==VK_FORMAT_B8G8R8A8_SRGB),"ShaderRegex 附件或片元阶段不兼容");
+   const auto& color=game.attachments.color;
+   const bool hdr=regexEffect==regex::Bloom&&regexHdr(color);
+   require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
+           "ShaderRegex 附件或片元阶段不兼容");
    const auto& source=game.stages[1];
-   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels);
+   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr);
    require(!patched.code.empty(),"ShaderRegex 未找到已验证的原生自发光、辉光或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;

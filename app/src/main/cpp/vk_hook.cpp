@@ -653,6 +653,7 @@ struct ShaderPipelines {
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
+ std::set<std::tuple<VkPipeline,unsigned,uint32_t>> hdrDrawReports;
  std::map<Key,Cached> cached;
  std::deque<Request> pending;
  std::future<Result> running;
@@ -3375,6 +3376,7 @@ IniGeometryAsset shaderParameters(TintDevice& device,ms::Bytes data){
 struct RegexDraw {
  VkPipeline pipeline{};
  TextureDraw::Binding descriptor{};
+ bool hdr=false,report=false;
 };
 const customShader::ShaderPtr& regexShader(unsigned effect){
  static const auto definitions=[]{
@@ -3395,7 +3397,8 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  using namespace customShader::regex;
  if(!input)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
- if(recipe!=dev.shaders.originals.end()&&recipe->second->attachments.color.size()!=3)return {};
+ const bool hdr=recipe!=dev.shaders.originals.end()&&customShader::regexHdr(recipe->second->attachments.color);
+ if(recipe!=dev.shaders.originals.end()&&!hdr&&!customShader::regexGbuffer(recipe->second->attachments.color))return {};
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
   if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
@@ -3404,6 +3407,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  };
  const unsigned activeChannels=(input.params[1]!=0?emissiveChannel:0)|(input.params[2]!=0?bloomChannel:0);
  for(const unsigned effect:{unsigned(Outline),unsigned(Bloom)}){
+  if(hdr&&(effect==Outline||!(activeChannels&emissiveChannel)))continue;
   const unsigned slot=effect==Outline?1:0;
   const auto& ref=input.textures[slot];
   if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&!activeChannels))continue;
@@ -3453,12 +3457,12 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const char* readyMessage="已准备可绘制的兼容管线";
   if(effect==Bloom){
    if(channels==(emissiveChannel|bloomChannel)){readyMessage="绿通道自发光和蓝通道辉光管线就绪";}
-   else if(channels&emissiveChannel){readyMessage="绿通道自发光管线就绪";}
+   else if(channels&emissiveChannel){readyMessage=hdr?"HDR 绿通道自发光管线就绪":"绿通道自发光管线就绪";}
    else if(activeChannels&emissiveChannel){readyMessage="蓝通道辉光管线就绪，未识别绿通道自发光";}
    else{readyMessage="蓝通道辉光管线就绪";}
   }
   note(effect,readyMessage);
-  return {pipeline,{variant.set,{},set,{},{},{},variant.layout}};
+  return {pipeline,{variant.set,{},set,{},{},{},variant.layout},hdr};
  }
  return {};
 }
@@ -4405,11 +4409,21 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(set&&merged){plan.overlayUsed=true;}
    return set;
   };
+  bool hdrPlanned=false;
   auto finish=[&]{
    if(T().hotReload&&shared&&plan.bindings){
     state.pinCatalog(d.skinVersion);
     if(plan.newIndex){state.pinBuffer(plan.newIndex);}
     for(auto buffer:plan.newVertex){if(buffer){state.pinBuffer(buffer);}}
+   }
+   if(hdrPlanned&&T().skinActive(shared.profile)){
+    auto& reported=d.shaders.hdrDrawReports;
+    for(auto& pass:plan.draws){
+     if(pass.shader.hdr&&reported.size()<256){
+      const auto key=std::make_tuple(pass.shader.pipeline,shared.profile,pass.range.start);
+      if(reported.find(key)==reported.end()){reported.insert(key);pass.shader.report=true;}
+     }
+    }
    }
    result=std::move(plan);
   };
@@ -4588,6 +4602,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
         const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(row.flippedUv?":flip":""));
         return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
        },row.flippedUv);
+      hdrPlanned|=shader.hdr;
      }
      plan.draws.push_back({row.range,set?set:originalMaterial,shader});
     }
@@ -4727,6 +4742,11 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       }
       draw(c,pass.range.count,instances,pass.range.start,0,firstInstance);
       if(pass.shader.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
+      if(pass.shader.report){
+       T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+" HDR 自发光已记录绘制命令，原版槽 "+
+                            std::to_string(shared.slot)+"，MOD 索引起点 "+std::to_string(pass.range.start)+
+                            "，索引数 "+std::to_string(pass.range.count));
+      }
      }
      if(plan.originalAfter==plan.draws.size()){original();}
     }
