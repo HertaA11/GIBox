@@ -58,16 +58,18 @@ inline std::string logicPersistText(const std::string& main,const std::map<std::
 class LogicDriver {
 public:
  enum class Source {Replay,Live};
- struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;};
+ struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
  // Refuses logic data it cannot match by (spec.unsupported); the runtime then keeps FrameLoop and logs why.
  // persisted: the persist variables saved for this model, by full name (persistent()); others are ignored, as upstream
  // ignores d3dx_user.ini lines for variables that are not persist.
- explicit LogicDriver(const LogicSpec& s,const std::map<std::string,float>& persisted={},Source source=Source::Replay):spec(s){
+ explicit LogicDriver(const LogicSpec& s,const std::map<std::string,float>& persisted={},Source source=Source::Replay,
+                      const std::vector<migoto::IniFile>& libraries={}):spec(s){
   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
   std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
+  files.insert(files.end(),libraries.begin(),libraries.end());
   engine.load(files);engine.start(persisted);
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first))unknown.push_back(r.second.name);
@@ -106,11 +108,13 @@ public:
    for(const auto& binding:draw.bindings){
     const auto original=d.bindings.find(binding.first);
     if(original!=d.bindings.end()&&binding.second==original->second)continue;
-    if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
+    if(result.skip&&!slots.count(binding.first)&&
+       ((d.shaderRegex&&(binding.first=="ps-t69"||binding.first=="ps-t70"))||unusedPixelBinding(binding.first,binding.second)))continue;
     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
    }
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
+   if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
   }
   liveBindings[part]=d.bindings;current[part]=std::move(result);
   plan.signature=signature(part,true);

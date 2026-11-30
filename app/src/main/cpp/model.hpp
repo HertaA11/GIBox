@@ -296,7 +296,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
  const auto& keys=j.at("keys");if(keys.type!=Json::Null)for(auto& k:jarr(j,"keys",0,256)){LogicSpec::Key x;x.file=size_t(juint(k,"file",0,l.files.size()-1));x.section=jstr(k,"section",256);x.type=jstr(k,"type",16);x.back=jbool(k,"back",false);
   require(x.section.size()>3&&(x.section[0]|32)=='k'&&(x.section[1]|32)=='e'&&(x.section[2]|32)=='y'&&x.section.find_first_of("\\[]\r\n")==std::string::npos,"logic：按键段名无效："+x.section);require(x.type=="cycle"||x.type=="toggle"||x.type=="activate"||x.type=="hold","logic：按键类型无效："+x.type);l.keys.push_back(std::move(x));}
  return l;}
-struct ModelFile {std::string name,path,generation;unsigned id=0;std::vector<std::string> names;bool originalMaterials=false,diffuseOnly=false;Variants variants;std::vector<PartFile> parts;std::map<std::string,MaterialFile> materials;uint64_t blobSize=0;uint32_t blobCrc=0;AnimationSpec animation;std::vector<TextureSwap> swaps;LogicSpec logic;};
+struct ModelFile {std::string name,path,generation;unsigned id=0;std::vector<std::string> names;bool originalMaterials=false,diffuseOnly=false;Variants variants;std::vector<PartFile> parts;std::map<std::string,MaterialFile> materials;uint64_t blobSize=0;uint32_t blobCrc=0;AnimationSpec animation;std::vector<TextureSwap> swaps;LogicSpec logic;std::map<std::string,TexRef> shaderTextures;};
 
 namespace detail {
 // model.bin, checked whole (size, CRC-32 streamed in 1 MiB steps) before any view is read from it; views are then read
@@ -346,6 +346,14 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
  const auto& blobInfo=jfield(m,"blob");require(jstr(blobInfo,"file",64)=="model.bin","blob.file 必须为 model.bin");
  auto size=juint(blobInfo,"size",1,model::maxBlob);auto crc=uint32_t(juint(blobInfo,"crc32",0,0xffffffffull));
  detail::Blob blob(dir+"/model.bin",size,crc,verify);
+ const auto& shaderTextures=m.at("shaderTextures");
+ if(shaderTextures.type!=Json::Null){
+  require(shaderTextures.type==Json::Object&&shaderTextures.object.size()<=128,"ShaderRegex 贴图列表无效");
+  for(const auto& [key,ref]:shaderTextures.object){
+   require(key.size()<=1024&&(key.rfind("69:resource",0)==0||key.rfind("70:resource",0)==0),"ShaderRegex 贴图键无效");
+   out->shaderTextures.emplace(key,detail::textureRef(ref,size,key));
+  }
+ }
  // Materials first: draws refer to them by name.
  for(auto& mt:jarr(m,"materials",1,model::maxMaterials)){auto name=jstr(mt,"name",64);require(safeName(name)&&!out->materials.count(name),"材质名称无效或重复："+name);MaterialFile f;f.original=jbool(mt,"original",false);
   if(!f.original){

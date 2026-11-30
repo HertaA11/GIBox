@@ -47,6 +47,8 @@ FetchContent_Declare(spirv-tools
 FetchContent_MakeAvailable(glslang spirv-tools)
 add_library(gibox_shader SHARED shader_compile.cpp)
 target_link_libraries(gibox_shader PRIVATE glslang glslang-default-resource-limits SPIRV-Tools-static)
+target_link_libraries(gibox PRIVATE SPIRV-Tools-static)
+target_compile_definitions(gibox PRIVATE GIBOX_VK_SPIRV_VALIDATION)
 target_compile_definitions(gibox_shader PRIVATE ENABLE_HLSL)
 target_compile_options(gibox_shader PRIVATE -fexceptions -fvisibility=hidden)
 target_link_options(gibox_shader PRIVATE -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)

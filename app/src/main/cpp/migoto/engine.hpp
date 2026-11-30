@@ -15,6 +15,7 @@
 #pragma once
 #include "expr.hpp"
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
@@ -53,13 +54,20 @@ struct DrawInfo {
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
  bool live=false;
  bool shaderParams=false;
+ bool shaderRegex=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
 };
+struct ShaderRegexInputs {
+ std::array<Ref,2> textures{};
+ std::array<float,4> params{0,1,1,0};
+ explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod;}
+};
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  std::vector<std::string> shaderStack{};
  std::map<std::pair<int,char>,float> shaderParams{};
+ ShaderRegexInputs shaderRegex{};
 };
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
@@ -71,6 +79,7 @@ struct DrawResult {
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
  std::vector<std::string> shaderCalls;
+ ShaderRegexInputs shaderRegex{};
 };
 
 // Everything that happened, in order; tests compare these against upstream's semantics.
@@ -187,6 +196,20 @@ public:
  std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
  std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
  void load(const std::vector<IniFile>& files,bool vulkanShaders=false);
+ ShaderRegexInputs regexInputs(const std::map<std::string,Ref>& bindings)const{
+  ShaderRegexInputs result;
+  for(size_t i=0;i<result.textures.size();i++){
+   const auto slot=bindings.find(i==0?"ps-t69":"ps-t70");
+   if(slot!=bindings.end()&&slot->second.kind==Ref::Mod){result.textures[i]=slot->second;}
+  }
+  if(!result)return result;
+  for(size_t i=0;i<result.params.size();i++){
+   const auto at=params.find({69,"xyzw"[i]});
+   if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}
+  }
+  if(std::fmod(std::fabs(result.params[0]),2.0f)>=1.0f)return {};
+  return result;
+ }
  // [Constants]: globals back to their initial values, the pre list, persisted values (upstream runs d3dx_user.ini's
  // [Constants] lines inside the pre list, last), then the post list. On load and on every reload.
  void start(const std::map<std::string,float>& persisted={});
@@ -373,6 +396,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.shaderStack=s.shaderStack;
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
+  if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
@@ -735,6 +759,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
  {RunState s(*this);s.draw=&d;s.result=&r;s.undo=undo;s.bindings=&r.bindings;shaders(s);for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot);}
  r.preDraws=r.draws.size();const bool skip=r.skip;
+ if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {RunState s(*this);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
  r.skip=skip;

@@ -224,7 +224,7 @@ static void tintTrial(){
  skin.seenOutputs[state.vertex[0]].bones=21;
  assert(!tintDraw(c,0,{1,0}).replacement); // Default keeps the game's draw.
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
- auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].first.start==8&&generic.draws[1].first.count==9);
+ auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
  const auto output=state.vertex[0],bones=fake<VkBuffer>(901);
  const auto seen=skin.seenOutputs.at(output);
  const std::array<VkDescriptorBufferInfo,4> job{{{seen.rest,0,40ull*seen.vertices},{seen.weights,0,32ull*seen.vertices},

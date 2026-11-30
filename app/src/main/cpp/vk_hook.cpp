@@ -402,6 +402,7 @@ struct TextureProgram {
   std::map<std::string,std::pair<VkFilter,VkSamplerAddressMode>> shaderSamplers;
   std::set<std::string> parameterBuffers;
   bool usesLibraries=false;
+  bool shaderRegex=false;
  };
  uint64_t resourceVersion=0;
  std::string ini;
@@ -484,7 +485,7 @@ struct SkinBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size=0
 enum SkinStream {Rest=0,Weights,Attributes,Indices,Count,SkinStreamCount};
 struct SkinSet {VkDescriptorPool pool{};uint32_t shape=0,bits=0;std::array<VkDescriptorBufferInfo,4> buffers{};};
 struct SkinOutput {SkinBuffer buffer;bool queued=false;uint64_t revision=0,used=0;bool nativeOutput=false;};
-struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};};
+struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;};
 struct SkinLogicPass {
  const ms::LogicSpec::Pass* pass=nullptr;
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
@@ -555,6 +556,8 @@ struct SharedSkin {
  unsigned originalVertices=0,bones=0;std::vector<unsigned> images;
  std::vector<std::vector<SharedSkinDraw>> iniDraws;ms::Variants variants;ms::When replaceWhen;
  std::shared_ptr<const ms::LogicSpec> logic;
+ std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
+ std::map<std::string,unsigned> effectImages;
  std::string persistFile;
  std::vector<SkinLogicPass> logicPasses;
  std::optional<std::pair<uint32_t,uint32_t>> pcSkinInputs;
@@ -571,8 +574,10 @@ struct SkinLogic {
  bool initialized=false,sharedChoices=false;
  ms::Assignment pushed;
  std::map<uint64_t,ms::LogicDriver::RelatedDraw> skinPasses;
- SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file):
-  owner(std::move(spec)),driver(*owner,T().savedLogic(file,owner->mainNs).value_or(std::map<std::string,float>{}),ms::LogicDriver::Source::Live),persistFile(file){}
+ SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
+           const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={}):
+  owner(std::move(spec)),driver(*owner,T().savedLogic(file,owner->mainNs).value_or(std::map<std::string,float>{}),
+   ms::LogicDriver::Source::Live,effects?*effects:std::vector<migoto::IniFile>{}),persistFile(file){}
  void save(const std::string& main){
   if(persistFile.empty()||!driver.persistChanged())return;
   auto values=driver.persistent();
@@ -647,6 +652,7 @@ struct ShaderPipelines {
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
+ std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
  std::map<Key,Cached> cached;
  std::deque<Request> pending;
  std::future<Result> running;
@@ -738,6 +744,7 @@ struct SkinAnimation {
 std::vector<SkinAnimation> skinAnimations;
 uint64_t skinKey(unsigned profile){return T().hotReload?sharedSkins.at(profile).resourceVersion:profile;}
 std::atomic<uint64_t> nextResourceVersion{1};
+std::atomic<uint64_t> nextShaderVersion{1};
 std::map<std::pair<uint32_t,uint32_t>,ms::vkcap::Profiles> pcSkinProfiles;
 ms::vkcap::Profiles explicitSkinProfiles;
 std::vector<SkinImage> sharedImages;
@@ -1159,6 +1166,7 @@ void prepareIniBuffer(VkDevice device,TintDevice& dev,std::vector<IniGeometryAss
  const auto usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
                   (asset->indexWidth?VK_BUFFER_USAGE_INDEX_BUFFER_BIT:0);
  if(!makeSkinBuffer(device,dev.upload,buffer,asset->bytes.size(),usage,asset->bytes.data())){
+  dev.iniBuffers.erase(asset);
   T().noteTextureEvent("vulkan-ini-buffer-error","独立几何缓冲区无法分配，保留原版绘制");
  }
  pending.pop_back();
@@ -1784,20 +1792,15 @@ void serviceCustomShaders(VkDevice device,TintDevice& dev){
   return;
  }
 }
-VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TextureProgram::Original& program,
-                          const std::vector<std::string>& stack,std::string& reason,ShaderPipelines::Cached*& selected){
- const bool needsPipeline=std::any_of(stack.begin(),stack.end(),[&](const auto& section){
-  const auto& shader=*program.customShaders.at(section);
-  return shader.vertex||shader.fragment||shader.state.blendTouched||shader.state.depthTouched||shader.state.rasterTouched||shader.state.topology;
- });
- if(!needsPipeline)return original;
+VkPipeline queueShaderPipeline(TintDevice& device,VkPipeline original,std::vector<customShader::ShaderPtr> stack,
+                               std::string& reason,ShaderPipelines::Cached*& selected){
  auto& shaders=device.shaders;
  const auto recipe=shaders.originals.find(original);
  if(recipe==shaders.originals.end()||!recipe->second->alive.load(std::memory_order_acquire)){
   reason="原始 Vulkan 管线布局或 RenderPass 无法安全重建";return {};
  }
  ShaderPipelines::Key key;key.first=original;key.second.reserve(stack.size());
- for(const auto& section:stack){key.second.push_back(program.customShaders.at(section)->version);}
+ for(const auto& shader:stack){key.second.push_back(shader->version);}
  if(auto cached=shaders.cached.find(key);cached!=shaders.cached.end()){
   if(cached->second.source!=recipe->second){reason="原始 Vulkan 管线正在更新";return {};}
   cached->second.used=device.upload.clock;
@@ -1807,13 +1810,23 @@ VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TexturePr
  if(shaders.cached.size()>=ShaderPipelines::maxVariants){
   reason="兼容 Vulkan 管线缓存暂满";return {};
  }
- ShaderPipelines::Request request{key,{}};
- request.shaders.reserve(stack.size());
- for(const auto& section:stack){request.shaders.push_back(program.customShaders.at(section));}
+ ShaderPipelines::Request request{key,std::move(stack)};
  shaders.cached.emplace(std::move(key),ShaderPipelines::Cached{recipe->second,{},device.upload.clock,false});
  shaders.pending.push_back(std::move(request));
  reason="兼容 Vulkan 管线正在后台准备";
  return {};
+}
+VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TextureProgram::Original& program,
+                          const std::vector<std::string>& stack,std::string& reason,ShaderPipelines::Cached*& selected){
+ std::vector<customShader::ShaderPtr> shaders;shaders.reserve(stack.size());
+ bool needsPipeline=false;
+ for(const auto& section:stack){
+  const auto& shader=program.customShaders.at(section);
+  needsPipeline|=bool(shader->vertex||shader->fragment||shader->state.blendTouched||shader->state.depthTouched||
+                      shader->state.rasterTouched||shader->state.topology);
+  shaders.push_back(shader);
+ }
+ return needsPipeline?queueShaderPipeline(device,original,std::move(shaders),reason,selected):original;
 }
 VkImageView skinImage(TextureUpload& u,unsigned id){
  if(id>=u.images.size()||u.overBudget.count(id))return {};
@@ -2837,7 +2850,7 @@ void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
   for(unsigned profile=0;profile<sharedSkins.size();profile++){
    const auto& skin=sharedSkins[profile];
    if(!skin.logic||!T().skinActive(profile)||!advanced.insert(skin.logic.get()).second)continue;
-   auto& logic=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile).first->second;
+   auto& logic=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries).first->second;
    syncSkinLogic(logic,skin,profile);
    for(const auto& key:keys){
     if(key.mod!=T().skinMods[profile])continue;
@@ -3344,6 +3357,101 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
  saved={set,0,clone.serial};command.pin(set);
  return set;
 }
+IniGeometryAsset shaderParameters(TintDevice& device,ms::Bytes data){
+ auto& cache=device.shaders.parameters;
+ auto at=cache.find(data);
+ if(at==cache.end()){
+  if(cache.size()>=128)return {};
+  auto pending=std::make_shared<IniGeometry>();pending->bytes=data;
+  at=cache.emplace(std::move(data),ShaderPipelines::Params{pending,device.upload.clock}).first;
+ }
+ at->second.used=device.upload.clock;
+ const auto& asset=at->second.data;
+ if(!device.iniBuffers.count(asset)&&std::find(device.warmIniBuffers.begin(),device.warmIniBuffers.end(),asset)==device.warmIniBuffers.end()){
+  device.warmIniBuffers.push_back(asset);
+ }
+ return at->second.data;
+}
+struct RegexDraw {
+ VkPipeline pipeline{};
+ TextureDraw::Binding descriptor{};
+};
+const customShader::ShaderPtr& regexShader(unsigned effect){
+ static const auto definitions=[]{
+  std::array<customShader::ShaderPtr,3> out{};
+  for(unsigned i=0;i<out.size();i++){
+   auto shader=std::make_shared<customShader::Shader>();
+   shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
+   shader->regexEffect=i+1;
+   out[i]=std::move(shader);
+  }
+  return out;
+ }();
+ return definitions.at(effect-1);
+}
+template<class Image>
+RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
+                         const std::string& mod,Image image,bool flippedUv=false){
+ using namespace customShader::regex;
+ if(!input)return {};
+ const auto recipe=dev.shaders.originals.find(bind.pipeline);
+ if(recipe!=dev.shaders.originals.end()&&recipe->second->attachments.color.size()!=3)return {};
+ auto note=[&](unsigned effect,const std::string& reason){
+  auto& seen=dev.shaders.regexReports;
+  if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
+   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 辉光：")+reason);
+  }
+ };
+ for(const unsigned effect:{unsigned(Outline),unsigned(Bloom)}){
+  const unsigned slot=effect==Outline?1:0;
+  const auto& ref=input.textures[slot];
+  if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&input.params[2]==0))continue;
+  const auto id=image(slot,ref.resource);
+  const auto view=id?skinImage(dev.upload,*id):VkImageView{};
+  ShaderPipelines::Cached* shader=nullptr;
+  std::string reason;
+  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,{regexShader(effect==Outline&&flippedUv?unsigned(OutlineFlipped):effect)},reason,shader);
+  if(!pipeline){note(effect,reason);continue;}
+  const auto& variant=shader->variant;
+  if(bind.graphicsSetsUsed>variant.set){note(effect,"独立描述符槽与原版绑定冲突");continue;}
+  if(!id||!view){note(effect,id?"效果贴图正在上传":"转换包没有效果贴图 "+ref.resource);continue;}
+  const auto sampler=[&]() -> VkSampler {
+   if(effect==Outline)return iniSampler(device,dev.shaders,{VK_FILTER_LINEAR,VK_SAMPLER_ADDRESS_MODE_REPEAT});
+   const auto roles=dev.textureSlots.find(bind.pipeline);
+   if(roles==dev.textureSlots.end()||!roles->second[0])return {};
+   const auto& role=*roles->second[0];
+   if(role.set>=bind.sampledSets.size()||role.binding>=tintBindings)return {};
+   const auto layout=shader->source->state.layout;
+   auto set=bind.sampledLayout==layout?bind.sampledSets[role.set]:VkDescriptorSet{};
+   if(role.set==0&&!set&&bind.layout==layout){set=bind.set;}
+   const auto descriptors=dev.sets.find(set);
+   if(descriptors==dev.sets.end()||!(imageMask(descriptors->second)&(1u<<role.binding)))return {};
+   return descriptors->second.images[role.binding].sampler;
+  }();
+  if(!sampler){note(effect,"原版纹理采样器不可用");continue;}
+  ShaderPipelines::Cached::Values values{};
+  bool ready=true;
+  for(size_t i=0;i<variant.extra.size();i++){
+   const auto binding=variant.extra[i].binding;
+   if(binding==maskBinding||binding==outlineBinding){values[i]={view,sampler,{},0};continue;}
+   if(binding!=paramsBinding){ready=false;break;}
+   ms::Bytes bytes(sizeof(input.params));
+   std::memcpy(bytes.data(),input.params.data(),bytes.size());
+   const auto params=shaderParameters(dev,std::move(bytes));
+   const auto gpu=dev.iniBuffers.find(params);
+   if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){ready=false;break;}
+   values[i]={{},{},gpu->second.buffer,gpu->second.size};
+   bind.pinBuffer(gpu->second.buffer);
+  }
+  if(!ready){note(effect,"INI 参数快照正在上传");continue;}
+  const auto set=extraShaderSet(device,dev,*shader,values,bind);
+  if(!set){note(effect,"独立描述符暂不可用");continue;}
+  bind.pinPipeline(pipeline);
+  note(effect,"已准备可绘制的兼容管线");
+  return {pipeline,{variant.set,{},set,{},{},{},variant.layout}};
+ }
+ return {};
+}
 struct TextureExecution : TextureDraw {
  using Pass=std::pair<ms::vkcap::RenderDraw,TextureDraw>;
  std::vector<Pass> before,after;
@@ -3482,7 +3590,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
         const std::vector<ms::vkcap::ResourceMatch>& resources,const ms::vkcap::MaterialTextureSlots* material){
  const auto& program=texturePrograms[profile];
  const auto& original=*program.original;
- migoto::DrawInfo observed;observed.live=true;observed.shaderParams=!original.parameterBuffers.empty();
+ migoto::DrawInfo observed;observed.live=true;observed.shaderParams=!original.parameterBuffers.empty();observed.shaderRegex=original.shaderRegex;
  std::map<std::string,std::optional<float>> shaderFilters;
  for(const auto& shader:original.shaders){
   if(!textureRouteStart(command,draw,shader.second))continue;
@@ -3677,7 +3785,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
   const auto roles=device.textureSlots.find(bind.pipeline);
   for(unsigned profile:candidates){
    const auto& program=texturePrograms[profile];
-   if(program.original&&!program.original->staticTextures.empty()&&!program.loading&&program.linearAlternative.empty()&&observedResources){
+   if(program.original&&!program.original->shaderRegex&&!program.original->staticTextures.empty()&&!program.loading&&program.linearAlternative.empty()&&observedResources){
     const auto& rules=program.original->staticTextures;
     const bool general=std::any_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return rules.count(index.hash);})||
      std::any_of(device.drawResources.begin(),device.drawResources.end(),[&](const auto& resource){
@@ -3800,6 +3908,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     unsigned ui=0;
     for(const auto& [slot,ref]:bindings){
      if(!original&&ref.kind!=migoto::Ref::Mod)continue;
+     if(original&&program.original->shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))continue;
      const auto target=targets.find(slot);
      if(original&&gimiTextureSlot(slot)){
       if(!strict&&target==targets.end())continue;
@@ -4008,15 +4117,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
         if(index<0||unsigned(index)>=size/16||lane>=4)continue;
         std::memcpy(data.data()+index*16+lane*4,&value,sizeof value);
        }
-       auto& cache=device.shaders.parameters;
-       auto at=cache.find(data);
-       if(at==cache.end()){
-        if(cache.size()>=128){reason="IniParams 快照缓存暂满";return false;}
-        auto pending=std::make_shared<IniGeometry>();pending->bytes=data;
-        at=cache.emplace(std::move(data),ShaderPipelines::Params{pending,device.upload.clock}).first;
-        device.warmIniBuffers.push_back(pending);
-       }
-       at->second.used=device.upload.clock;asset=at->second.data;
+       asset=shaderParameters(device,std::move(data));
+       if(!asset){reason="IniParams 快照缓存暂满";return false;}
       }else{
        const auto imported=program.original->buffers.find(name);
        if(imported==program.original->buffers.end())return false;
@@ -4033,6 +4135,20 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(!set){reason="CustomShader 描述符池暂满";return false;}
     extra.bindings.push_back({variant.set,{},set,{},{},{},variant.layout});
     return true;
+   };
+   auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input){
+    if(!input||plan.pipeline)return;
+    const auto result=planShaderRegex(cmd->second.first,device,bind,input,T().renderMods.at(profile),
+     [&](unsigned,const std::string& ref)->std::optional<unsigned>{
+      const auto asset=program.original->images.find(ref);
+      if(asset==program.original->images.end())return {};
+      const auto found=program.images.find(asset->second);
+      return found==program.images.end()||found->second.empty()?std::nullopt:std::optional<unsigned>(found->second.front()[0]);
+     });
+    if(result.pipeline){
+     plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
+     plan.bindings.push_back(result.descriptor);
+    }
    };
    for(size_t i=0;i<selected.draws.size();i++){
     const auto& issued=selected.draws[i];
@@ -4058,6 +4174,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     }else{bindings=resolveBindings(issued.bindings,*replay,custom,reason);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
     if(variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
+    if(issued.shaderStack.empty()){applyRegex(*bindings,issued.shaderRegex);}
     auto& passes=i<selected.preDraws?execution.before:execution.after;
     passes.emplace_back(*replay,std::move(*bindings));
    }
@@ -4065,6 +4182,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     const bool custom=independent(selected.bindings);
     auto caller=resolveBindings(selected.bindings,draw,custom,reason);
     if(!caller){if(strict||custom){reject("原版绘制");}return;}
+    applyRegex(*caller,selected.shaderRegex);
     static_cast<TextureDraw&>(execution)=std::move(*caller);
    }else if(!original&&!program.loading){return;}
    if(logic.engine.persistDirty){
@@ -4091,10 +4209,10 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
  });
  return planned;
 }
-void bindTextureDraw(VkCommandBuffer command,const TextureDraw& plan,bool mod,uint32_t first=0){
+void bindTextureDraw(VkCommandBuffer command,const TextureDraw& plan,bool mod,uint32_t first=0,bool extra=true){
  auto bind=tintCmdBindDescriptorSets.load();
  for(const auto& set:plan.bindings){
-  if(set.index>=first&&(mod||set.original)){
+  if(set.index>=first&&(extra||!set.extraLayout)&&(mod||set.original)){
    bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,set.extraLayout?set.extraLayout:plan.layout,
         set.index,1,mod?&set.replacement:&set.original,0,nullptr);
   }
@@ -4164,13 +4282,15 @@ bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  return planned&&executeTextureDraw(command,draw,*planned);
 }
 struct TintDraw {
+ struct Pass {ms::Submesh range;VkDescriptorSet material;RegexDraw shader;};
  VkPipelineLayout layout{};VkDescriptorSet original{},replacement{};
+ VkPipeline originalPipeline{};
  unsigned bindings=0;std::array<VkBuffer,maxSkinVertexBindings> oldVertex{},newVertex{};
  std::array<VkDeviceSize,maxSkinVertexBindings> oldOffsets{};
  VkBuffer oldIndex{},newIndex{};VkDeviceSize oldIndexOffset=0;VkIndexType oldIndexType=VK_INDEX_TYPE_UINT16,newIndexType=VK_INDEX_TYPE_UINT16;
  VkDeviceSize oldIndexSize=VK_WHOLE_SIZE;BindIndexRange oldIndexRange=nullptr;
  ms::Submesh slot{};bool skip=false,overlayUsed=false;unsigned textures=0;
- std::vector<std::pair<ms::Submesh,VkDescriptorSet>> draws;
+ std::vector<Pass> draws;
  std::optional<size_t> originalAfter;
 };
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
@@ -4180,7 +4300,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(!match.pass)return {};
  const auto hash=hit.iniHash?hit.iniHash:match.alias;
  if(!hash)return {};
- auto& logic=device.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile).first->second;
+ auto& logic=device.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile,profile.effectLibraries).first->second;
  syncSkinLogic(logic,profile,hit.profile);
  auto& driver=logic.driver;
  const auto in=gpuHandle(command);
@@ -4208,7 +4328,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   driver.useRelated(pass.name,cached->second);
   break;
  }
- migoto::DrawInfo draw;draw.live=true;draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
+ migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
   // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
@@ -4260,7 +4380,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
   if(!shared&&!materials)return;
   const auto image=materials?d.images.find(materials->images[0].imageView):d.images.end();
   auto* view=image==d.images.end()?nullptr:&image->second;
-  TintDraw plan;plan.layout=state.layout;plan.original=state.set;
+  TintDraw plan;plan.layout=state.layout;plan.original=state.set;plan.originalPipeline=state.pipeline;
   if(overlay&&overlay->original!=plan.original){overlay=nullptr;}
   const auto originalMaterial=overlay?overlay->replacement:plan.original;
   auto material=[&](TintViews views){
@@ -4451,12 +4571,20 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       if(set){plan.textures|=textures;}else{miss(SkinMiss::Material);if(live)return;}
      }
      if(!set&&overlay){plan.overlayUsed=true;}
-     plan.draws.emplace_back(row.range,set?set:originalMaterial);
+     RegexDraw shader;
+     if(rowIndex<selection.effects.size()&&selection.effects[rowIndex]){
+      shader=planShaderRegex(i->second.first,d,state,selection.effects[rowIndex],T().skinMods[shared.profile],
+       [&](unsigned slot,const std::string& ref)->std::optional<unsigned>{
+        const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(row.flippedUv?":flip":""));
+        return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
+       },row.flippedUv);
+     }
+     plan.draws.push_back({row.range,set?set:originalMaterial,shader});
     }
     if(waitingImages){miss(SkinMiss::Resources);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
     if(plan.draws.empty())return;
-    plan.replacement=plan.draws.front().second;finish();return;
+    plan.replacement=plan.draws.front().material;finish();return;
    }
    plan.slot=profile.mesh->slots[shared.slot];if(!plan.slot.count){plan.skip=true;result=std::move(plan);return;}
    const auto tex=profile.images[shared.slot],binding=bindings[0];
@@ -4549,7 +4677,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   const bool active=shared?T().skinActive(shared.profile):T().tintOn.load(std::memory_order_relaxed);
   if(active&&plan.skip){T().sharedDraws.fetch_add(1,std::memory_order_relaxed);T().profileDraws[shared.profile].fetch_add(1,std::memory_order_relaxed);return;}
   if(active&&(plan.replacement||(shared&&plan.bindings&&(plan.slot.count||!plan.draws.empty())))){
-   if(texture){bindTextureDraw(command,*texture,true,1);}
+   if(texture){bindTextureDraw(command,*texture,true,1,false);}
    auto bind=tintCmdBindDescriptorSets.load();auto current=plan.original;
    auto bindMaterial=[&](VkDescriptorSet set){
     if(set&&set!=current){bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.layout,0,1,&set,0,nullptr);current=set;}
@@ -4581,7 +4709,14 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
      for(size_t i=0;i<plan.draws.size();i++){
       if(plan.originalAfter==i){original();}
       const auto& pass=plan.draws[i];
-      bindGeometry(true);bindMaterial(pass.second);draw(c,pass.first.count,instances,pass.first.start,0,firstInstance);
+      bindGeometry(true);bindMaterial(pass.material);
+      if(pass.shader.pipeline){
+       const auto& descriptor=pass.shader.descriptor;
+       tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pass.shader.pipeline);
+       bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,descriptor.extraLayout,descriptor.index,1,&descriptor.replacement,0,nullptr);
+      }
+      draw(c,pass.range.count,instances,pass.range.start,0,firstInstance);
+      if(pass.shader.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
      }
      if(plan.originalAfter==plan.draws.size()){original();}
     }
@@ -4854,6 +4989,29 @@ const LibraryPacks& loadIniLibraries(const std::string& shared,const std::string
  }
  return cached.second;
 }
+// Keep the upstream parameter commands. The T/Transparency entry points set parameters for
+// the opaque draw here; the D3D render-target program is not included.
+std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPacks& libraries){
+ migoto::IniSet ini;
+ for(const auto& pack:libraries)for(const auto& file:pack.files){
+  if(file.ns=="texfx"){ini.add(file.ini);}
+ }
+ if(!ini.find("ShaderRegex\\TexFx\\DiffuseTransparency")||
+    !ini.find("ShaderRegex\\TexFx\\OutlineTransparency"))return {};
+ std::string source="namespace = TexFx\n[Constants]\n";
+ if(const auto* constants=ini.find("Constants")){
+  for(const auto& line:constants->lines){if(migoto::lower(line.ns)=="texfx"){source+=line.raw+'\n';}}
+ }
+ for(const auto* name:{"SetFlags","SetIV","SetInstanceValues","ClearIV","ClearInstanceValues"}){
+  const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name);
+  if(!section)return {};
+  source+="[CommandList"+std::string(name)+"]\n";
+  for(const auto& line:section->lines){source+=line.raw+'\n';}
+ }
+ source+="[CommandListT]\nrun = CommandListSetIV\n[CommandListTransparency]\nrun = CommandListSetIV\n";
+ return std::make_shared<const std::vector<migoto::IniFile>>(
+  std::vector<migoto::IniFile>{{"GIBox\\TexFxEffects.ini",std::move(source),true}});
+}
 struct TextureImport {
  TextureProgram program;
  std::vector<std::string> skipped;
@@ -4968,13 +5126,21 @@ struct TextureImport {
     for(const auto& ns:available){if(referencesLibrary(source.text,ns)){needed.insert(ns);}}
    };
    for(const auto& source:original.files){findDependencies(source);}
+   const bool effectSlots=std::any_of(original.files.begin(),original.files.end(),[](const auto& f){
+    const auto code=migoto::lower(f.text);
+    return code.find("ps-t69")!=code.npos||code.find("ps-t70")!=code.npos;
+   });
+   const auto effects=effectSlots?texFxEffects(libraries):nullptr;
+   if(effects){needed.erase("texfx");original.shaderRegex=true;}
    size_t previous=0;
    while(previous!=needed.size()){
     previous=needed.size();
     for(const auto& pack:libraries){
      for(const auto& source:pack.files){if(needed.count(source.ns)){findDependencies(source.ini);}}
     }
+    if(effects){needed.erase("texfx");}
    }
+   if(effects){original.files.insert(original.files.end(),effects->begin(),effects->end());}
    migoto::IniSet included;
    if(!needed.empty()){for(const auto& file:original.files){included.add(file);}}
    for(const auto& pack:libraries){
@@ -5099,7 +5265,6 @@ struct TextureImport {
     skipped.push_back("公共组件 "+std::to_string(unmappedShaderOverrides)+" 条 ShaderOverride 缺少经验证的 Vulkan Shader hash");
    }
    auto compiled=readGraphicsStages(file->dir,doc,skipped);
-   static std::atomic<uint64_t> shaderVersions{0};
    for(const auto& [name,section]:verifier.ini.sections){
     if(!migoto::customShaderSection(name))continue;
     const auto path=componentPaths.find(section.path);
@@ -5109,7 +5274,7 @@ struct TextureImport {
      if(cached!=provider->definitions.end()){original.customShaders.emplace(name,cached->second);continue;}
     }
     auto shader=std::make_shared<customShader::Shader>();
-    shader->version=++shaderVersions;
+    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
     try{
      shader->state=customShader::parseState(section);
      for(const auto& line:section.lines){
@@ -5549,6 +5714,18 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
  const auto file=std::make_shared<SkinImageFile>(SkinImageFile{dir,model.generation,model.blobSize});
  const auto logic=!animationImages&&!model.logic.files.empty()&&model.logic.unsupported.empty()&&model.logic.assignments.size()==model.logic.choices.size()
      ?std::make_shared<const LogicSpec>(model.logic):nullptr;
+ std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
+ std::map<std::string,unsigned> effectImages;
+ if(logic&&!model.shaderTextures.empty()){
+  const auto shared=std::filesystem::path(dir).parent_path().parent_path().string();
+  effectLibraries=texFxEffects(loadIniLibraries(shared,libraryStamp(shared)));
+  if(effectLibraries)for(const auto& [name,ref]:model.shaderTextures){
+   const bool linear=ref.linear(name.rfind("69:",0)==0);
+   auto entry=images.try_emplace(std::make_pair(ref.off,linear),unsigned(catalog.images.size()+pendingImages.size()));
+   effectImages.emplace(name,entry.first->second);
+   if(entry.second){pendingImages.push_back({file,ref,linear});}
+  }
+ }
  size_t bytes=0;
  for(size_t i=0;i<model.parts.size();i++){
   const auto& part=model.parts[i];const auto& explicitRules=summary.parts[i].sourceDraws;const auto& source=explicitRules.empty()?legacy:explicitRules;
@@ -5568,6 +5745,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    for(const auto& rule:source){skin.logicPasses[rule.slot]=findSkinLogicPass(*logic,rule);}
    if(std::any_of(skin.logicPasses.begin(),skin.logicPasses.end(),[](const auto& pass){return pass.pass!=nullptr;})){
     skin.logic=logic;skin.persistFile=persistFile;
+    skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }
   require(!model.logic.driven||skin.logic,"实时 INI 款式缺少可确认的 Vulkan 绘制入口");
@@ -5590,7 +5768,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     slotsForDraw[role]=entry.first->second;if(!entry.second)continue;
     pendingImages.push_back({file,ref,isLinear});
    }
-   skin.iniDraws[size_t(slot)].push_back({draw.sub,draw.when,slotsForDraw});
+   skin.iniDraws[size_t(slot)].push_back({draw.sub,draw.when,slotsForDraw,skin.rigid||material.mainRef.present()});
   }
   if(skin.logic){
    for(size_t slot=0;slot<skin.logicPasses.size();slot++){indexLogicRows(skin.logicPasses[slot],*skin.logic,skin.iniDraws[slot]);}
@@ -5816,6 +5994,10 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
      catch(const std::exception& e){notes.push_back(name+"：读取 INI 持久变量失败，"+e.what());}
      notes.push_back(name+"：已登记 Vulkan 实时 INI，使用实验开关“逻辑核心驱动”");
     }
+    if(!m->shaderTextures.empty()){
+     const bool active=std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.effectLibraries);});
+     notes.push_back(name+(active?"：已登记 ShaderRegex 贴图和 TexFx 参数":"：ShaderRegex 缺少可用的实时 INI 或 TexFx 公共组件"));
+    }
     continue;
    }
    if(m->logic.driven){notes.push_back(name+"：实时 INI 款式缺少 Vulkan 绘制记录，保留游戏原模");continue;}
@@ -5957,6 +6139,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
  }
  for(auto skin:pkg.skins){
   for(auto& image:skin.images){rebaseImage(image);}
+  for(auto& image:skin.effectImages){rebaseImage(image.second);}
   for(auto& draw:skin.iniDraws)for(auto& row:draw)for(auto& image:row.images){rebaseImage(image);}
   dst.skins.push_back(std::move(skin));
  }

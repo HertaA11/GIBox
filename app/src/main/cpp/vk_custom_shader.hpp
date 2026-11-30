@@ -1,6 +1,7 @@
 #pragma once
 #include "model.hpp"
 #include "migoto/engine.hpp"
+#include "vk_shader_regex.hpp"
 #include <vulkan/vulkan_core.h>
 #include <spirv_reflect.h>
 #include <array>
@@ -174,6 +175,7 @@ struct Shader {
  StagePtr vertex,fragment;
  State state;
  std::string reason;
+ unsigned regexEffect=0;
 };
 using ShaderPtr=std::shared_ptr<const Shader>;
 inline bool boolValue(const std::string& value){
@@ -490,6 +492,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
+  unsigned regexEffect=0;
   auto raster=game.raster;
   auto assembly=game.assembly;
   auto depth=game.depth;
@@ -521,6 +524,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
+   if(shader->regexEffect){regexEffect=shader->regexEffect;}
    const auto& s=shader->state;
    if(s.topology){
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
@@ -624,6 +628,17 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   std::map<unsigned,ExtraBinding> extra;
   const unsigned appendSet=game.layout?unsigned(game.layout->sets.size()):UINT32_MAX;
+  Stage patched;
+  if(regexEffect){
+   require(!fragment&&appendSet<8&&game.attachments.color.size()==3&&
+           (game.attachments.color[1]==VK_FORMAT_R8G8B8A8_SRGB||
+            game.attachments.color[1]==VK_FORMAT_B8G8R8A8_SRGB),"ShaderRegex 附件或片元阶段不兼容");
+   const auto& source=game.stages[1];
+   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet);
+   require(!patched.code.empty(),"ShaderRegex 未找到已验证的原生辉光或描边数据流");
+   patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
+   fragment=&patched;
+  }
   if(vertex||fragment){
    const auto& oldVS=game.stages[0].bindings();
    const auto& oldPS=game.stages[1].bindings();
@@ -687,8 +702,9 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();
    require(api.createModule(device,&info,nullptr,&modules.handles[i])==VK_SUCCESS,"Vulkan 拒绝 ShaderModule");
-   stages[i]=original.state;stages[i].module=modules.handles[i];stages[i].pName=replacement?"main":original.entry.c_str();
-   if(!replacement&&!original.entries.empty()){
+   const bool inherited=!replacement||replacement==&patched;
+   stages[i]=original.state;stages[i].module=modules.handles[i];stages[i].pName=inherited?original.entry.c_str():"main";
+   if(inherited&&!original.entries.empty()){
     specialization[i]={uint32_t(original.entries.size()),original.entries.data(),original.specialization.size(),original.specialization.data()};
     stages[i].pSpecializationInfo=&specialization[i];
    }

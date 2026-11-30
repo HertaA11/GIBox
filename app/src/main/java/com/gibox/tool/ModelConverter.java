@@ -806,7 +806,9 @@ public final class ModelConverter {
         // Explicit NNFix above has priority, including on this IB. Unknown hashes keep the existing role resolver.
         if("8b268d05".equals(d.hash)&&!unbound(d.bindings.get("ps-t0"))&&!unbound(d.bindings.get("ps-t1"))&&!unbound(d.bindings.get("ps-t2")))
             return new Resource[]{resource(rs,d.bindings.get("ps-t1")),resource(rs,d.bindings.get("ps-t2")),resource(rs,d.bindings.get("ps-t0"))};
-        for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){Resource r=resource(rs,binding.getValue());String file=lower(r.file.getName());
+        for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){
+            if(binding.getKey().equals("ps-t69")||binding.getKey().equals("ps-t70"))continue;
+            Resource r=resource(rs,binding.getValue());String file=lower(r.file.getName());
             // Resource names often keep the semantic role when the file is called Skin.dds or has a typo (Ayaka's
             // ResourceAyakaHeadDiffuse.hair_type_2.black points at HairDifuse_Type_2_black.dds). Preserve file hints first.
             String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(binding.getValue());
@@ -1028,13 +1030,29 @@ public final class ModelConverter {
         return materials;
     }
     /** Parts and textures share one blob. Source buffers/remaps are not needed during texture decoding. */
-    private static Map<String,Object> emit(File out,Build b,int combos,TextureDecoder decode)throws Exception {
+    private static Map<String,Object> emit(File out,Build b,int combos,TextureDecoder decode,
+                                            Map<String,Resource> shaderAssets,StringBuilder log)throws Exception {
         b.cache.clear();for(Group g:b.groups.values()){g.compact.clear();g.ranges.clear();}
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
             List<Object> parts=emitParts(b,blob);b.groups.clear();
-            List<Object> materials=emitMaterials(b,decode,blob);blob.out.flush();
-            return Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
+            List<Object> materials=emitMaterials(b,decode,blob);
+            Map<String,Object> shaderTextures=new LinkedHashMap<>();
+            Map<String,Map<String,Object>> known=new HashMap<>();
+            boolean flipped=b.materials.values().stream().anyMatch(m->m.flipRows);
+            boolean unflipped=b.materials.values().stream().anyMatch(m->!m.flipRows);
+            for(Map.Entry<String,Resource> asset:shaderAssets.entrySet()){
+                boolean mask=asset.getKey().startsWith("69:");
+                try{
+                    int use=mask?GpuTextures.EXACT:GpuTextures.COLOR;
+                    if(unflipped)shaderTextures.put(asset.getKey(),texture(asset.getValue(),false,mask,use,decode,blob,known));
+                    if(flipped)shaderTextures.put(asset.getKey()+":flip",texture(asset.getValue(),true,mask,use,decode,blob,known));
+                }catch(Exception ex){log.append("ShaderRegex 贴图 ").append(asset.getKey()).append("：").append(ex.getMessage()).append('\n');}
+            }
+            blob.out.flush();
+            Map<String,Object> data=Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
                            "gpuTextureVersion",GpuTextures.MODEL_VERSION);
+            if(!shaderTextures.isEmpty())data.put("shaderTextures",shaderTextures);
+            return data;
         }
     }
     /** A JSON request in, a JSON reply out (logic_import.hpp). */
@@ -1154,6 +1172,63 @@ public final class ModelConverter {
                     int e=l.indexOf(']');String n=(e<0?l.substring(1):l.substring(1,e)).trim();boolean res=lower(n).startsWith("resource")&&n.length()>8;name=res?n:null;kv=res?new LinkedHashMap<>():null;continue;}
                 if(kv!=null){String[] a=kv(l);if(a!=null&&!kv.containsKey(a[0]))kv.put(a[0],a[1].trim());}}}
         return out;}
+    private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log)throws Exception{
+        if(ini.sections.values().stream().noneMatch(s->s.lines.stream().anyMatch(l->{
+            String[] a=kv(l);return a!=null&&a[0].matches("(?:pre\\s+|post\\s+)?ps-t(69|70)");
+        })))return Collections.emptyMap();
+        List<File> files=new ArrayList<>();
+        List<String> texts=new ArrayList<>(),namespaces=new ArrayList<>();
+        for(File raw:logicSet(ini,root)){
+            File placed=placed(ini,root,raw);
+            String body=ModConfig.source(raw);
+            files.add(placed);texts.add(body);namespaces.add(lower(logicNamespace(root,placed,body)));
+        }
+        Map<String,String> resources=logicResources(root,files,namespaces,texts);
+        Map<String,Set<String>> aliases=new LinkedHashMap<>();
+        Map<String,Set<String>> requested=new LinkedHashMap<>();
+        requested.put("69",new LinkedHashSet<>());requested.put("70",new LinkedHashSet<>());
+        for(int i=0;i<texts.size();i++)for(String raw:texts.get(i).split("\\R")){
+            String[] a=kv(clean(raw));
+            if(a==null)continue;
+            String key=a[0].replaceFirst("^(?:pre|post)\\s+","");
+            String value=effectResource(lower(a[1]),namespaces.get(i),resources);
+            if(value==null)continue;
+            if(key.equals("ps-t69")||key.equals("ps-t70"))requested.get(key.substring(4)).add(value);
+            else if(key.startsWith("resource")){
+                String alias=effectResource(key,namespaces.get(i),resources);
+                if(alias!=null)aliases.computeIfAbsent(alias,k->new LinkedHashSet<>()).add(value);
+            }
+        }
+        Map<String,Resource> result=new LinkedHashMap<>();
+        for(Map.Entry<String,Set<String>> slot:requested.entrySet()){
+            List<String> pending=new ArrayList<>(slot.getValue());
+            for(int i=0;i<pending.size()&&result.size()<64;i++){
+                String resource=pending.get(i);
+                for(String source:aliases.getOrDefault(resource,Collections.emptySet())){
+                    if(slot.getValue().add(source))pending.add(source);
+                }
+                String id=resources.get(resource);
+                if(id==null||!id.startsWith("file:"))continue;
+                String path=id.substring(5).replaceFirst(",(?:type|stride|format|width|height|depth|mips|array|byte_width)=.*$","");
+                if(!path.endsWith(".dds")&&!path.endsWith(".png"))continue;
+                try{
+                    File file=inside(root,path);
+                    if(!file.isFile())continue;
+                    Resource asset=new Resource(file,0,"");
+                    if(slot.getKey().equals("69"))asset.colorSpace=DDS_COLOR_LINEAR;
+                    result.put(slot.getKey()+":"+resource,asset);
+                }catch(Exception ex){log.append("ShaderRegex 资源 ").append(path).append("：").append(ex.getMessage()).append('\n');}
+            }
+        }
+        return result;
+    }
+    private static String effectResource(String token,String namespace,Map<String,String> resources){
+        String name=token.replaceFirst("^(?:ref(?:erence)?\\s+)?(?:unless_null\\s+)?","");
+        if(!name.startsWith("resource"))return null;
+        if(resources.containsKey(name))return name;
+        String local="resource\\"+namespace+"\\"+name.substring(8);
+        return resources.containsKey(local)?local:null;
+    }
     private static String logicIdentity(File root,String base,File ini,Map<String,String> kv,String key){String id;String file=kv.get("filename");
         if(file!=null){try{String rel=ini.getParentFile().getCanonicalPath().substring(base.length());rel=(rel.startsWith(File.separator)?rel.substring(1)+"/":rel.isEmpty()?"":rel+"/")+file.replace('\\','/').replace("\"","").trim();
                 File r=inside(root,rel);id="file:"+lower(r.getCanonicalPath().substring(base.length()+1).replace('\\','/'));}
@@ -1551,7 +1626,8 @@ public final class ModelConverter {
             for(String note:ini.compatibility)log.append(note).append('\n');
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
             Resource face=faceTexture(ini,src,var.runs,log);List<Object> swaps=face==null?null:faceSwap(face,b);
-            Map<String,Object> data=emit(tmp,b,kept.size(),decoder);if(swaps!=null)data.put("textures",swaps);
+            Map<String,Resource> effectAssets=shaderAssets(ini,src,log);
+            Map<String,Object> data=emit(tmp,b,kept.size(),decoder,effectAssets,log);if(swaps!=null)data.put("textures",swaps);
             String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
             Map<String,Object> manifest=Json.of("format","gibox-model","version",2,"name",dest.getName(),"generation",generation,
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
@@ -1565,7 +1641,7 @@ public final class ModelConverter {
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
                 log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换；打开实验开关“逻辑核心驱动”时，进游戏由逻辑核心按真实时间和 App 里的按键选择款式；关闭时按款式表手动切换。原因：").append(driven).append('\n');}
-            if(!shown.isEmpty()||(o.indexedVulkan&&b.groups.values().stream().anyMatch(g->!g.sourceDraws.isEmpty()))){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            if(!shown.isEmpty()||!effectAssets.isEmpty()){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
             if(replaceWhen!=null){manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质；此模型需要支持格式 3 的 GIBox\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

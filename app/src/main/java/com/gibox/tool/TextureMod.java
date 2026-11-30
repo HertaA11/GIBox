@@ -119,11 +119,13 @@ final class TextureMod {
             File dir = new File(tmp, "textures"); check(dir.mkdirs(), "无法创建贴图目录");
             List<Object> textures = new ArrayList<>(); Set<String> decoded = new HashSet<>(); long bytes = 0; int n = 0;
             Map<String,Boolean> linearRoles=new HashMap<>();
+            Set<String> effectMasks=new HashSet<>();
             Map<String,Integer> uses=new HashMap<>();
             for(Object raw:(List<?>)doc.get("rules"))for(Object binding:(List<?>)((Map<?,?>)raw).get("textures")){
                 Map<?,?> b=(Map<?,?>)binding;
                 if(b.get("resource") instanceof String){
                     String role=String.valueOf(b.get("role")),resource=(String)b.get("resource");
+                    if("ps-t69".equals(b.get("slot")))effectMasks.add(resource);
                     boolean linear=role.equals("lightmap")||role.equals("normal")||role.equals("mask");
                     linearRoles.merge(resource,linear,(a,c)->a&&c);
                     int use=GpuTextures.use(role);
@@ -140,8 +142,9 @@ final class TextureMod {
                     String ext = f.getName().toLowerCase(Locale.ROOT);
                     check(ext.endsWith(".dds") || ext.endsWith(".png"), "只支持 DDS / PNG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
                     byte[] source=Files.readAllBytes(f.toPath());
-                    boolean dds=ext.endsWith(".dds"),linear=Boolean.TRUE.equals(linearRoles.get(name));
-                    byte[] out=dds?decoder.decodeModel(source,linear,0):decoder.decode(source);
+                    boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
+                    int explicitColor=effectMasks.contains(name)?1:0;
+                    byte[] out=dds?decoder.decodeModel(source,linear,explicitColor):decoder.decode(source);
                     check(out.length >= 8, "贴图解码返回值无效");
                     ByteBuffer h = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN); int w = h.getInt(0), y = h.getInt(4);
                     check(w>0&&y>0&&w<=8192&&y<=8192,"贴图解码尺寸无效");
@@ -182,8 +185,8 @@ final class TextureMod {
                         row.put("blocks",Json.of("file",compressed,"width",bw,"height",bh,"mips",bm,"colorSpace",bc,"format",format));
                         bytes+=blocks.length-20;
                     }
-                    int use=uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
-                    GpuTextures.write(tmp,"t-"+(n-1),row,decoder,source,dds?null:out,linear,0,use,false,false,0,false);
+                    int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
+                    GpuTextures.write(tmp,"t-"+(n-1),row,decoder,source,dds?null:out,linear,explicitColor,use,false,false,0,false);
                     textures.add(row);decoded.add(name);
                     log.append("贴图 ").append(name).append("：").append(sw).append("x").append(sh).append(sw != w ? " 缩到 " + w + "x" + y : "").append("（RGBA，").append(pixels.length >> 10).append(" KiB）\n");
                 } catch (Exception e) { log.append("贴图 ").append(name).append(" 无法读取：").append(e.getMessage()).append("，跳过引用它的规则\n"); }

@@ -123,6 +123,37 @@ static void customShaders(){
  CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
  CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
 }
+static void shaderRegexSnapshots(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceMask]
+filename = mask.dds
+[ResourceOutline]
+filename = outline.dds
+[TextureOverrideEffect]
+hash = 11
+handling = skip
+ps-t69 = ResourceMask
+z69 = 0.25
+draw = 3, 0
+ps-t69 = null
+ps-t70 = ResourceOutline
+z69 = 0.75
+draw = 3, 0
+post x69 = 1
+)ini"}},true);
+ e.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});draw.live=true;draw.shaderRegex=true;
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.draws.size()==2);
+ if(result.draws.size()!=2)return;
+ CHECK(result.draws[0].shaderRegex.textures[0]==Ref::mod("resourcemask"));
+ CHECK_EQ(result.draws[0].shaderRegex.params[2],0.25f);
+ CHECK(result.draws[1].shaderRegex.textures[0].kind==Ref::None);
+ CHECK(result.draws[1].shaderRegex.textures[1]==Ref::mod("resourceoutline"));
+ CHECK_EQ(result.draws[1].shaderRegex.params[2],0.75f);
+ CHECK(!e.draw(draw).draws[0].shaderRegex);
+}
 static void publicComponents(){
  const std::vector<IniFile> files{
   {"","[TextureOverrideGood]\nhash = 11\nrun = CommandList\\Public\\First\n"
@@ -357,7 +388,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "
