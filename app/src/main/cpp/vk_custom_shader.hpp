@@ -448,6 +448,7 @@ struct Variant {
  VkDescriptorSetLayout setLayout{};
  unsigned set=0;
  std::vector<ExtraBinding> extra{};
+ unsigned regexChannels=0;
 };
 inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
  if(variant.handle){api.destroyPipeline(device,variant.handle,nullptr);}
@@ -629,13 +630,14 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   std::map<unsigned,ExtraBinding> extra;
   const unsigned appendSet=game.layout?unsigned(game.layout->sets.size()):UINT32_MAX;
   Stage patched;
+  unsigned regexChannels=0;
   if(regexEffect){
    require(!fragment&&appendSet<8&&game.attachments.color.size()==3&&
            (game.attachments.color[1]==VK_FORMAT_R8G8B8A8_SRGB||
             game.attachments.color[1]==VK_FORMAT_B8G8R8A8_SRGB),"ShaderRegex 附件或片元阶段不兼容");
    const auto& source=game.stages[1];
-   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet);
-   require(!patched.code.empty(),"ShaderRegex 未找到已验证的原生辉光或描边数据流");
+   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels);
+   require(!patched.code.empty(),"ShaderRegex 未找到已验证的原生自发光、辉光或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }
@@ -731,6 +733,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   if(status==VK_SUCCESS&&result){
    auto ready=std::exchange(added.setup,Variant{});
    ready.handle=result;
+   ready.regexChannels=regexChannels;
    return ready;
   }
   if(result){api.destroyPipeline(device,result,nullptr);}

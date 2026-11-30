@@ -3399,13 +3399,14 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
   if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
-   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 辉光：")+reason);
+   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 自发光／辉光：")+reason);
   }
  };
+ const unsigned activeChannels=(input.params[1]!=0?emissiveChannel:0)|(input.params[2]!=0?bloomChannel:0);
  for(const unsigned effect:{unsigned(Outline),unsigned(Bloom)}){
   const unsigned slot=effect==Outline?1:0;
   const auto& ref=input.textures[slot];
-  if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&input.params[2]==0))continue;
+  if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&!activeChannels))continue;
   const auto id=image(slot,ref.resource);
   const auto view=id?skinImage(dev.upload,*id):VkImageView{};
   ShaderPipelines::Cached* shader=nullptr;
@@ -3413,6 +3414,8 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const auto pipeline=queueShaderPipeline(dev,bind.pipeline,{regexShader(effect==Outline&&flippedUv?unsigned(OutlineFlipped):effect)},reason,shader);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
+  const auto channels=variant.regexChannels&activeChannels;
+  if(effect==Bloom&&!channels){note(effect,"当前着色器的自发光数据流未识别");continue;}
   if(bind.graphicsSetsUsed>variant.set){note(effect,"独立描述符槽与原版绑定冲突");continue;}
   if(!id||!view){note(effect,id?"效果贴图正在上传":"转换包没有效果贴图 "+ref.resource);continue;}
   const auto sampler=[&]() -> VkSampler {
@@ -3447,7 +3450,14 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const auto set=extraShaderSet(device,dev,*shader,values,bind);
   if(!set){note(effect,"独立描述符暂不可用");continue;}
   bind.pinPipeline(pipeline);
-  note(effect,"已准备可绘制的兼容管线");
+  const char* readyMessage="已准备可绘制的兼容管线";
+  if(effect==Bloom){
+   if(channels==(emissiveChannel|bloomChannel)){readyMessage="绿通道自发光和蓝通道辉光管线就绪";}
+   else if(channels&emissiveChannel){readyMessage="绿通道自发光管线就绪";}
+   else if(activeChannels&emissiveChannel){readyMessage="蓝通道辉光管线就绪，未识别绿通道自发光";}
+   else{readyMessage="蓝通道辉光管线就绪";}
+  }
+  note(effect,readyMessage);
   return {pipeline,{variant.set,{},set,{},{},{},variant.layout}};
  }
  return {};

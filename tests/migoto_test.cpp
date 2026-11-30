@@ -134,10 +134,12 @@ filename = outline.dds
 hash = 11
 handling = skip
 ps-t69 = ResourceMask
-z69 = 0.25
+y69 = 0.25
+z69 = 0
 draw = 3, 0
 ps-t69 = null
 ps-t70 = ResourceOutline
+y69 = 0
 z69 = 0.75
 draw = 3, 0
 post x69 = 1
@@ -148,9 +150,11 @@ post x69 = 1
  CHECK(!result.unsupported&&result.skip&&result.draws.size()==2);
  if(result.draws.size()!=2)return;
  CHECK(result.draws[0].shaderRegex.textures[0]==Ref::mod("resourcemask"));
- CHECK_EQ(result.draws[0].shaderRegex.params[2],0.25f);
+ CHECK_EQ(result.draws[0].shaderRegex.params[1],0.25f);
+ CHECK_EQ(result.draws[0].shaderRegex.params[2],0.0f);
  CHECK(result.draws[1].shaderRegex.textures[0].kind==Ref::None);
  CHECK(result.draws[1].shaderRegex.textures[1]==Ref::mod("resourceoutline"));
+ CHECK_EQ(result.draws[1].shaderRegex.params[1],0.0f);
  CHECK_EQ(result.draws[1].shaderRegex.params[2],0.75f);
  CHECK(!e.draw(draw).draws[0].shaderRegex);
 }
