@@ -1,7 +1,34 @@
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
 // AGP 9 compiles Kotlin itself (built-in Kotlin); only the Compose compiler plugin is applied.
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+abstract class PackageGimiLibraries @Inject constructor(private val processes: ExecOperations) : DefaultTask() {
+    @get:InputFile abstract val script: RegularFileProperty
+    @get:InputDirectory abstract val upstream: DirectoryProperty
+    @get:Input abstract val glslang: Property<String>
+    @get:Input abstract val spirvVal: Property<String>
+    @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction fun pack() {
+        processes.exec {
+            commandLine("python3", script.get().asFile.absolutePath, "--output", outputDirectory.get().asFile.absolutePath)
+            environment("GIBOX_GLSLANG", glslang.get())
+            environment("GIBOX_SPIRV_VAL", spirvVal.get())
+        }
+    }
+}
+
+val packageGimiLibraries = tasks.register<PackageGimiLibraries>("packageGimiLibraries") {
+    script.set(rootProject.layout.projectDirectory.file("tools/package_gimi_libraries.py"))
+    upstream.set(rootProject.layout.projectDirectory.dir("third_party/gimi-libraries"))
+    glslang.set(providers.environmentVariable("GIBOX_GLSLANG").orElse(""))
+    spirvVal.set(providers.environmentVariable("GIBOX_SPIRV_VAL").orElse(""))
+    outputDirectory.set(layout.buildDirectory.dir("generated/gimiAssets"))
 }
 
 android {
@@ -68,6 +95,10 @@ android {
             matchingFallbacks += "release"
         }
     }
+}
+
+androidComponents.onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(packageGimiLibraries, PackageGimiLibraries::outputDirectory)
 }
 
 dependencies {

@@ -4763,17 +4763,18 @@ struct IniLibraries {
  Json manifest;
  std::vector<std::string> errors;
 };
+using LibraryPacks=std::array<IniLibraries,2>;
+constexpr std::array<const char*,2> libraryFolders{".vulkan-default-libraries",".vulkan-libraries"};
 std::string manifestStamp(const std::string& path){
  struct stat info{};
  if(stat(path.c_str(),&info)!=0)return {};
  return std::to_string(info.st_ino)+":"+std::to_string(info.st_size)+":"+
         std::to_string(info.st_mtim.tv_sec)+":"+std::to_string(info.st_mtim.tv_nsec);
 }
-IniLibraries readIniLibraries(const std::string& root,const std::string& stamp){
+IniLibraries readIniLibraries(const std::string& dir,const std::string& stamp){
  IniLibraries out;out.stamp=stamp;
  if(stamp.empty())return out;
  try{
-  const auto dir=root+"/.vulkan-libraries";
   const auto input=text(dir+"/texture.json");
   out.manifest=JsonParser(input).parse();
   require(juint(out.manifest,"gpuComponent",1,1)==1,"公共组件格式无效");
@@ -4817,12 +4818,20 @@ bool referencesLibrary(const std::string& ini,const std::string& ns){
  return false;
 }
 std::string libraryStamp(const std::string& shared){
- return manifestStamp(shared+"/.vulkan-libraries/texture.json");
+ const auto builtin=manifestStamp(shared+"/"+libraryFolders[0]+"/texture.json");
+ const auto external=manifestStamp(shared+"/"+libraryFolders[1]+"/texture.json");
+ return builtin.empty()&&external.empty()?"":builtin+"|"+external;
 }
-const IniLibraries& loadIniLibraries(const std::string& shared,const std::string& stamp){
- // Catalog preparation is serialized; shader reflection and file IO happen only for a new shared generation.
- static thread_local std::pair<std::string,IniLibraries> cached;
- if(cached.first!=shared||cached.second.stamp!=stamp){cached={shared,readIniLibraries(shared,stamp)};}
+const LibraryPacks& loadIniLibraries(const std::string& shared,const std::string& stamp){
+ // Catalog preparation is serialized; keep the unchanged pack and its reflection when the other one changes.
+ static thread_local std::pair<std::string,LibraryPacks> cached;
+ if(cached.first!=shared){cached={shared,LibraryPacks{}};}
+ const auto separator=stamp.find('|');
+ const std::array<std::string,2> versions{stamp.substr(0,separator),separator==stamp.npos?"":stamp.substr(separator+1)};
+ for(unsigned i=0;i<versions.size();i++){
+  auto& pack=cached.second[i];
+  if(pack.stamp!=versions[i]){pack=readIniLibraries(shared+"/"+libraryFolders[i],versions[i]);}
+ }
  return cached.second;
 }
 struct TextureImport {
@@ -4911,7 +4920,7 @@ struct TextureImport {
   route.total=uint32_t(end);
   return route;
  }
- void originalIni(const Json& doc,const texdiag::TextureMod& parsed,const IniLibraries& libraries){
+ void originalIni(const Json& doc,const texdiag::TextureMod& parsed,const LibraryPacks& libraries){
   if(doc.at("gpuIni").type==Json::Null)return;
   importRule("原始 INI",[&]{
    require(jstr(doc,"gpuIni",32)=="source.ini","INI 路径无效");
@@ -4932,23 +4941,52 @@ struct TextureImport {
      original.files.push_back({std::move(path),std::move(contents)});
     }
    }
-   std::set<std::string> needed,componentPaths;
+   std::set<std::string> needed,available;
+   std::map<std::string,const IniLibraries*> componentPaths;
+   for(const auto& pack:libraries){available.insert(pack.namespaces.begin(),pack.namespaces.end());}
    auto findDependencies=[&](const auto& source){
-    for(const auto& ns:libraries.namespaces){if(referencesLibrary(source.text,ns)){needed.insert(ns);}}
+    for(const auto& ns:available){if(referencesLibrary(source.text,ns)){needed.insert(ns);}}
    };
    for(const auto& source:original.files){findDependencies(source);}
    size_t previous=0;
    while(previous!=needed.size()){
     previous=needed.size();
-    for(const auto& source:libraries.files){if(needed.count(source.ns)){findDependencies(source.ini);}}
+    for(const auto& pack:libraries){
+     for(const auto& source:pack.files){if(needed.count(source.ns)){findDependencies(source.ini);}}
+    }
    }
-   for(const auto& source:libraries.files){
-    if(!needed.count(source.ns))continue;
-    if(std::any_of(original.files.begin(),original.files.end(),[&](const auto& existing){return existing.text==source.ini.text;}))continue;
-    componentPaths.insert(source.ini.path);
-    original.files.push_back(source.ini);
+   migoto::IniSet included;
+   if(!needed.empty()){for(const auto& file:original.files){included.add(file);}}
+   for(const auto& pack:libraries){
+    bool used=false;
+    for(const auto& source:pack.files){
+     if(!needed.count(source.ns))continue;
+     const auto duplicate=std::find_if(original.files.begin(),original.files.end(),[&](const auto& existing){
+      return existing.text==source.ini.text||migoto::lower(existing.path)==migoto::lower(source.ini.path);
+     });
+     if(duplicate!=original.files.end()){
+      if(&pack==&libraries.back()&&duplicate->text!=source.ini.text){
+       skipped.push_back(source.ini.path+"：扩展组件的路径与已加载的 INI 重复");
+      }
+      continue;
+     }
+     if(&pack==&libraries.back()){
+      migoto::IniSet external;external.add(source.ini);
+      const auto conflicts=std::any_of(external.sections.begin(),external.sections.end(),[&](const auto& section){
+       return !section.second.ns.empty()&&included.sections.count(section.first)!=0;
+      });
+      if(conflicts){
+       skipped.push_back(source.ini.path+"：扩展组件的段与已加载的 INI 重复");
+       continue;
+      }
+     }
+     componentPaths.emplace(source.ini.path,&pack);
+     original.files.push_back(source.ini);
+     included.add(source.ini);
+     used=true;
+    }
+    if(used){skipped.insert(skipped.end(),pack.errors.begin(),pack.errors.end());}
    }
-   if(!needed.empty()){skipped.insert(skipped.end(),libraries.errors.begin(),libraries.errors.end());}
    addGimiTextureApi(original.files);
    addBuiltInShaders(original.files);
    migoto::Engine verifier;verifier.load(original.files,true);
@@ -5044,10 +5082,11 @@ struct TextureImport {
    static std::atomic<uint64_t> shaderVersions{0};
    for(const auto& [name,section]:verifier.ini.sections){
     if(!migoto::customShaderSection(name))continue;
-    const bool fromLibrary=componentPaths.count(section.path)!=0;
-    if(fromLibrary){
-     const auto cached=libraries.definitions.find(name);
-     if(cached!=libraries.definitions.end()){original.customShaders.emplace(name,cached->second);continue;}
+    const auto path=componentPaths.find(section.path);
+    const auto* provider=path==componentPaths.end()?nullptr:path->second;
+    if(provider){
+     const auto cached=provider->definitions.find(name);
+     if(cached!=provider->definitions.end()){original.customShaders.emplace(name,cached->second);continue;}
     }
     auto shader=std::make_shared<customShader::Shader>();
     shader->version=++shaderVersions;
@@ -5056,15 +5095,15 @@ struct TextureImport {
      for(const auto& line:section.lines){
       const auto stage=migoto::lower(line.key);
       if(stage!="vs"&&stage!="ps")continue;
-      require(fromLibrary||doc.at("gpuShaderVersion").number==1,"转换包缺少离线 SPIR-V，请用新版重新转换这个 MOD");
-      const auto& assets=fromLibrary?libraries.shaders:compiled;
+      require(provider||doc.at("gpuShaderVersion").number==1,"转换包缺少离线 SPIR-V，请用新版重新转换这个 MOD");
+      const auto& assets=provider?provider->shaders:compiled;
       const auto module=assets.find({name,stage});
       require(module!=assets.end(),"缺少可用 SPIR-V（"+stage+"），见转换日志");
       auto& output=stage=="vs"?shader->vertex:shader->fragment;
       if(!output){output=module->second;}
      }
     }catch(const std::exception& ex){shader->reason=ex.what();}
-    if(fromLibrary){libraries.definitions.emplace(name,shader);}
+    if(provider){provider->definitions.emplace(name,shader);}
     original.customShaders.emplace(name,std::move(shader));
    }
    auto resource=[&](const std::string& name){
@@ -5092,11 +5131,12 @@ struct TextureImport {
     original.shaderSamplers.emplace(name,std::make_pair(mode=="point"?VK_FILTER_NEAREST:VK_FILTER_LINEAR,
       wrap=="clamp"?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:wrap=="wrap"?VK_SAMPLER_ADDRESS_MODE_REPEAT:VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT));
    }
-   auto owns=[&](const migoto::ResourceDef& definition,bool library){
-    return (componentPaths.count(definition.path)!=0)==library;
+   auto owns=[&](const migoto::ResourceDef& definition,const IniLibraries* provider){
+    const auto it=componentPaths.find(definition.path);
+    return provider?it!=componentPaths.end()&&it->second==provider:it==componentPaths.end();
    };
    auto addResources=[&](const Json& manifest,const texdiag::TextureMod& pack,
-                         const std::shared_ptr<const SkinImageFile>& storage,bool library){
+                         const std::shared_ptr<const SkinImageFile>& storage,const IniLibraries* provider){
    const auto& buffers=manifest.at("gpuBuffers");
    if(buffers.type==Json::Array&&buffers.array.size()<=128){
     uint64_t bytes=0;
@@ -5105,9 +5145,9 @@ struct TextureImport {
      const auto name=texdiag::str(row,"resource");
      importRule(name,[&]{
       const auto definition=resource(name);
-      if(library&&definition==verifier.resources.end())return;
+      if(provider&&definition==verifier.resources.end())return;
       require(definition!=verifier.resources.end(),"没有对应的 INI Resource");
-      if(!owns(definition->second,library))return;
+      if(!owns(definition->second,provider))return;
       const auto& fields=definition->second.values;
       auto value=[&](const char* key){
        const auto at=fields.find(key);
@@ -5139,16 +5179,16 @@ struct TextureImport {
       require(texdiag::str(row,"file")==filename&&size>0&&size<=16<<20&&
               (!geometry->stride||size%geometry->stride==0)&&bytes+uint64_t(size)<=32u<<20&&!original.buffers.count(definition->first),
               "独立缓冲区文件或字节数无效");
-      if(library){
-       const auto cached=libraries.buffers.find(filename);
-       if(cached!=libraries.buffers.end()){
+      if(provider){
+       const auto cached=provider->buffers.find(filename);
+       if(cached!=provider->buffers.end()){
         bytes+=size;original.buffers.emplace(definition->first,cached->second);return;
        }
       }
       geometry->bytes=read(storage->dir+"/"+filename,size_t(size));
       require(geometry->bytes.size()==uint64_t(size),"独立缓冲区数据不完整");
       geometry->buildIndexRanges();
-      if(library){libraries.buffers.emplace(filename,geometry);}
+      if(provider){provider->buffers.emplace(filename,geometry);}
       bytes+=size;
       original.buffers.emplace(definition->first,std::move(geometry));
      });
@@ -5156,7 +5196,7 @@ struct TextureImport {
    }
    for(const auto& asset:pack.textures){
     auto found=resource(asset.resource);
-    if(found==verifier.resources.end()||!owns(found->second,library))continue;
+    if(found==verifier.resources.end()||!owns(found->second,provider))continue;
     const bool linear=std::any_of(pack.doc.rules.begin(),pack.doc.rules.end(),[&](const auto& rule){
      return std::any_of(rule.textures.begin(),rule.textures.end(),[&](const auto& binding){
       return binding.resource==asset.resource&&(binding.role=="lightmap"||binding.role=="normal");
@@ -5165,8 +5205,12 @@ struct TextureImport {
     original.images.emplace(found->first,image(asset.file,asset.width,asset.height,linear,false,0,&asset,nullptr,storage));
    }
    };
-   addResources(doc,parsed,file,false);
-   if(!needed.empty()&&libraries.storage){addResources(libraries.manifest,libraries.parsed,libraries.storage,true);}
+   addResources(doc,parsed,file,nullptr);
+   for(const auto& pack:libraries){
+    if(std::any_of(componentPaths.begin(),componentPaths.end(),[&](const auto& entry){return entry.second==&pack;})){
+     addResources(pack.manifest,pack.parsed,pack.storage,&pack);
+    }
+   }
    require(!needed.empty()||!original.images.empty()||!original.buffers.empty()||!original.customShaders.empty(),"没有可用的 INI 资源文件");
    original.usesLibraries=!needed.empty();
    for(const auto& [dst,src]:verifier.copySources){
@@ -5211,7 +5255,7 @@ struct TextureImport {
    program.original=std::move(original);
   });
  }
- void textureOnly(const Json& doc,const pcdb::Db& pc,const pcdb::DeviceMap& android,const IniLibraries& libraries={}){
+ void textureOnly(const Json& doc,const pcdb::Db& pc,const pcdb::DeviceMap& android,const LibraryPacks& libraries={}){
   auto parsed=texdiag::parseMod(text(file->dir+"/texture.json"),file->dir);
   require(parsed.generation==file->generation,"读取时纯贴图包已变化");
   if(!pc.empty()){texdiag::annotate(parsed.doc,pc);}
@@ -5969,7 +6013,12 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
    try{
     const auto references=[&](const std::string& path){
      const auto source=text(path);
-     return std::any_of(libraries.namespaces.begin(),libraries.namespaces.end(),[&](const auto& ns){return referencesLibrary(source,ns);});
+     for(const auto& pack:libraries){
+      if(std::any_of(pack.namespaces.begin(),pack.namespaces.end(),[&](const auto& ns){return referencesLibrary(source,ns);})){
+       return true;
+      }
+     }
+     return false;
     };
     bool uses=references(manifest);
     for(unsigned n=1;!uses&&n<32;n++){

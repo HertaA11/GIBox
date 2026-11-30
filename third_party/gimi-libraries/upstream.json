@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "upstream": "https://github.com/SilentNightSound/GIMI-Package",
+  "commit": "5c5328968d189726660337d1a00cbef895bd8120",
+  "upstreamPath": "GIMI/Core/GIMI/Libraries",
+  "components": [
+    {
+      "name": "ORFix",
+      "version": "0.9.21",
+      "license": "GPL-3.0",
+      "licenseFile": "GIMI-LICENSE"
+    },
+    {
+      "name": "ORFixAPI",
+      "version": "5c5328968d189726660337d1a00cbef895bd8120",
+      "license": "GPL-3.0",
+      "licenseFile": "GIMI-LICENSE"
+    },
+    {
+      "name": "TexFx",
+      "version": "1.0661",
+      "license": "CC-BY-SA-4.0",
+      "licenseFile": "Libraries/TexFx/LICENSE"
+    }
+  ],
+  "entrypoints": [
+    "Libraries/ORFix.ini",
+    "Libraries/ORFixAPI.ini",
+    "Libraries/TexFx/DISABLED_Includes.ini"
+  ],
+  "files": {
+    "GIMI-LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "Libraries/ORFix.ini": "b0944df0e572ef597a70d9bd6ec77865c58ebc8623554e50cfb99f2d2c44868d",
+    "Libraries/ORFixAPI.ini": "2444b2b1dd71babac39999e32ee254e04dda553c1a4c8c73147e3fd0d2b14661",
+    "Libraries/TexFx/ChangeLog.md": "d28672ec910537cc1866857e06b5f76b5e2f2b6fa5fb5abb01aa90f505c0c3ac",
+    "Libraries/TexFx/Config.ini": "af6dcd18985d33e7d5ecc3b9cb53cc4ae1c8200010adb552d68f1e9f2fabe962",
+    "Libraries/TexFx/DISABLED_Includes.ini": "10bbd9ab7e3cd38da97f9f5cabe428b6f52b1d941f0430115dd0b139cdf46210",
+    "Libraries/TexFx/DISABLED_Keybindings.ini": "ceb7bade0d33b985676b38db6af8bd5e5d0075ed4cc489ad38b1f740b8a82a1a",
+    "Libraries/TexFx/LICENSE": "13c099a09db98d50282d7a154a5eec9c27c260f0b31360ce0c766c6b35c3c1bf",
+    "Libraries/TexFx/Main.ini": "6b8dba7b83e91ec7d2839525e04d206583c6518a4047bdf4faf2e2f49893f0b0",
+    "Libraries/TexFx/README.md": "93173298ff26085aa64912ddf56e265207c5d4790cca7235d013ae7d2e977e52",
+    "Libraries/TexFx/hic_sunt_dracones/DebugShaderOutput.hlsl": "88920e423ddef66372fdbf4deee03c310f9f348b80650cb51c41f871f6e97c99",
+    "Libraries/TexFx/hic_sunt_dracones/DiffusePixelShaderRegex.ini": "2a1adc2083b4e1524ead31caa9e78984ac0ea960197a63e1dd9096bfb2093317",
+    "Libraries/TexFx/hic_sunt_dracones/LegacyCommands.ini": "b139df02b1193bc074747ad6616a6b3533d99606d55a30c3b79afe8956af4ee5",
+    "Libraries/TexFx/hic_sunt_dracones/OutlinePixelShaderRegex.ini": "012ec49b914e4a1f69591a5cc14609e6d7e1d8a74eaea9843ddd192c9f81b176",
+    "Libraries/TexFx/hic_sunt_dracones/TransparencyAnchors.ini": "47b52fd4d1271246c6fc13fab7a46c369d0925d05c93d9ff85816182efd93db1",
+    "Libraries/TexFx/hic_sunt_dracones/TransparencyDriver.ini": "fab3edee122a2fb2994c78ae9e4f61c8efe9b9b75881a32316bbb2921dad193d"
+  }
+}

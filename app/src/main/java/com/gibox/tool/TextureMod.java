@@ -73,7 +73,10 @@ final class TextureMod {
         if(!Importer.inside(ini.file,root))root=src;
         TextureIni original=TextureIni.read(root,ini.file,doc,log);
         File shared=dest.getAbsoluteFile().getParentFile().getParentFile();
-        if(shared!=null){original.libraryIncludes=new File(shared,"Libraries");}
+        if(shared!=null){
+            original.libraryIncludes=new File(shared,"Libraries");
+            original.bundledIncludes=new File(shared,BundledLibraries.DIR+"/sources/Libraries");
+        }
         return installDocument(base,id,dest,o,decoder,log,doc,original);
     }
     static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc)throws Exception {

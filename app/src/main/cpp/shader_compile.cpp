@@ -4,6 +4,8 @@
 #include <SPIRV/GlslangToSpv.h>
 #include <SPIRV/spirv.hpp>
 #include <spirv-tools/libspirv.hpp>
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -27,7 +29,8 @@ bool inside(const fs::path& root,const fs::path& file){
  return !path.empty()&&*path.begin()!=".."&&!path.is_absolute();
 }
 class ModIncludes final : public glslang::TShader::Includer {
- const fs::path root,libraries;
+ const fs::path root;
+ const std::array<fs::path,2> libraries;
  size_t total=0;
  struct Include {
   std::string text;
@@ -43,24 +46,36 @@ class ModIncludes final : public glslang::TShader::Includer {
    if(fs::path(normalized).is_absolute())return nullptr;
    const fs::path entry(normalized);
    const auto first=entry.begin();
-   const auto fromLibrary=!libraries.empty()&&first!=entry.end()&&*first=="Libraries";
-   const auto asset=fs::canonical(fromLibrary?libraries/entry.lexically_relative("Libraries"):dir/entry);
-   const bool local=inside(root,asset)||(!libraries.empty()&&inside(libraries,asset));
-   if((fromLibrary?!inside(libraries,asset):!local)||!fs::is_regular_file(asset))return nullptr;
+   fs::path asset;
+   if(first!=entry.end()&&*first=="Libraries"){
+    for(const auto& library:libraries){
+     if(library.empty())continue;
+     std::error_code error;
+     auto candidate=fs::canonical(library/entry.lexically_relative("Libraries"),error);
+     if(!error&&inside(library,candidate)&&fs::is_regular_file(candidate)){asset=std::move(candidate);break;}
+    }
+   }
+   if(asset.empty()){
+    auto candidate=fs::canonical(dir/entry);
+    if(inside(root,candidate)||std::any_of(libraries.begin(),libraries.end(),[&](const auto& library){
+     return !library.empty()&&inside(library,candidate);
+    })){asset=std::move(candidate);}
+   }
+   if(asset.empty()||!fs::is_regular_file(asset))return nullptr;
    auto contents=readShader(asset,maxSource-total);
    total+=contents.size();
    return &(new Include(asset,std::move(contents)))->result;
   }catch(const std::exception&){return nullptr;}
  }
 public:
- explicit ModIncludes(fs::path dir,fs::path shared):root(std::move(dir)),libraries(std::move(shared)){}
+ explicit ModIncludes(fs::path dir,std::array<fs::path,2> shared):root(std::move(dir)),libraries(std::move(shared)){}
  IncludeResult* includeLocal(const char* name,const char* from,size_t depth)override{
   return include(name,fs::path(from).parent_path(),depth);
  }
  IncludeResult* includeSystem(const char* name,const char*,size_t depth)override{return include(name,root,depth);}
  void releaseInclude(IncludeResult* value)override{if(value){delete static_cast<Include*>(value->userData);}}
 };
-std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const fs::path& libraries){
+std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,2>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
  if(stage!=0&&stage!=1)throw std::runtime_error("只接受图形 VS 和 PS");
  auto contents=readShader(entry,maxCode);
@@ -119,9 +134,10 @@ std::string stringOf(JNIEnv* env,jstring value){
  env->ReleaseStringUTFChars(value,data);
  return out;
 }
-jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring libraries,jint stage){
+jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring bundled,jstring libraries,jint stage){
  try{
-  const auto shared=libraries?fs::canonical(stringOf(env,libraries)):fs::path{};
+  const auto dir=[&](jstring path){return path?fs::canonical(stringOf(env,path)):fs::path{};};
+  const std::array<fs::path,2> shared{dir(bundled),dir(libraries)};
   const auto code=shaderCode(fs::canonical(stringOf(env,root)),fs::canonical(stringOf(env,entry)),stage,shared);
   const auto size=jsize(code.size()*sizeof(uint32_t));
   const auto result=env->NewByteArray(size);
@@ -137,9 +153,9 @@ jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring libraries,jint
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileGraphicsSpirv(
   JNIEnv* env,jclass,jstring root,jstring entry,jint stage){
- return compile(env,root,entry,nullptr,stage);
+ return compile(env,root,entry,nullptr,nullptr,stage);
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileSharedGraphicsSpirv(
-  JNIEnv* env,jclass,jstring root,jstring entry,jstring libraries,jint stage){
- return compile(env,root,entry,libraries,stage);
+  JNIEnv* env,jclass,jstring root,jstring entry,jstring bundled,jstring libraries,jint stage){
+ return compile(env,root,entry,bundled,libraries,stage);
 }

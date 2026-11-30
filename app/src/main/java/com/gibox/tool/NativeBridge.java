@@ -27,12 +27,13 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
     }
-    static synchronized byte[] graphicsShader(String root,String source,String libraries,int stage) {
+    static synchronized byte[] graphicsShader(String root,String source,String bundled,String libraries,int stage) {
         System.loadLibrary("gibox_shader");
-        return libraries==null?compileGraphicsSpirv(root,source,stage):compileSharedGraphicsSpirv(root,source,libraries,stage);
+        return bundled==null&&libraries==null?compileGraphicsSpirv(root,source,stage):
+            compileSharedGraphicsSpirv(root,source,bundled,libraries,stage);
     }
     private static native byte[] compileGraphicsSpirv(String root,String source,int stage);
-    private static native byte[] compileSharedGraphicsSpirv(String root,String source,String libraries,int stage);
+    private static native byte[] compileSharedGraphicsSpirv(String root,String source,String bundled,String libraries,int stage);
     static byte[] decodePng(byte[] source) {
         android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true; android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, bounds);

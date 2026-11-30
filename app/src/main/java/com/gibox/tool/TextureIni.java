@@ -14,7 +14,7 @@ final class TextureIni {
     private final Map<String,File> buffers = new LinkedHashMap<>();
     private final Map<String,Map<String,File>> shaders = new LinkedHashMap<>();
     private final List<String> shaderErrors = new ArrayList<>();
-    File libraryIncludes;
+    File libraryIncludes,bundledIncludes;
     boolean hasOverrides;
     private int bytes;
 
@@ -227,7 +227,7 @@ final class TextureIni {
                 try{
                     Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
                     byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
-                        libraryIncludes!=null&&libraryIncludes.isDirectory()?libraryIncludes.getAbsolutePath():null,
+                        directory(bundledIncludes),directory(libraryIncludes),
                         stage.getKey().equals("vs")?0:1);
                     Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
                     String file="shaders/"+stages.size()+".spv";
@@ -249,4 +249,5 @@ final class TextureIni {
         if(!shaderErrors.isEmpty())manifest.put("gpuShaderErrors",shaderErrors);
         for(String error:shaderErrors)log.append("vulkan-shader-unsupported ").append(error).append('\n');
     }
+    private static String directory(File path) { return path!=null&&path.isDirectory()?path.getAbsolutePath():null; }
 }

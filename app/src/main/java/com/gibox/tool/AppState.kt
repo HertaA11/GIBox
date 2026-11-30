@@ -148,6 +148,8 @@ class AppState private constructor(private val context: Context) {
     /** The game the PC hash database was installed for this run (installPcHashes, called from refresh). */
     @Volatile private var pcHashesFor = ""
     @Volatile private var sharedModels: SharedMods? = null
+    private val installedDefaultLibraries = mutableSetOf<String>()
+    private var bundledLibraries: BundledLibraries? = null
 
     private val initialGame = game
     private val startup = scope.async(Dispatchers.IO) {
@@ -213,10 +215,30 @@ class AppState private constructor(private val context: Context) {
         File(context.filesDir, "mods").let { if (it.list()?.isEmpty() == true) it.delete() }
     }
     private fun configureShared(pkg: String = game): SharedMods {
-        val packages = Control.GAMES.filter { packageInfo(it) != null || Control.shared(it).isDirectory }.ifEmpty { listOf(pkg) }
-        return Control.configureShared(context.filesDir, packages, pkg).also { sharedModels = it }
+        return Control.configureShared(context.filesDir, gameRoots(pkg), pkg).also { sharedModels = it }
     }
+    private fun gameRoots(pkg: String) =
+        Control.GAMES.filter { packageInfo(it) != null || Control.shared(it).isDirectory }.ifEmpty { listOf(pkg) }
+
+    private fun installDefaultLibraries(pkg: String) = synchronized(installedDefaultLibraries) {
+        val pending = gameRoots(pkg).filterNot(installedDefaultLibraries::contains)
+        if (pending.isEmpty()) return@synchronized
+        val libraries = runCatching {
+            bundledLibraries ?: BundledLibraries.read { file -> context.assets.open("gimi-libraries/$file") }
+                .also { bundledLibraries = it }
+        }.onFailure {
+            AppLog.warning(pkg, LOGGER, "bundled-libraries-error 默认公共组件清单不可用 ${it.message}")
+        }.getOrNull() ?: return@synchronized
+        for (target in pending) runCatching {
+            if (libraries.install(Control.shared(target))) {
+                AppLog.info(target, LOGGER, "bundled-libraries-installed ${libraries.generation}")
+            }
+            installedDefaultLibraries.add(target)
+        }.onFailure { AppLog.warning(target, LOGGER, "bundled-libraries-error ${it.message}") }
+    }
+
     private fun convertShared(job: () -> Importer.Result): Pair<Importer.Result, List<String>> {
+        installDefaultLibraries(game)
         val shared = sharedModels ?: configureShared()
         return shared.convert { val result = job(); Pair(result, shared.publish(result.model)) }
     }
@@ -263,6 +285,7 @@ class AppState private constructor(private val context: Context) {
             startup.await()
             val controlRevision = revision
             val snapshot = withContext(Dispatchers.IO) {
+                if (canReadStorage) installDefaultLibraries(pkg)
                 val prior = readLibrary(pkg, canReadStorage)
                 if (canReadStorage && upgradeTexturePacks(pkg, prior.mods)) readLibrary(pkg, true) else prior
             }
@@ -386,7 +409,7 @@ class AppState private constructor(private val context: Context) {
         Thread {
             runCatching {
                 val shared = sharedModels ?: configureShared(pkg)
-                val targets = Control.GAMES.filter { packageInfo(it) != null || Control.shared(it).isDirectory }.ifEmpty { listOf(pkg) }
+                val targets = gameRoots(pkg)
                 for ((file, what) in listOf("pc-hashes.json" to "PC hash 数据库", "device-hashes.json" to "手机 hash 表", OfflineSkeletons.FILE to "离线骨骼表")) {
                     val bytes = context.assets.open(file).use { it.readBytes() }
                     for (target in targets) if (Control.installShared(target, file, bytes)) AppLog.info(target, LOGGER, "shared-installed $what（${bytes.size / 1024} KB）")
