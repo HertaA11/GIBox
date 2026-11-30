@@ -215,6 +215,13 @@ inline std::optional<std::vector<ResourceMatch>> resourceMatches(std::string_vie
  return std::nullopt;
 }
 struct SkinLayoutMiss {unsigned profile;uintptr_t pipeline;std::string details;};
+struct ShaderDrawSample {
+ std::string mod,entry;
+ SkinHit draw;
+ std::vector<int32_t> colorFormats;
+ uint32_t subpass=0,setCount=0;
+ std::shared_ptr<const std::vector<uint32_t>> fragment;
+};
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
@@ -395,6 +402,8 @@ private:
  std::array<std::set<std::tuple<bool,ResourceSlot,uint32_t>>,size_t(ResourceKind::Total)> sampled;
  std::map<uint32_t,Probe> probes; // keys set once before the loader hooks are installed
  std::vector<SkinLayoutMiss> skinLayoutMisses;
+ std::vector<ShaderDrawSample> shaderDrawSamples;
+ size_t shaderDrawCount=0,shaderDrawBytes=0;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -597,6 +606,7 @@ private:
   out.push_back(std::move(b));}
 public:
  static constexpr size_t maxDrawsPerHash=64;
+ static constexpr size_t maxShaderDrawSamples=64;
  std::atomic<bool> enabled{false};
  std::atomic<bool> routesReady{true};   // early hooks can record raw uploads while startup model data is loaded
  std::atomic<bool> allForms{true};   // false (match / collect): the data as uploaded only, one pass over it
@@ -606,6 +616,7 @@ public:
  bool skinnedModel=false; // this preset uses the captured Vulkan skinning pipeline instead of Unity mesh APIs
  bool allSkins=false;
  bool renderTextures=false;
+ bool inspectShaders=false; // Full diagnostics, configured at game startup.
  bool hotReload=false;
  mutable std::shared_mutex registryMutex;
  std::shared_ptr<const Profiles> activeRenderMods=std::make_shared<const Profiles>();
@@ -997,6 +1008,18 @@ public:
  std::vector<SkinLayoutMiss> takeSkinLayouts(){
   std::lock_guard<std::mutex> lock(m);
   std::vector<SkinLayoutMiss> out;out.swap(skinLayoutMisses);return out;
+ }
+ void noteShaderDraw(ShaderDrawSample sample){
+  constexpr size_t maxBytes=8u<<20;
+  std::lock_guard<std::mutex> lock(m);
+  const auto bytes=sample.fragment?sample.fragment->size()*sizeof(uint32_t):0;
+  if(shaderDrawCount>=maxShaderDrawSamples||bytes>maxBytes-shaderDrawBytes)return;
+  shaderDrawSamples.push_back(std::move(sample));
+  ++shaderDrawCount;shaderDrawBytes+=bytes;
+ }
+ std::vector<ShaderDrawSample> takeShaderDraws(){
+  std::lock_guard<std::mutex> lock(m);
+  std::vector<ShaderDrawSample> out;out.swap(shaderDrawSamples);return out;
  }
  void setSkinChoices(const SkinChoices& choices){std::atomic_store(&skinChoices,std::make_shared<const SkinChoices>(choices));}
  bool skinBackendReady()const{return enabled&&allSkins&&textureUpload.load(std::memory_order_relaxed)==1&&indexedDrawSeen.load(std::memory_order_relaxed);}

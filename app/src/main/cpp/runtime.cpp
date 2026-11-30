@@ -1263,6 +1263,51 @@ struct Runtime::Impl {
  struct IbHit {uint64_t seq=0;uint32_t value=0,bytes=0,max16=0,max32=0;uint8_t variant=0;std::string via;bool done=false;};std::vector<IbHit> ibHits;
  std::vector<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
  static std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);return b;}
+ std::string shaderCaptureDir;
+ size_t shaderCaptureCount=0;
+ void shaderCaptureTick(vkcap::Tracker& gpu){
+  auto samples=gpu.takeShaderDraws();
+  if(samples.empty())return;
+  if(shaderCaptureDir.empty()){
+   shaderCaptureDir=shared+"/shader-regex/"+std::to_string(::getpid())+"-"+std::to_string(clockMs());
+  }
+  const auto first=shaderCaptureCount;
+  shaderCaptureCount+=samples.size();
+  worker.post([dir=shaderCaptureDir,first,samples=std::move(samples)]{
+   try{
+    std::filesystem::create_directories(dir);
+    std::ofstream report(dir+"/draws.jsonl",std::ios::app);
+    require(bool(report),"无法打开 ShaderRegex 抓取清单");
+    for(size_t i=0;i<samples.size();i++){
+     const auto& sample=samples[i];
+     std::string file,hash,formats;
+     for(auto format:sample.colorFormats){
+      if(!formats.empty()){formats+=',';}
+      formats+=std::to_string(format);
+     }
+     if(sample.fragment){
+      const auto* data=reinterpret_cast<const uint8_t*>(sample.fragment->data());
+      const auto bytes=sample.fragment->size()*sizeof(uint32_t);
+      hash=hex8(vkcap::crc32c(0,data,bytes));
+      file=std::to_string(first+i)+"-"+hash+".spv";
+      write(dir+"/"+file,data,bytes);
+     }
+     const auto& draw=sample.draw;
+     report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
+           <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
+           <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
+           <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+     if(!sample.fragment){report<<",\"reason\":\"缺少可重建的原版图形管线或 SPIR-V 模块\"";}
+     report<<"}\n";
+    }
+    report.flush();
+    require(bool(report),"无法写入 ShaderRegex 抓取清单");
+    vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture",dir+"，新增 "+std::to_string(samples.size())+" 个绘制样本");
+   }catch(const std::exception& ex){
+    vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture-error",ex.what());
+   }
+  });
+ }
  uint64_t drawProbeReportAt=0;
  void drawProbeTick(vkcap::Tracker& capture,uint64_t now){
   for(const auto& sample:capture.takeResourceSamples())
@@ -1381,6 +1426,7 @@ struct Runtime::Impl {
   return tied;}
  void texSay0(const std::string& key,const std::string& state,const std::string& line){if(ibSaid.insert(key).second)log(state,line);}
  void ibHashTick(uint64_t now){auto& T=vkcap::tracker();if(!T.enabled)return;if(!ibSince)ibSince=now;if(now<ibAt)return;ibAt=now+1000;
+  if(T.inspectShaders){shaderCaptureTick(T);}
   if(T.probing())drawProbeTick(T,now);
   if(T.probeOnly.load(std::memory_order_relaxed))return;
   auto fresh=T.take();std::string dump;const bool full=ctl.tex.hash==vkcap::Mode::Full;

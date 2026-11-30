@@ -646,6 +646,7 @@ struct ShaderPipelines {
  std::map<ms::Bytes,Params> parameters;
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
+ std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::map<Key,Cached> cached;
  std::deque<Request> pending;
  std::future<Result> running;
@@ -4230,6 +4231,24 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  logic.save(profile.logic->mainNs);
  return result;
 }
+void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::SkinHit hit){
+ if(shaders.reportedDraws.size()>=ms::vkcap::Tracker::maxShaderDrawSamples||
+    !shaders.reportedDraws.emplace(pipeline,hit.profile,hit.slot).second)return;
+ ms::vkcap::ShaderDrawSample sample;
+ sample.mod=T().skinMods[hit.profile];
+ sample.draw=hit;
+ const auto found=shaders.originals.find(pipeline);
+ if(found!=shaders.originals.end()){
+  const auto& recipe=*found->second;
+  const auto& fragment=recipe.stages[1];
+  sample.entry=fragment.entry;
+  sample.fragment={fragment.module,&fragment.module->code};
+  sample.colorFormats.assign(recipe.attachments.color.begin(),recipe.attachments.color.end());
+  sample.subpass=recipe.state.subpass;
+  if(recipe.layout){sample.setCount=recipe.layout->sets.size();}
+ }
+ T().noteShaderDraw(std::move(sample));
+}
 TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},uint32_t firstInstance=0,const TextureDraw::Binding* overlay=nullptr){
  using ms::vkcap::SkinMiss;
  using ms::vkcap::SkinPhase;
@@ -4286,6 +4305,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
    }
    const auto& profile=sharedSkins[shared.profile];auto& buffers=s.profiles[shared.profile];
+   if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
    if(profile.logic&&profile.logic->driven&&!live)return;
    if(!T().skinActive(shared.profile)&&profile.rigid)return;

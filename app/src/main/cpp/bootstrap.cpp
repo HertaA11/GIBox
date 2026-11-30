@@ -154,6 +154,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
     });
     tracker.allForms=mode==ms::vkcap::Mode::Full;tracker.probeOnly=mode==ms::vkcap::Mode::Off;
     tracker.inspectResources=mode>=ms::vkcap::Mode::Collect;
+    tracker.inspectShaders=mode==ms::vkcap::Mode::Full;
     for(const auto& m:t.at("vulkanSkinCompatibility").array){if(m.type==ms::Json::String){compatibility.push_back(m.string);}}
     ms::vkcap::SkinChoices choices;
     for(const auto& model:c.at("variables").object)for(const auto& var:model.second.object)

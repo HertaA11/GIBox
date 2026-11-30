@@ -14,6 +14,32 @@ extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){std::
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
+static void shaderCaptureTrial(){
+ auto& tracker=ms::vkcap::tracker();
+ tracker.skinMods.push_back("regex-capture-test");
+ ShaderPipelines shaders;
+ auto recipe=std::make_shared<customShader::Graphics>();
+ auto fragment=std::make_shared<customShader::Stage>();
+ fragment->code={0x07230203u,0x00010000u,0,1,0};
+ recipe->stages[1].module=fragment;
+ recipe->stages[1].entry="main";
+ recipe->attachments.color={VK_FORMAT_R8G8B8A8_UNORM};
+ const auto pipeline=fake<VkPipeline>(990);
+ shaders.originals.emplace(pipeline,recipe);
+ const ms::vkcap::SkinHit draw{unsigned(tracker.skinMods.size()-1),2,12,24,0x12345678u};
+ captureShaderDraw(shaders,pipeline,draw);
+ captureShaderDraw(shaders,pipeline,draw);
+ captureShaderDraw(shaders,fake<VkPipeline>(991),draw);
+ shaders.originals.clear();
+ fragment.reset();recipe.reset();
+ auto samples=tracker.takeShaderDraws();
+ assert(samples.size()==2&&tracker.takeShaderDraws().empty());
+ assert(samples[0].mod=="regex-capture-test"&&samples[0].draw.slot==2&&samples[0].draw.iniHash==0x12345678u);
+ assert(samples[0].entry=="main"&&samples[0].colorFormats==std::vector<int32_t>{VK_FORMAT_R8G8B8A8_UNORM});
+ assert(samples[0].fragment&&samples[0].fragment->front()==0x07230203u&&!samples[1].fragment);
+ tracker.skinMods.pop_back();
+ std::cout<<"Vulkan shader capture: PASS (matched draw, retained SPIR-V, bounded duplicate reports)\n";
+}
 static void livePixelBindingTrial(){
  ms::LogicSpec spec;
  spec.files.push_back({"","",R"ini(
@@ -1081,6 +1107,7 @@ int main(){
  code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(reinterpret_cast<uintptr_t>(code+128),&hook,island+16,c,why)&&why.find("不是 [bti] + b 形式的入口，开头为 a9bf7bfd 910003fd")==0&&code[128]==0xA9BF7BFDu);
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
 #ifdef GIBOX_VK_TINT
+ shaderCaptureTrial();
  livePixelBindingTrial();
  pcRouteTrial();
  vertexLayoutTrial();
