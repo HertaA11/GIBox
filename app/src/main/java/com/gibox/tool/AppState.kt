@@ -560,8 +560,11 @@ class AppState private constructor(private val context: Context) {
         dismiss = dismiss,
         emphasizeNeutral = true,
     )
-    internal fun variantChoices(variants: Variants, model: String): Map<String, Int> =
-        variants.choices(currentControl, model)
+    internal fun variantChoices(variants: Variants, model: String): Map<String, Int> {
+        val stored = variants.choices(currentControl, model)
+        val live = if (useUnityModels() || !selected(model)) null else status.liveVariables[model]
+        return if (live == null) stored else stored + live
+    }
 
     internal fun pendingVariant(model: String, variable: String): Int? =
         pendingVariants[Triple(game, model, variable)]?.value
@@ -578,8 +581,9 @@ class AppState private constructor(private val context: Context) {
     /** Serialize game commands with other preference writes, including repeated taps on the same key. */
     fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, defaults: Map<String, Int>, back: Boolean = false) {
         val reported = status.keys[mod.name]?.firstOrNull { it.section == key.section }?.current ?: -1
+        val liveVulkan = !useUnityModels() && status.liveVariables.containsKey(mod.name)
         savePreference("按键") { pkg ->
-            if (key.selectable()) {
+            if (key.selectable() && !liveVulkan) {
                 val stored = Control.load(pkg).optJSONObject("variables")?.optJSONObject(mod.name)
                 val presets = key.presets.indices.map { presetValues(key, it) }
                 val matches = presets.indices.filter { i ->
@@ -596,9 +600,13 @@ class AppState private constructor(private val context: Context) {
         }
     }
     /** A cycle key's preset chosen directly (0-based), activated in the game as if stepped to. */
-    fun selectKey(mod: Importer.Mod, key: ModelManifest.Key, index: Int) = savePreference("按键") { pkg ->
-        Control.keyInputWithVariables(pkg, mod.name, key.file, key.section, false, index, null, presetValues(key, index))
-        AppLog.info(pkg, LOGGER, "key-select ${mod.name} ${key.section}：第 ${index + 1} 个")
+    fun selectKey(mod: Importer.Mod, key: ModelManifest.Key, index: Int) {
+        val liveVulkan = !useUnityModels() && status.liveVariables.containsKey(mod.name)
+        savePreference("按键") { pkg ->
+            if (liveVulkan) Control.keyInput(pkg, mod.name, key.file, key.section, false, index, null)
+            else Control.keyInputWithVariables(pkg, mod.name, key.file, key.section, false, index, null, presetValues(key, index))
+            AppLog.info(pkg, LOGGER, "key-select ${mod.name} ${key.section}：第 ${index + 1} 个")
+        }
     }
     private fun presetValues(key: ModelManifest.Key, index: Int): Map<String, Int> =
         key.presets[index].values.mapNotNull { (name, text) ->
@@ -661,9 +669,9 @@ class AppState private constructor(private val context: Context) {
         AppLog.info(pkg, LOGGER, "hash-mode $mode（重启游戏后生效）")
     }
     /** 显示替换 开/关 for a model with its own on/off switch (model.json "replaceWhen"). */
-    fun setReplacing(mod: Importer.Mod, variants: Variants, on: Boolean) = savePreference("保存") { pkg ->
-        val change = variants.switchTo(on, variants.current(pkg, mod.name))
-        if (change.isNotEmpty()) Control.setVariables(pkg, mod.name, change)
+    fun setReplacing(mod: Importer.Mod, variants: Variants, on: Boolean) {
+        val change = variants.switchTo(on, variantChoices(variants, mod.name))
+        if (change.isNotEmpty()) savePreference("保存") { pkg -> Control.setVariables(pkg, mod.name, change) }
     }
     fun changeLogLevel(level: String) = savePreference("保存") { pkg -> Control.setLogLevel(pkg, level) }
     fun exportBones() = save("保存") {

@@ -570,25 +570,34 @@ struct SkinLogic {
  std::shared_ptr<const ms::LogicSpec> owner;
  ms::LogicDriver driver;
  std::string persistFile;
- std::shared_ptr<const ms::vkcap::SkinChoices> choices;
- bool initialized=false,sharedChoices=false;
+ std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;
+ bool initialized=false;
  ms::Assignment pushed;
+ std::map<std::string,uint64_t> appliedEdits;
+ bool editsChanged=false;
  std::map<uint64_t,ms::LogicDriver::RelatedDraw> skinPasses;
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
-           const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={}):
-  owner(std::move(spec)),driver(*owner,T().savedLogic(file,owner->mainNs).value_or(std::map<std::string,float>{}),
-   ms::LogicDriver::Source::Live,effects?*effects:std::vector<migoto::IniFile>{}),persistFile(file){}
+           const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={},
+           ms::LogicDriver::Source source=ms::LogicDriver::Source::Live):
+  SkinLogic(spec,file,effects,source,T().logicState(file,spec->mainNs)){}
+ SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
+           const std::shared_ptr<const std::vector<migoto::IniFile>>& effects,ms::LogicDriver::Source source,
+           const std::shared_ptr<const ms::vkcap::LogicPersist>& saved):
+  owner(std::move(spec)),driver(*owner,saved?saved->values:std::map<std::string,float>{},
+   source,effects?*effects:std::vector<migoto::IniFile>{}),persistFile(file),
+  appliedEdits(saved?saved->appEdits:std::map<std::string,uint64_t>{}){}
  void save(const std::string& main){
-  if(persistFile.empty()||!driver.persistChanged())return;
+  if(persistFile.empty()||(!driver.persistChanged()&&!editsChanged))return;
   auto values=driver.persistent();
-  if(!values.empty()){T().rememberLogic(persistFile,{main,std::move(values)},true);}
+  if(!values.empty()){T().rememberLogic(persistFile,{main,std::move(values),appliedEdits},true);}
+  editsChanged=false;
  }
 };
 struct SharedGpuSkin {
  std::array<SkinBuffer,SkinStreamCount> input{};VkDescriptorSet count{};bool ready=false;
  uint64_t resourceVersion=0;
  std::map<SkinAttributeLayout,SkinBuffer> attributeBuffers;
- std::shared_ptr<const ms::vkcap::SkinChoices> choices;ms::Assignment assignment;
+ std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;ms::Assignment assignment;
 };
 struct SkinSource {
  VkBuffer rest{},weights{};unsigned vertices=0,bones=0;uint64_t revision=0;
@@ -709,7 +718,7 @@ struct TintDevice {
  std::map<uint64_t,SharedGpuSkin> preparedSkins;
  std::set<unsigned> preparedImages;
  std::shared_ptr<const ms::vkcap::Profiles> warmedSkins,warmedTextures;
- std::shared_ptr<const ms::vkcap::SkinChoices> warmedChoices;
+ std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> warmedChoices;
  ms::vkcap::Profiles skinPreload;
  ms::vkcap::Profiles oversizedSkins,oversizedTextures;
  uint64_t textureLimit=0;
@@ -717,7 +726,7 @@ struct TintDevice {
  bool warmDirty=true;
  struct TextureLogic {
   migoto::Engine engine;
-  std::shared_ptr<const ms::vkcap::SkinChoices> choices;
+  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;
   std::map<std::string,int> pushed;
   bool initialized=false;
   uint64_t lastSeen=0;
@@ -727,6 +736,7 @@ struct TintDevice {
  std::map<std::pair<uint64_t,bool>,TextureLogic> textureLogic;
  std::map<std::shared_ptr<const ms::AnimationSpec>,ms::FrameLoop> animationClocks;
  uint64_t renderFrame=0;
+ double nextLogicStatus=0;
  std::chrono::steady_clock::time_point logicEpoch=std::chrono::steady_clock::now();
 };
 struct TintState {
@@ -809,14 +819,22 @@ void selectSkinFrames(TintDevice* device,bool advance=false){
    auto& loop=device->animationClocks.try_emplace(animation.spec,spec).first->second;
    if(advance){
     const auto& prepared=device->skin.profiles;
-    loop.tick(uint32_t(device->renderFrame),[&](size_t next){
+    auto ready=[&](size_t next){
      bool ready=true;
      for(auto id:animation.profiles.at(next)){
       if(id>=prepared.size()||!prepared[id].ready){ready=false;}
       for(auto image:selectedSkinImages(*device,id)){if(!skinImage(device->upload,image)){ready=false;}}
      }
      return ready;
-    });
+    };
+    const auto& base=sharedSkins[animation.profiles.front().front()];
+    if(base.logic){
+     const auto running=device->logic.find(base.logic.get());
+     if(running!=device->logic.end()){
+      const int next=running->second.driver.frame();
+      if(next>=0&&size_t(next)!=loop.current&&ready(size_t(next))){loop.showFrom(size_t(next));}
+     }
+    }else{loop.tick(uint32_t(device->renderFrame),ready);}
    }
    current=loop.current;
   }
@@ -1574,7 +1592,8 @@ void synchronizeSkinProfiles(TintDevice& dev){
   it=skin.sharedRemaps.erase(it);
  }
  for(auto it=dev.logic.begin();it!=dev.logic.end();){
-  if(logic.count(it->first)){++it;}else{it=dev.logic.erase(it);}
+  if(logic.count(it->first)){++it;}
+  else{it->second.save(it->second.owner->mainNs);it=dev.logic.erase(it);}
  }
  skin.layoutSamples.clear();dev.skinVersion=T().skinVersion;
 }
@@ -1631,8 +1650,8 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
     const auto& skin=next->skins[profile];
     auto values=skin.variants.defaults;
     if(app){
-     const auto found=app->find(next->skinMods[profile]);
-     if(found!=app->end()){values=ms::pick(skin.variants,found->second);}
+     const auto found=app->values.find(next->skinMods[profile]);
+     if(found!=app->values.end()){values=ms::pick(skin.variants,found->second);}
     }
     if(!ms::drawn(skin.replaceWhen,values))continue;
     std::set<unsigned> images;
@@ -2750,32 +2769,32 @@ const ms::Assignment& skinAssignment(SharedGpuSkin& gpu,const SharedSkin& skin,u
  const auto choices=std::atomic_load(&T().skinChoices);
  if(!choices)return skin.variants.defaults;
  if(choices!=gpu.choices){
-  gpu.choices=choices;const auto selected=choices->find(T().skinMods[profile]);
-  gpu.assignment=selected!=choices->end()?ms::pick(skin.variants,selected->second):skin.variants.defaults;
+  gpu.choices=choices;const auto selected=choices->values.find(T().skinMods[profile]);
+  gpu.assignment=selected!=choices->values.end()?ms::pick(skin.variants,selected->second):skin.variants.defaults;
  }
  return gpu.assignment;
 }
 bool liveLogic(const SharedSkin& skin){
- return skin.logic&&T().skinLogic.load(std::memory_order_relaxed);
+ return skin.logic&&!skin.animated;
 }
 ms::Assignment warmAssignment(TintDevice& device,const SharedSkin& skin,unsigned profile){
  auto values=skinAssignment(device.skin.profiles[profile],skin,profile);
  if(!liveLogic(skin))return values;
  const auto running=device.logic.find(skin.logic.get());
- const auto saved=running==device.logic.end()?T().savedLogic(skin.persistFile,skin.logic->mainNs):std::nullopt;
+ const auto saved=running==device.logic.end()?T().logicState(skin.persistFile,skin.logic->mainNs):nullptr;
  const auto app=std::atomic_load(&T().skinChoices);
- const bool shared=T().skinSharedChoices.load(std::memory_order_relaxed);
+ const auto& name=T().skinMods[profile];
  for(const auto& [var,allowed]:skin.variants.vars){
   std::optional<float> next;
   if(running!=device.logic.end()){next=running->second.driver.value(var);}
   else if(saved){
-   if(shared&&app){
-    const auto choice=app->find(T().skinMods[profile]);
-    if(choice!=app->end()&&choice->second.count(var))continue;
+   if(app){
+    const auto applied=saved->appEdits.find(var);
+    if(app->edit(name,var)>(applied==saved->appEdits.end()?0:applied->second))continue;
    }
-   auto at=saved->find(migoto::namespacedVar(migoto::lower(var),skin.logic->mainNs));
-   if(at==saved->end()){at=saved->find(migoto::lower(var));}
-   if(at!=saved->end()){next=at->second;}
+   auto at=saved->values.find(migoto::namespacedVar(migoto::lower(var),skin.logic->mainNs));
+   if(at==saved->values.end()){at=saved->values.find(migoto::lower(var));}
+   if(at!=saved->values.end()){next=at->second;}
   }
   if(!next||std::fabs(*next)>1000000||std::floor(*next)!=*next)continue;
   if(std::find(allowed.begin(),allowed.end(),int(*next))!=allowed.end()){values.insert_or_assign(var,int(*next));}
@@ -2803,22 +2822,35 @@ void requestSkinImages(TintDevice& device,const Profiles& profiles){
 }
 void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
  const auto choices=std::atomic_load(&T().skinChoices);
- const bool shared=T().skinSharedChoices.load(std::memory_order_relaxed);
- if(logic.initialized&&choices==logic.choices&&shared==logic.sharedChoices)return;
+ if(logic.initialized&&choices==logic.choices)return;
  const bool initial=!logic.initialized;
- if(!initial&&logic.sharedChoices!=shared){logic.pushed.clear();}
- logic.choices=choices;logic.initialized=true;logic.sharedChoices=shared;
+ const auto oldChoices=std::exchange(logic.choices,choices);
+ logic.initialized=true;
+ const auto& name=T().skinMods[profile];
  const ms::Assignment* app=nullptr;
  if(choices){
-  const auto it=choices->find(T().skinMods[profile]);
-  if(it!=choices->end()){app=&it->second;}
+  const auto it=choices->values.find(name);
+  if(it!=choices->values.end()){app=&it->second;}
  }
- auto selected=skin.logic->driven?ms::Assignment{}:app?ms::pick(skin.variants,*app):skin.variants.defaults;
- if(shared&&app){for(const auto& entry:*app){selected.insert_or_assign(entry.first,entry.second);}}
- for(const auto& entry:selected){
-  if(initial&&logic.driver.restoredVar(entry.first)&&!(shared&&app&&app->count(entry.first)))continue;
-  const auto previous=logic.pushed.find(entry.first);
-  if(previous==logic.pushed.end()||previous->second!=entry.second){logic.driver.set(entry.first,entry.second);}
+ ms::Assignment selected;
+ if(app&&!skin.logic->driven){
+  for(const auto& [var,allowed]:skin.variants.vars){
+   const auto value=app->find(var);
+   if(value!=app->end()&&std::find(allowed.begin(),allowed.end(),value->second)!=allowed.end()){
+    selected.emplace(var,value->second);
+   }
+  }
+ }
+ for(const auto& [var,value]:selected){
+  const auto edit=choices->edit(name,var);
+  const auto applied=logic.appliedEdits.find(var);
+  const bool newEdit=edit&&(applied==logic.appliedEdits.end()||applied->second<edit);
+  if(initial&&logic.driver.restoredVar(var)&&!newEdit)continue;
+  const auto previous=logic.pushed.find(var);
+  const bool requested=newEdit&&(!oldChoices||edit!=oldChoices->edit(name,var));
+  if((requested||previous==logic.pushed.end()||previous->second!=value)&&logic.driver.set(var,value)&&newEdit){
+   logic.appliedEdits.insert_or_assign(var,edit);logic.editsChanged=true;
+  }
  }
  logic.pushed=std::move(selected);
 }
@@ -2832,29 +2864,47 @@ void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
   if(!device.upload.queued||device.upload.usedFamily!=q->second.second||(T().hotReload&&device.catalogVersion!=T().registryVersion))return;
   T().perf.present();
   ++device.renderFrame;
-  if(!skinAnimations.empty()){selectSkinFrames(&device,true);}
   const auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-device.logicEpoch).count();
   const auto render=std::atomic_load(&T().activeRenderMods);
-  std::set<uint64_t> textureKeys;
+  std::map<uint64_t,unsigned> textureKeys;
   for(auto profile:*render){
-   const auto key=textureKey(profile);textureKeys.insert(key);
+   const auto key=textureKey(profile);textureKeys.emplace(key,profile);
    const auto& program=texturePrograms[profile];
-   if(program.original){syncTextureLogic(device.textureLogic[{key,true}],program,profile,true);}
+   const auto running=device.textureLogic.find({key,true});
+   if(program.original&&running!=device.textureLogic.end()){syncTextureLogic(running->second,program,profile,true);}
   }
   for(auto it=device.textureLogic.begin();it!=device.textureLogic.end();){
-   if(!textureKeys.count(it->first.first)){it=device.textureLogic.erase(it);continue;}
-   it->second.engine.frame(seconds);++it;
+   const auto profile=textureKeys.find(it->first.first);
+   if(profile==textureKeys.end()){it=device.textureLogic.erase(it);continue;}
+   auto& logic=it->second;
+   logic.engine.frame(seconds);
+   if(logic.engine.persistDirty){
+    auto values=logic.engine.persistent();
+    if(!values.empty()){T().rememberLogic(texturePrograms[profile->second].persistFile,{"",std::move(values)},true);}
+    logic.engine.persistDirty=false;
+   }
+   ++it;
   }
   auto keys=T().takeSkinKeys();
-  if(!T().skinLogic.load(std::memory_order_relaxed)){device.logic.clear();return;}
+  const bool report=seconds>=device.nextLogicStatus||!keys.empty();
+  std::map<std::string,ms::vkcap::ModelLogicStatus> status;
   std::set<const ms::LogicSpec*> advanced;
-  for(unsigned profile=0;profile<sharedSkins.size();profile++){
+  const auto active=std::atomic_load(&T().activeSkins);
+  for(unsigned profile:*active){
    const auto& skin=sharedSkins[profile];
-   if(!skin.logic||!T().skinActive(profile)||!advanced.insert(skin.logic.get()).second)continue;
-   auto& logic=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries).first->second;
+   if(!skin.logic||advanced.count(skin.logic.get()))continue;
+   auto running=device.logic.find(skin.logic.get());
+   const auto& name=T().skinMods[profile];
+   if(running==device.logic.end()){
+    if(std::none_of(keys.begin(),keys.end(),[&](const auto& key){return key.mod==name;}))continue;
+    const auto source=skin.animated?ms::LogicDriver::Source::Replay:ms::LogicDriver::Source::Live;
+    running=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,source).first;
+   }
+   advanced.insert(skin.logic.get());
+   auto& logic=running->second;
    syncSkinLogic(logic,skin,profile);
    for(const auto& key:keys){
-    if(key.mod!=T().skinMods[profile])continue;
+    if(key.mod!=name)continue;
     for(const auto& spec:skin.logic->keys){
      if(spec.file!=key.file||spec.section!=key.section)continue;
      using Input=ms::LogicDriver::KeyInput;
@@ -2864,12 +2914,25 @@ void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
     }
    }
    logic.driver.present(seconds);
+   if(skin.animated){logic.driver.reselect(false);}
    logic.save(skin.logic->mainNs);
    logic.skinPasses.clear();
+   if(report){
+    auto& model=status[name];
+    for(const auto& key:logic.driver.keyStates()){model.keys.push_back({key.name,key.current,key.active,key.matches});}
+    for(const auto& [var,allowed]:skin.variants.vars){
+     const auto value=logic.driver.value(var);
+     if(value&&std::abs(*value)<=1000000&&std::floor(*value)==*value&&
+        std::find(allowed.begin(),allowed.end(),int(*value))!=allowed.end()){model.variables.emplace(var,int(*value));}
+    }
+   }
   }
   for(auto it=device.logic.begin();it!=device.logic.end();){
-   if(advanced.count(it->first)){++it;}else{it=device.logic.erase(it);}
+   if(advanced.count(it->first)){++it;}
+   else{it->second.save(it->second.owner->mainNs);it=device.logic.erase(it);}
   }
+  if(report){device.nextLogicStatus=seconds+0.25;T().publishLogicStatus(std::move(status));}
+  if(!skinAnimations.empty()){selectSkinFrames(&device,true);}
  });
  return result;
 }
@@ -3021,7 +3084,6 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
  for(unsigned profile:candidates){
   if(!ensureSkinInputs(device,d,profile))continue;
   const auto& skin=sharedSkins[profile];auto& gpu=s.profiles[profile];
-  if(skin.logic&&skin.logic->driven&&!liveLogic(skin))continue;
   if(skin.generic()&&!liveLogic(skin)&&!ms::drawn(skin.replaceWhen,skinAssignment(gpu,skin,profile)))continue;
   if(!skinFits(skin,observed,profile))continue;
   if(auto job=prepareSharedSkin(device,d,v,count,command,profile,observed)){jobs.push_back(*job);}
@@ -3273,8 +3335,8 @@ void syncTextureLogic(TintDevice::TextureLogic& logic,const TextureProgram& prog
  auto wanted=program.defaults;
  std::set<std::string> explicitVars;
  if(choices){
-  const auto mod=choices->find(T().renderMods[profile]);
-  if(mod!=choices->end())for(const auto& [key,value]:mod->second){
+  const auto mod=choices->values.find(T().renderMods[profile]);
+  if(mod!=choices->values.end())for(const auto& [key,value]:mod->second){
    auto found=program.vars.find(key);
    if(found!=program.vars.end()&&std::find(found->second.begin(),found->second.end(),value)!=found->second.end()){
     wanted[key]=value;explicitVars.insert(key);
@@ -4449,6 +4511,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
    }
    const auto& profile=sharedSkins[shared.profile];auto& buffers=s.profiles[shared.profile];
+   if(profile.animated&&profile.logic&&T().skinActive(shared.profile)){
+    auto& logic=d.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile,profile.effectLibraries,
+                                    ms::LogicDriver::Source::Replay).first->second;
+    syncSkinLogic(logic,profile,shared.profile);
+   }
    if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
    if(profile.logic&&profile.logic->driven&&!live)return;
@@ -5778,7 +5845,9 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }
-  require(!model.logic.driven||skin.logic,"实时 INI 款式缺少可确认的 Vulkan 绘制入口");
+   require(!model.logic.driven||(skin.logic&&std::all_of(source.begin(),source.end(),[&](const auto& rule){
+    return skin.logicPasses[rule.slot].pass!=nullptr;
+   })),"实时 INI 款式缺少完整的 Vulkan 绘制入口，请重新转换");
   skin.iniDraws.resize(count);*skin.mesh=packVulkanSkin(part,{},count,{},true);
   skin.rigid=summary.parts[i].hasTarget&&!summary.parts[i].target.bones;
   if(skin.rigid)skin.mesh->weights.clear();
@@ -5820,7 +5889,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
  return true;
 }
 Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,const std::string& dir,
-                         const std::string& name,size_t& budget){
+                         const std::string& name,const std::string& persistFile,size_t& budget){
  Catalog prepared;
  auto spec=std::make_shared<AnimationSpec>(model.animation);
  require(spec->present()&&!model.logic.driven,"当前动画需要额外的实时几何命令");
@@ -5830,6 +5899,8 @@ Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,cons
  auto manifest=JsonParser(manifestText(dir)).parse();
  require(jstr(manifest,"generation",64)==summary.generation,"读取动画时转换包已更新");
  std::map<std::pair<uint64_t,bool>,unsigned> images;
+ const auto logic=!model.logic.files.empty()&&model.logic.unsupported.empty()&&model.logic.choices.size()==spec->frames.size()
+     ?std::make_shared<const LogicSpec>(model.logic):nullptr;
  SkinAnimation animation;animation.spec=spec;
  auto sourceKey=[](const SourceDraw& rule){return std::tie(rule.slot,rule.ib,rule.first,rule.count,rule.gpu,rule.logicIb);};
  for(size_t frame=0;frame<spec->frames.size();frame++){
@@ -5848,6 +5919,8 @@ Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,cons
   std::vector<unsigned> parts;
   for(unsigned i=unsigned(start);i<prepared.skins.size();i++){
    auto& skin=prepared.skins[i];skin.animated=true;
+   skin.logic=logic;
+   if(logic){skin.persistFile=persistFile;}
    if(frame){
     const auto& first=prepared.skins[animation.profiles.front()[i-start]];
     skin.pcSkinInputs=first.pcSkinInputs;skin.gpuSkinInputs=first.gpuSkinInputs;
@@ -6004,35 +6077,53 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
  for(const auto& name:selected){
   if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos||!visited.insert(name).second)continue;
   const auto dir=shared+"/models/"+name;if(!exists(dir+"/model.json"))continue;
+  bool needsLive=false;
   if(std::find(compatibility.begin(),compatibility.end(),name)==compatibility.end())try{
    const auto summary=readSummary(dir);
-   auto m=loadModelFile(dir,false,true,-1,summary.generation);
+   auto m=loadModelFile(dir,false,true,-1,summary.generation,true);
+   needsLive=m->logic.driven;
+   const auto persistFile=logicPersistFile(shared,name);
+   auto restore=[&]{
+    try{
+     vkcap::LogicPersist state;state.main=m->logic.mainNs;
+     state.values=readLogicPersist(persistFile,state.main,nullptr,&state.appEdits);
+     T().rememberLogic(persistFile,std::move(state),false);
+    }
+    catch(const std::exception& e){notes.push_back(name+"：读取 INI 持久变量失败，"+e.what());}
+   };
    if(summary.animated){
     try{
-     appendPackage(catalog,prepareAnimation(summary,*m,dir,name,budget));
-     notes.push_back(name+"：已登记 Vulkan 逐帧网格，"+std::to_string(m->animation.frames.size())+" 帧");
+     auto animation=prepareAnimation(summary,*m,dir,name,persistFile,budget);
+     const bool live=!animation.skins.empty()&&animation.skins.front().logic;
+     if(live){restore();}
+     appendPackage(catalog,animation);
+     notes.push_back(name+"：已登记 Vulkan 逐帧网格，"+std::to_string(m->animation.frames.size())+" 帧，"+
+                     (live?"使用原始 INI 选帧":"使用转换包帧序列，可重新转换以启用原始 INI"));
     }catch(const std::exception& e){notes.push_back(name+"："+e.what()+"，保留游戏原模");}
     continue;
    }
    const auto at=catalog.skins.size(),gpuAt=catalog.resourceRules.size();
-   const auto persistFile=logicPersistFile(shared,name);
    if(prepareIniSkins(summary,*m,dir,name,persistFile,catalog,budget)){
     notes.push_back(name+(gpuAt==catalog.resourceRules.size()?"：已登记 INI 索引规则，":"：已登记 Vulkan 资源规则，")+
                     std::to_string(catalog.skins.size()-at)+" 个部件，等待 Vulkan 绘制与实时骨骼");
     if(std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.logic);})){
-     try{T().rememberLogic(persistFile,{m->logic.mainNs,readLogicPersist(persistFile,m->logic.mainNs)},false);}
-     catch(const std::exception& e){notes.push_back(name+"：读取 INI 持久变量失败，"+e.what());}
-     notes.push_back(name+"：已登记 Vulkan 实时 INI，使用实验开关“逻辑核心驱动”");
+     restore();
+     notes.push_back(name+"：默认执行 Vulkan 原始 INI");
+    }else{
+     notes.push_back(name+"：缺少完整的 Vulkan 实时 INI 数据，使用静态兼容路径，可重新转换");
     }
     if(!m->shaderTextures.empty()){
      const bool active=std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.effectLibraries);});
-     notes.push_back(name+(active?"：已登记 ShaderRegex 贴图和 TexFx 参数":"：ShaderRegex 缺少可用的实时 INI 或 TexFx 公共组件"));
+     notes.push_back(name+(active?"：已登记 ShaderRegex 贴图和 TexFx 参数":"：ShaderRegex 缺少可用的实时 INI 或 TexFx 公共组件，可重新转换"));
     }
     continue;
    }
    if(m->logic.driven){notes.push_back(name+"：实时 INI 款式缺少 Vulkan 绘制记录，保留游戏原模");continue;}
    notes.push_back(name+"：旧包缺少完整的 INI 绘制记录，可重新转换");
-  }catch(const std::exception& e){notes.push_back(name+"："+e.what());}
+  }catch(const std::exception& e){
+   notes.push_back(name+"："+e.what()+(needsLive?"，请重新转换；保留游戏原模":""));
+   if(needsLive)continue;
+  }
   fallback.push_back(name);
  }
  if(fallback.empty())return notes;
@@ -6077,7 +6168,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
  auto& rigs=*rigTable;
  std::vector<vkcap::SkinRoute> optionalRoutes;
  for(auto& c:candidates)try{
-  auto m=loadModelFile(c.dir,false,true,-1,c.summary.generation);
+  auto m=loadModelFile(c.dir,false,true,-1,c.summary.generation,true);
   std::vector<SharedSkin> pending;std::vector<SkinImage> pendingImages;
   const auto file=std::make_shared<SkinImageFile>(SkinImageFile{c.dir,m->generation,m->blobSize});
   std::map<std::pair<uint64_t,bool>,unsigned> imageIds;

@@ -26,6 +26,7 @@
 #include <chrono>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -225,8 +226,33 @@ struct ShaderDrawSample {
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
-struct LogicPersist {std::string main;std::map<std::string,float> values;};
+using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
+struct SkinChoiceSnapshot {
+ SkinChoices values;
+ SkinChoiceEdits edits;
+ uint64_t edit(const std::string& mod,const std::string& var)const{
+  const auto model=edits.find(mod);
+  if(model==edits.end())return 0;
+  const auto value=model->second.find(var);
+  return value==model->second.end()?0:value->second;
+ }
+};
+template<class Json>
+SkinChoiceEdits skinChoiceEditsOf(const Json& doc){
+ SkinChoiceEdits edits;
+ for(const auto& [mod,vars]:doc.at("variableEdits").object){
+  for(const auto& [var,rev]:vars.object){
+   if(rev.type==Json::Number&&rev.number>0&&rev.number<=9007199254740991.&&std::floor(rev.number)==rev.number){
+    edits[mod][var]=uint64_t(rev.number);
+   }
+  }
+ }
+ return edits;
+}
+struct LogicPersist {std::string main;std::map<std::string,float> values;std::map<std::string,uint64_t> appEdits{};};
 struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;};
+struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;};
+struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;};
 inline constexpr uint32_t paimonBodyHash=0x5b4cdc9cu;
 // A narrow test route. Do not allow a partial match (instances, index format, range or base vertex).
 inline int paimonTintPart(uint32_t hash,uint64_t uploadBytes,uint32_t first,uint32_t count,uint32_t width,uint32_t instances,int32_t baseVertex,uint32_t firstInstance){
@@ -634,8 +660,6 @@ public:
  }
  std::atomic<int> renderLoadingFit{0};
  bool inspectResources=false; // existing hash collection mode, set before installing the loader hooks
- std::atomic<bool> skinLogic{false};
- std::atomic<bool> skinSharedChoices{false};
  bool gpuEnabled()const{
   return hotReload||inspectResources||((renderTextures||allSkins)&&(!routesReady.load(std::memory_order_acquire)||
          (renderTextures&&renderResourceContexts)||(allSkins&&!resourceRules.empty())));
@@ -830,12 +854,21 @@ public:
  std::vector<SkinKey> takeSkinKeys(){
   std::lock_guard<std::mutex> lock(m);std::vector<SkinKey> out;out.swap(skinKeys);return out;
  }
+ void publishLogicStatus(std::map<std::string,ModelLogicStatus> values){
+  std::lock_guard<std::mutex> lock(m);modelLogicStatus=std::move(values);
+ }
+ std::map<std::string,ModelLogicStatus> logicStatus(){
+  std::lock_guard<std::mutex> lock(m);return modelLogicStatus;
+ }
  std::optional<std::map<std::string,float>> savedLogic(const std::string& file,const std::string& main,bool pendingOnly=false){
+  const auto value=logicState(file,main,pendingOnly);
+  return value?std::optional(value->values):std::nullopt;
+ }
+ std::shared_ptr<const LogicPersist> logicState(const std::string& file,const std::string& main,bool pendingOnly=false){
   std::lock_guard<std::mutex> lock(m);
   const auto& values=pendingOnly?pendingLogicValues:savedLogicValues;
-  const auto at=values.find(file);if(at==values.end())return {};
-  const auto& value=*at->second;
-  return value.main==main?value.values:std::map<std::string,float>{};
+  const auto at=values.find(file);
+  return at!=values.end()&&at->second->main==main?at->second:nullptr;
  }
  void rememberLogic(const std::string& file,LogicPersist value,bool dirty){
   if(file.empty())return;
@@ -859,9 +892,10 @@ public:
  }
 private:
  std::vector<SkinKey> skinKeys;
+ std::map<std::string,ModelLogicStatus> modelLogicStatus;
  std::map<std::string,std::shared_ptr<const LogicPersist>> savedLogicValues,pendingLogicValues;
 public:
- std::shared_ptr<const SkinChoices> skinChoices;
+ std::shared_ptr<const SkinChoiceSnapshot> skinChoices;
  std::shared_ptr<const Profiles> activeSkins=std::make_shared<const Profiles>();
  std::shared_ptr<const SkinFrameSelection> skinFrames;
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
@@ -1021,7 +1055,9 @@ public:
   std::lock_guard<std::mutex> lock(m);
   std::vector<ShaderDrawSample> out;out.swap(shaderDrawSamples);return out;
  }
- void setSkinChoices(const SkinChoices& choices){std::atomic_store(&skinChoices,std::make_shared<const SkinChoices>(choices));}
+ void setSkinChoices(const SkinChoices& choices,const SkinChoiceEdits& edits={}){
+  std::atomic_store(&skinChoices,std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{choices,edits}));
+ }
  bool skinBackendReady()const{return enabled&&allSkins&&textureUpload.load(std::memory_order_relaxed)==1&&indexedDrawSeen.load(std::memory_order_relaxed);}
  bool hasSkin(const std::string& name)const{
   std::shared_lock<std::shared_mutex> lock(registryMutex);

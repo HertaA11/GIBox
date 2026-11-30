@@ -50,10 +50,11 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val manifest = modelDetails?.manifest
     val keys = manifest?.keys.orEmpty()
     val modEnabled = mod?.converted == true && state.selected(name)
+    val useUnity = remember(pkg, revision) { state.useUnityModels() }
     val logicCore = remember(revision) { state.experiment("logicCore") }
     val steps = remember(revision) { state.experiment("keySteps") }
-    val showKeyPanel = modEnabled && logicCore && keys.isNotEmpty()
-    if (active && showKeyPanel) LaunchedEffect(pkg, name) {
+    val showKeyPanel = modEnabled && (!useUnity || logicCore) && keys.isNotEmpty()
+    if (active && modEnabled && (showKeyPanel || !useUnity && modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
         while (isActive) {
             state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
             delay(500)
@@ -96,8 +97,8 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             }
         }
         val variants = modelDetails?.variants
-        if (variants != null) {
-            val choices = remember(variants, revision, name) { state.variantChoices(variants, name) }
+        if (variants != null && (useUnity || manifest?.driven != true)) {
+            val choices = state.variantChoices(variants, name)
             val names = variants.values.keys.filterNot(variants::hidden)
             if (names.isNotEmpty() || variants.hasSwitch()) Group(title = "款式") {
                 if (variants.hasSwitch()) {

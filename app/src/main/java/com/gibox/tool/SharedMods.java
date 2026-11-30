@@ -7,7 +7,7 @@ import java.util.*;
 
 /** One conversion and one set of mod choices; games receive payloads in their own readable media directories. */
 public final class SharedMods {
-    private static final String[] COMMON={"enabled","selected","variables","keys","keySeq"};
+    private static final String[] COMMON={"enabled","selected","variables","variableEdits","variableEditSeq","keys","keySeq"};
     private static final String MARK=".shared-generation";
     private final File state,cache,deleted;
     private static final Map<String,Object> LOCKS=new HashMap<>();

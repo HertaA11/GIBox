@@ -28,7 +28,8 @@ namespace ms {
 inline std::string logicPersistFile(const std::string& shared,const std::string& name){
  return shared+"/logic-persist/"+name+".json";
 }
-inline std::map<std::string,float> readLogicPersist(const std::string& file,const std::string& main,std::string* different=nullptr){
+inline std::map<std::string,float> readLogicPersist(const std::string& file,const std::string& main,std::string* different=nullptr,
+                                                  std::map<std::string,uint64_t>* appEdits=nullptr){
  if(!exists(file))return {};
  const auto j=JsonParser(text(file)).parse();
  require(j.type==Json::Object&&j.at("format").type==Json::String&&j.at("format").string=="gibox-logic-persist","不是持久变量文件");
@@ -42,9 +43,17 @@ inline std::map<std::string,float> readLogicPersist(const std::string& file,cons
           std::fabs(kv.second.number)<=std::numeric_limits<float>::max(),"持久变量无效："+kv.first);
   out[kv.first]=float(kv.second.number);
  }
+ if(appEdits){
+  for(const auto& [var,rev]:j.at("appEdits").object){
+   if(rev.type==Json::Number&&rev.number>0&&rev.number<=9007199254740991.&&std::floor(rev.number)==rev.number){
+    appEdits->emplace(var,uint64_t(rev.number));
+   }
+  }
+ }
  return out;
 }
-inline std::string logicPersistText(const std::string& main,const std::map<std::string,float>& values){
+inline std::string logicPersistText(const std::string& main,const std::map<std::string,float>& values,
+                                    const std::map<std::string,uint64_t>& appEdits={}){
  std::string out="{\"format\":\"gibox-logic-persist\",\"version\":1,\"main\":"+quote(main)+",\"values\":{";
  bool first=true;
  for(const auto& kv:values){
@@ -52,7 +61,14 @@ inline std::string logicPersistText(const std::string& main,const std::map<std::
   char number[32];std::snprintf(number,sizeof number,"%.9g",double(kv.second));
   out+=(first?"":",")+quote(kv.first)+":"+number;first=false;
  }
- return out+"}}\n";
+ out+="}";
+ if(!appEdits.empty()){
+  out+=",\"appEdits\":{";
+  bool firstEdit=true;
+  for(const auto& [var,rev]:appEdits){out+=(firstEdit?"":",")+quote(var)+":"+std::to_string(rev);firstEdit=false;}
+  out+="}";
+ }
+ return out+"}\n";
 }
 
 class LogicDriver {
@@ -201,7 +217,7 @@ public:
   return var?std::optional<float>(var->value):std::nullopt;
  }
  // Draws again now (after set), without a Present; true when the matched choice changed.
- bool reselect(){int before=matched;draws();if(matched!=before)stats.changes++;return matched!=before;}
+ bool reselect(bool describeMiss=true){int before=matched;draws(describeMiss);if(matched!=before)stats.changes++;return matched!=before;}
  // The finite-state analysis of the loaded logic (it sets variables while it runs and puts them back).
  migoto::ImportScan scan(){return migoto::ImportScan(engine);}
  std::string miss;            // why the last miss matched nothing: per differing part, what the closest frame has and what is selected
@@ -242,7 +258,7 @@ private:
    case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
    case migoto::Ref::Mod:{auto it=spec.resources.find(r.resource);return it==spec.resources.end()?"unknown:"+r.resource:it->second;}}
   return "?";}
- void draws(){
+ void draws(bool describeMiss=true){
   for(auto& p:passes)current[p.name]=engine.draw(p.draw);
   // The frame shown now stays while it still matches (identical frames are common); else the first that matches.
   std::map<std::string,std::string> now;for(auto& d:spec.parts)now[d.first]=signature(d.first);
@@ -250,7 +266,9 @@ private:
   if(matched>=0&&fits(size_t(matched)))return;
   for(size_t f=0;f<spec.choices.size();f++)if(fits(f)){matched=int(f);return;}
   // No frame has this selection: name the closest frame (most parts equal) and each part that differs.
-  stats.misses++;size_t best=0,bestSame=0;for(size_t f=0;f<spec.choices.size();f++){size_t same=0;for(auto& d:spec.choices[f])same+=now[d.first]==d.second;if(same>bestSame||f==0){best=f;bestSame=same;}}
+  stats.misses++;
+  if(!describeMiss)return;
+  size_t best=0,bestSame=0;for(size_t f=0;f<spec.choices.size();f++){size_t same=0;for(auto& d:spec.choices[f])same+=now[d.first]==d.second;if(same>bestSame||f==0){best=f;bestSame=same;}}
   miss="最接近的预先转换帧为第 "+std::to_string(best)+" 帧（"+std::to_string(now.size())+" 个部件中 "+std::to_string(bestSame)+" 个相同）";
   if(!spec.choices.empty())for(auto& d:spec.choices[best])if(now[d.first]!=d.second){auto shorten=[](const std::string& t){return t.size()>400?t.substr(0,400)+"...":t;};miss+="；"+d.first+"：预先转换的为 "+shorten(d.second)+"，当前选中 "+shorten(now[d.first]);}}
 };

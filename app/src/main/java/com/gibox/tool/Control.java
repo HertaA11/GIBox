@@ -152,13 +152,27 @@ public final class Control {
     }
     /** Variant choice per model, read by the runtime from control.json "variables". */
     public static synchronized void setVariable(String pkg, String model, String var, int value) throws Exception {
-        JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
-        JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); m.put(var, value); all.put(model, m); j.put("variables", all); save(pkg, j);
+        setVariables(pkg, model, java.util.Collections.singletonMap(var, value));
     }
     /** Several variables of one model in one write (显示替换 can change more than one). */
     public static synchronized void setVariables(String pkg, String model, java.util.Map<String, Integer> values) throws Exception {
-        JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
-        JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); for (java.util.Map.Entry<String, Integer> e : values.entrySet()) m.put(e.getKey(), (int) e.getValue()); all.put(model, m); j.put("variables", all); save(pkg, j);
+        JSONObject j = load(pkg);
+        updateVariables(j, model, values);
+        save(pkg, j);
+    }
+    private static void updateVariables(JSONObject j, String model, java.util.Map<String, Integer> values) throws Exception {
+        if (values.isEmpty()) return;
+        long revision = Math.max(System.currentTimeMillis(), j.optLong("variableEditSeq", 0) + 1);
+        JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
+        JSONObject edits = j.optJSONObject("variableEdits"); if (edits == null) edits = new JSONObject();
+        JSONObject vars = all.optJSONObject(model); if (vars == null) vars = new JSONObject();
+        JSONObject marks = edits.optJSONObject(model); if (marks == null) marks = new JSONObject();
+        for (java.util.Map.Entry<String, Integer> entry : values.entrySet()) {
+            vars.put(entry.getKey(), entry.getValue());
+            marks.put(entry.getKey(), revision);
+        }
+        all.put(model, vars); j.put("variables", all);
+        edits.put(model, marks); j.put("variableEdits", edits); j.put("variableEditSeq", revision);
     }
     /** A press of a model's [Key] (model.json logic.keys), read by the runtime from control.json "keys": numbered from
      *  "keySeq", the last 16 per model kept; the runtime takes each number once and ignores the ones there at game start. */
@@ -175,7 +189,7 @@ public final class Control {
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);
         if (select >= 0) p.put("select", select); if (hold != null) p.put("hold", hold); keep.put(p);
         all.put(model, keep); j.put("keys", all);
-        if(!values.isEmpty()){JSONObject vars=j.optJSONObject("variables");if(vars==null)vars=new JSONObject();JSONObject mine=vars.optJSONObject(model);if(mine==null)mine=new JSONObject();for(java.util.Map.Entry<String,Integer> entry:values.entrySet())mine.put(entry.getKey(),entry.getValue());vars.put(model,mine);j.put("variables",vars);}
+        updateVariables(j, model, values);
         save(pkg, j);
     }
     public static int variable(String pkg, String model, String var, int fallback) {
@@ -187,6 +201,7 @@ public final class Control {
         public long boneRefreshRequest; public int boneRefreshCharacter; public String boneRefreshState = "", boneRefreshDetail = "";
         /** Per model the logic core runs, its keys in model.json order: see KeyState. */
         public final java.util.Map<String, List<KeyState>> keys = new java.util.HashMap<>();
+        public final java.util.Map<String, java.util.Map<String, Integer>> liveVariables = new java.util.HashMap<>();
     }
     /** A key as the logic core has it now: a cycle's preset whose values are in effect (current, -1: none, as 3DMigoto's
      *  smart cycle resyncs), whether an activate / toggle / hold key is on (active) and whether its values are in effect (matches). */
@@ -216,6 +231,16 @@ public final class Control {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();
                 for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
                 st.keys.put(model, out);
+            }
+            JSONObject live = j.optJSONObject("liveVariables");
+            if (live != null) for (java.util.Iterator<String> it = live.keys(); it.hasNext(); ) {
+                String model = it.next();
+                JSONObject values = live.optJSONObject(model); if (values == null) continue;
+                java.util.Map<String, Integer> out = new java.util.HashMap<>();
+                for (java.util.Iterator<String> names = values.keys(); names.hasNext(); ) {
+                    String name = names.next(); out.put(name, values.optInt(name, 0));
+                }
+                st.liveVariables.put(model, out);
             }
         } catch (Exception ignored) {}
         return st;

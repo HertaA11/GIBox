@@ -355,10 +355,12 @@ endif
                           "kind=drawindexed;count=9;start=6;base=0;ib=modib;position=rest;blend=weights;|"}}};
  profile.logic=logic;profile.logicPasses={{&logic->passes.back(),{}}};
  profile.persistFile="fixture/logic-persist/Beta.json";
+ profile.variants.vars.push_back({"$mode",{0,1}});
+ T().setSkinChoices({{"Beta",{{"$mode",0}}}},{{"Beta",{{"$mode",1}}}});
  profile.iniDraws[0][0].images={~0u,~0u,~0u};
  std::swap(profile.iniDraws[0][0],profile.iniDraws[0][1]); // Row order inherited from another outfit.
  indexLogicRows(profile.logicPasses.front(),*logic,profile.iniDraws.front());
- T().logicResources=true;T().skinLogic=true;
+ T().logicResources=true;
  const auto queue=fake<VkQueue>(999);
  tintState().queues[queue]={d,8};
  logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
@@ -371,13 +373,18 @@ endif
  logicOnQueuePresent(queue,nullptr);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  auto saves=T().logicSaves("fixture/logic-persist/");
- assert(saves.size()==1&&saves.at(profile.persistFile)->values.at("$mode")==1);
+ assert(saves.size()==1&&saves.at(profile.persistFile)->values.at("$mode")==1&&saves.at(profile.persistFile)->appEdits.at("$mode")==1);
  T().logicWritten(profile.persistFile,saves.at(profile.persistFile));
- T().skinLogic=false;logicOnQueuePresent(queue,nullptr);
+ assert(T().logicStatus().at("Beta").keys.front().current==0);
+ T().setSkinReplacement(true,false,{"Beta"});logicOnQueuePresent(queue,nullptr);
  assert(dev.logic.empty());
- T().skinLogic=true;onCmdDrawIndexed(c,26226,1,0,0,0);logicOnQueuePresent(queue,nullptr);
+ T().setSkinReplacement(true,true,{"Beta"});onCmdDrawIndexed(c,26226,1,0,0,0);logicOnQueuePresent(queue,nullptr);
  assert(dev.logic.at(logic.get()).driver.restoredCount()==1);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
+ T().setSkinChoices({{"Beta",{{"$mode",0}}}},{{"Beta",{{"$mode",2}}}});
+ logicOnQueuePresent(queue,nullptr);
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{204,204,2000,14,101,200,201,26226,204,204,2000,23,101,200,201}));
  std::cout<<"Vulkan draw replacement: PASS (scoped textures, skinned vertex and index rebind, queue ownership, restoration and master switch)\n";
 }
 static void ordinaryTextureTrial(){
@@ -1085,6 +1092,40 @@ static void animationFrameTrial(){
  assert(tracker.skinFrame(1)==2);
  dev.renderFrame=5;selectSkinFrames(&dev,true);
  assert(tracker.skinFrame(1)==1);
+ // A package with INI frame signatures follows Present instead of the legacy sequence.
+ auto logic=std::make_shared<ms::LogicSpec>();
+ logic->files.push_back({"","",R"ini(
+[Constants]
+global $frame = 0
+[Present]
+$frame = 1
+[TextureOverrideBody]
+hash = 10
+handling = skip
+ib = ResourceMesh
+if $frame == 0
+drawindexed = 3, 0, 0
+else
+drawindexed = 3, 3, 0
+endif
+[ResourceMesh]
+)ini"});
+ logic->passes={{"Body",{{"ib",0x10}},{"ib"},{}}};
+ logic->parts["Body"]={{"ib","Body","ib"}};
+ logic->resources["resourcemesh"]="mesh";
+ logic->choices={{{"Body","kind=drawindexed;count=3;start=0;base=0;ib=mesh;|"}},
+                 {{"Body","kind=drawindexed;count=3;start=3;base=0;ib=mesh;|"}}};
+ for(auto profile:{1,2}){sharedSkins[profile].logic=logic;sharedSkins[profile].animated=true;}
+ auto& driver=dev.logic.try_emplace(logic.get(),logic,"",nullptr,ms::LogicDriver::Source::Replay).first->second.driver;
+ assert(driver.frame()==0);
+ dev.skin.profiles[2].ready=false;
+ driver.present(1.0);driver.reselect(false);
+ assert(driver.frame()==1);
+ selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==1);
+ dev.skin.profiles[2].ready=true;
+ selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==2);
  skinAnimations.clear();selectSkinFrames(&dev);
  assert(tracker.skinFrame(2)==2&&dev.animationClocks.empty());
  std::cout<<"Vulkan animation: PASS (waits for cached frames, Present steps geometry profiles, stable republish)\n";

@@ -60,7 +60,7 @@ struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=fal
 // auto (0.7.60): the game's own per-renderer instance is written in place (its effects keep running on it); a loaded asset
 // or a material another renderer shows is copied first, and the game's instance made from that copy is followed in place.
 struct TexModControl {std::string strategy="auto",lod="full",paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;long long testRequest=0;std::vector<std::string> testStrategies{"auto","direct","clone"},vulkanCompatibility;int observeMs=4000;};
-struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;Experiments exp;bool sharedChoices=false,enabled=false,useUnityModels=false,lodPin=true,hideUid=false,npcModels=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,renderMark=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;};
+struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;Experiments exp;bool sharedChoices=false,enabled=false,useUnityModels=false,lodPin=true,hideUid=false,npcModels=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,renderMark=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -81,6 +81,7 @@ ControlState parseControl(const std::string& raw){
  if(s.refreshBones){s.refreshBonesCharacter=unsigned(refreshId);}
  const auto& vars=c.at("variables");require(vars.type==Json::Object||vars.type==Json::Null,"variables 不是对象");
  for(auto& model:vars.object){require(model.second.type==Json::Object,"variables 不是对象");for(auto& kv:model.second.object){require(kv.first.size()>1&&kv.first[0]=='$',"变量名无效");auto n=integerOf(kv.second);require(std::abs(n)<=1000000,"变量值无效");s.variables[model.first][kv.first]=int(n);}}
+ s.variableEdits=vkcap::skinChoiceEditsOf(c);
  const auto& keys=c.at("keys");require(keys.type==Json::Object||keys.type==Json::Null,"keys 不是对象");
  for(auto& model:keys.object){require(model.second.type==Json::Array&&model.second.array.size()<=32,"按键列表无效");
   for(auto& k:model.second.array){require(k.type==Json::Object,"按键项无效");KeyPress x;x.seq=integerOf(k.at("seq"));auto file=integerOf(k.at("file"));require(x.seq>0&&file>=0&&file<64,"按键序号或文件无效");x.file=size_t(file);
@@ -329,7 +330,7 @@ struct Runtime::Impl {
    const auto label=std::filesystem::path(file).stem().string();
    try{
     std::filesystem::create_directories(dir);
-    writeAtomic(file,logicPersistText(state->main,state->values));
+    writeAtomic(file,logicPersistText(state->main,state->values,state->appEdits));
     capture.logicWritten(file,state);
     log("logic-persist-saved",label+"：已保存持久变量 "+std::to_string(state->values.size())+" 个");
    }catch(const std::exception& ex){log("logic-persist-error",label+"："+ex.what());}
@@ -3535,11 +3536,25 @@ struct Runtime::Impl {
   }
   // The keys of each model the logic core runs: a cycle's current preset, an activate key in effect, a toggle / hold on.
   // Only the rest of the status goes to the log: a key the mod's own program moves would otherwise log every change.
-  std::string ks;for(auto& set:sets){if(!set->logic.driver)continue;std::string one;
-   for(auto& k:set->logic.driver->keyStates())one+=std::string(one.empty()?"":",")+"{\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
-   ks+=std::string(ks.empty()?"":",")+quote(set->name)+":["+one+"]";}
+  auto logic=ctl.enabled&&!ctl.useUnityModels?vkcap::tracker().logicStatus():std::map<std::string,vkcap::ModelLogicStatus>{};
+  std::string ks,vars;
+  auto keysOf=[&](const auto& name,const auto& keys){
+   std::string one;
+   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
+   ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
+  };
+  for(const auto& [name,model]:logic){
+   if(std::find(ctl.selected.begin(),ctl.selected.end(),name)==ctl.selected.end())continue;
+   keysOf(name,model.keys);
+   std::string values;
+   for(const auto& [var,value]:model.variables){values+=(values.empty()?"":",")+quote(var)+":"+std::to_string(value);}
+   vars+=(vars.empty()?"":",")+quote(name)+":{"+values+"}";
+  }
+  for(auto& set:sets){
+   if(set->logic.driver&&!logic.count(set->name)){keysOf(set->name,set->logic.driver->keyStates());}
+  }
   s.pop_back();s+=",\"boneRefreshRequest\":"+std::to_string(ctl.refreshBones)+",\"boneRefreshCharacter\":"+std::to_string(ctl.refreshBonesCharacter)+",\"boneRefreshState\":"+quote(refreshState)+",\"boneRefreshDetail\":"+quote(refreshDetail)+"}";
-  std::string full=s;full.pop_back();full+=",\"keys\":{"+ks+"}}";
+  std::string full=s;full.pop_back();full+=",\"keys\":{"+ks+"},\"liveVariables\":{"+vars+"}}";
   if(full==lastStatus&&bindingNow<statusHeartbeatAt)return;
   lastStatus=full;statusHeartbeatAt=bindingNow+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
@@ -3584,40 +3599,43 @@ struct Runtime::Impl {
   if(c){bool diagnosticOnly=c->enabled==ctl.enabled&&c->useUnityModels==ctl.useUnityModels&&c->selected==ctl.selected&&c->variables==ctl.variables&&c->exportBones==ctl.exportBones&&c->refreshBones==ctl.refreshBones&&c->refreshBonesCharacter==ctl.refreshBonesCharacter&&(c->renderMark!=ctl.renderMark||c->logLevel!=ctl.logLevel||c->keys!=ctl.keys);
    if(!(c->exp==ctl.exp))log("experiments",c->exp.text());
    if(c->useUnityModels!=ctl.useUnityModels)log("model-backend",c->useUnityModels?"Unity":"Vulkan");
-   auto previousVars=ctl.variables==c->variables;
-   const bool finishLogic=ctl.exp.logicCore&&(!c->exp.logicCore||(ctl.enabled&&!c->enabled)||ctl.useUnityModels!=c->useUnityModels||ctl.selected!=c->selected);
+   const bool choicesChanged=ctl.variables!=c->variables||ctl.variableEdits!=c->variableEdits;
+   const bool changedBackend=ctl.useUnityModels!=c->useUnityModels;
+   const bool finishLogic=(ctl.useUnityModels&&ctl.exp.logicCore&&!c->exp.logicCore)||
+    (ctl.enabled&&!c->enabled)||changedBackend||ctl.selected!=c->selected;
    ctl=*c;synthesis.setEnabled(ctl.synthesisButton);
    auto& capture=vkcap::tracker();
    if(capture.renderTextures){
     capture.setRenderReplacement(ctl.enabled,ctl.selected,ctl.loadingFit);
-    if(!previousVars||!std::atomic_load(&capture.skinChoices)){capture.setSkinChoices(ctl.variables);}
+    if(choicesChanged||!std::atomic_load(&capture.skinChoices)){capture.setSkinChoices(ctl.variables,ctl.variableEdits);}
    }
    if(capture.allSkins){
     capture.setSkinReplacement(ctl.enabled,!ctl.useUnityModels,ctl.selected);
-    if(!previousVars||!std::atomic_load(&capture.skinChoices))capture.setSkinChoices(ctl.variables);
-    capture.skinLogic.store(ctl.exp.logicCore,std::memory_order_relaxed);
-    capture.skinSharedChoices.store(ctl.sharedChoices,std::memory_order_relaxed);
-    if(!ctl.useUnityModels&&capture.routesReady.load(std::memory_order_acquire)){
-     std::vector<vkcap::SkinKey> keys;
-     for(const auto& mod:ctl.keys){
-      if(!capture.hasSkin(mod.first))continue;
-      auto& seen=keySeen[mod.first];
-      for(const auto& key:mod.second){
-       if(key.seq<=seen)continue;
-       seen=key.seq;
-       if(ctl.enabled&&ctl.exp.logicCore&&std::find(ctl.selected.begin(),ctl.selected.end(),mod.first)!=ctl.selected.end()){
-        keys.push_back({mod.first,key.section,key.file,key.select,key.hold,key.back});
-       }
-      }
-     }
-     if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
-    }
+    if(!capture.renderTextures&&(choicesChanged||!std::atomic_load(&capture.skinChoices))){capture.setSkinChoices(ctl.variables,ctl.variableEdits);}
+    if(changedBackend||(finishLogic&&!ctl.enabled)){capture.publishLogicStatus({});capture.takeSkinKeys();}
    }
    else capture.setPaimonReplacement(ctl.enabled&&!(ctl.useUnityModels&&capture.skinnedModel),ctl.tex.paimonTint,capture.skinnedModel?ctl.tex.paimonMeshMod:ctl.tex.paimonTextureMod);
    if(finishLogic){worker.post([this]{flushLogicPersist();});}
    if(!diagnosticOnly){failed.clear();attempts.clear();skipped.clear();notes.clear();findOff=false;findFails=0;findAt=0;discoverAt=0;staleNote.clear();bindingRejected.clear();bindingStamp.clear();}}
 
   if(!cerr.empty())log("control-error",cerr);}
+ void routeVulkanKeys(){
+  auto& capture=vkcap::tracker();
+  if(ctl.useUnityModels||ctl.keys.empty()||!capture.allSkins||!capture.routesReady.load(std::memory_order_acquire))return;
+  std::vector<vkcap::SkinKey> keys;
+  for(const auto& [mod,input]:ctl.keys){
+   auto& seen=keySeen[mod];
+   if(std::none_of(input.begin(),input.end(),[&](const auto& key){return key.seq>seen;}))continue;
+   if(!capture.hasSkin(mod))continue;
+   const bool active=ctl.enabled&&std::find(ctl.selected.begin(),ctl.selected.end(),mod)!=ctl.selected.end();
+   for(const auto& key:input){
+    if(key.seq<=seen)continue;
+    seen=key.seq;
+    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back});}
+   }
+  }
+  if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
+ }
  // The step a failing tick was in, for tick-error (0.7.106: a whole minute of "托管数组超出上限" said nothing more).
  const char* tickPhase="";std::string tickErrorSaid;uint64_t tickErrorAt=0,perfReportAt=0;unsigned tickErrorRepeats=0;
  void tick(uint64_t now){if(inTick)return;bindingNow=now;if(now<next){guard(now);animationTick(now);return;}inTick=true;next=now+100;tickPhase="开始";
@@ -3650,6 +3668,7 @@ struct Runtime::Impl {
     const auto split=line.find(' ');log(line.substr(0,split),line.substr(split+1));
    }
 #endif
+   routeVulkanKeys();
    auto unityImageSelection=ctl.selected;
    unityImageSelection.erase(std::remove_if(unityImageSelection.begin(),unityImageSelection.end(),[](const auto& name){return vkcap::tracker().ownsRenderMod(name);}),unityImageSelection.end());
    try{loading.tick(ctl.enabled,unityImageSelection,ctl.loadingFit);}catch(const std::exception& ex){if(loadingError!=ex.what()){loadingError=ex.what();log("loading-image-error",loadingError);}}

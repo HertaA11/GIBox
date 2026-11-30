@@ -160,9 +160,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
     for(const auto& model:c.at("variables").object)for(const auto& var:model.second.object)
      if(var.second.type==ms::Json::Number&&std::abs(var.second.number)<=1000000&&var.second.number==std::floor(var.second.number))
       choices[model.first][var.first]=int(var.second.number);
-    tracker.setSkinChoices(choices);
-    tracker.skinLogic.store(c.at("experiments").at("logicCore").boolean,std::memory_order_relaxed);
-    tracker.skinSharedChoices.store(c.at("sharedModControl").boolean,std::memory_order_relaxed);
+    tracker.setSkinChoices(choices,ms::vkcap::skinChoiceEditsOf(c));
     paimonTint=flag("vulkanPaimonTint");
     const auto& skin=t.at("vulkanPaimonModel");skinned=skin.type==ms::Json::String&&!skin.string.empty();
     const auto& preset=skinned?skin:t.at("vulkanPaimonTextures");

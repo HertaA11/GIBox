@@ -334,7 +334,8 @@ inline std::shared_ptr<Texture> texture(const Json& t,Blob& blob,const std::stri
 
 /** Reads and checks a model folder. Nothing partially valid is returned: any problem throws with what and where. */
 // allTextures=false: geometry and texture positions only; readTextures() fetches the pixels that are needed.
-inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allTextures=true,bool verify=true,int animationFrame=-1,const std::string& expectedGeneration=""){
+inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allTextures=true,bool verify=true,int animationFrame=-1,
+                                                const std::string& expectedGeneration="",bool allowIncompleteLogic=false){
  auto m=JsonParser(manifestText(dir)).parse();checkFormat(m);
  if(!expectedGeneration.empty())require(jstr(m,"generation",64)==expectedGeneration,"动画转换结果在加载期间发生变化");
  auto animation=animationOf(m);if(animationFrame>=0){require(size_t(animationFrame)<animation.frames.size(),"动画帧编号无效");m.object["parts"]=animation.frames[size_t(animationFrame)].parts;}
@@ -372,7 +373,16 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
   require(safeName(x.renderer),"贴图替换的渲染器名称无效："+x.renderer);require(it!=out->materials.end()&&it->second.mainRef.present(),"贴图替换的材质无效："+x.material);
   for(auto& y:out->swaps){require(y.renderer!=x.renderer,"贴图替换的渲染器重复："+x.renderer);}
   out->swaps.push_back(x);}
- out->blobSize=size;out->blobCrc=crc;if(animationFrame<0){out->logic=logicOf(m,dir,animation,out->variants);out->animation=std::move(animation);}
+ out->blobSize=size;out->blobCrc=crc;
+ if(animationFrame<0){
+  try{out->logic=logicOf(m,dir,animation,out->variants);}
+  catch(const std::exception& e){
+   if(!allowIncompleteLogic)throw;
+   out->logic.driven=m.at("logic").at("driven").boolean;
+   out->logic.unsupported=e.what();
+  }
+  out->animation=std::move(animation);
+ }
  const auto& parts=jarr(m,"parts",1,model::maxParts);
  for(size_t pi=0;pi<parts.size();pi++){const auto& p=parts[pi];const auto& ps=summary.parts[pi];PartFile f;
   unsigned n=unsigned(juint(p,"vertices",1,model::maxVertices)),ni=unsigned(juint(p,"indices",3,model::maxIndices));require(ni%3==0,ps.name+"：索引数不是 3 的倍数");
