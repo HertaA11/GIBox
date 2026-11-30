@@ -12,14 +12,17 @@
 #include <mutex>
 #include <sstream>
 #include <tuple>
+#include <utility>
 
 namespace ms::vkshader {
 constexpr size_t maxModuleBytes=4u<<20;
 struct Resource {
  VkDescriptorType type;
  unsigned count,bytes,dimension,depth,arrayed,multisampled,format;
+ bool readOnly=false;
  bool compatible(const Resource& base)const{
   return type==base.type&&count==base.count&&bytes<=base.bytes&&
+         (type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||readOnly||!base.readOnly)&&
          std::tie(dimension,depth,arrayed,multisampled,format)==
          std::tie(base.dimension,base.depth,base.arrayed,base.multisampled,base.format);
  }
@@ -86,7 +89,11 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
    }
    require(row.count&&row.count<=256,"不支持无固定长度的 Shader 描述符数组");
    const auto& image=row.image;
-   Resource binding{type,row.count,row.block.size,unsigned(image.dim),image.depth,image.arrayed,image.ms,unsigned(image.image_format)};
+   const auto readOnly=SPV_REFLECT_DECORATION_NON_WRITABLE;
+   Resource binding{type,row.count,row.block.size,unsigned(image.dim),image.depth,image.arrayed,image.ms,unsigned(image.image_format),
+                    bool((row.decoration_flags|row.block.decoration_flags)&readOnly)||
+                    (row.block.member_count&&std::all_of(row.block.members,row.block.members+row.block.member_count,
+                     [=](const auto& member){return bool(member.decoration_flags&readOnly);} ))};
    require(result.resources.emplace(Interface::Slot{set.set,row.binding},binding).second,
            "Shader 描述符重复，请显式指定 Vulkan set 和 binding");
   }
@@ -107,12 +114,29 @@ template<class Map>bool subset(const Map& want,const Map& have){
   const auto it=have.find(row.first);return it!=have.end()&&it->second==row.second;
  });
 }
-inline void checkBindings(const Interface& shader,const Interface& game){
+struct ExtraBinding {
+ unsigned binding;
+ VkShaderStageFlags stages;
+ Resource resource;
+};
+inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
+                          unsigned appendSet,std::map<unsigned,ExtraBinding>& extra){
  require(std::includes(game.capabilities.begin(),game.capabilities.end(),shader.capabilities.begin(),shader.capabilities.end())&&
          std::includes(game.extensions.begin(),game.extensions.end(),shader.extensions.begin(),shader.extensions.end()),
          "Shader 需要原阶段未验证的 SPIR-V 能力或扩展");
  for(const auto& [slot,res]:shader.resources){
   const auto old=game.resources.find(slot);
+  if(old==game.resources.end()&&slot.first==appendSet){
+   require(res.count==1&&slot.second<1024,"新增描述符只支持独立绑定");
+   require(res.type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||res.readOnly,"新增 StorageBuffer 需要只读访问");
+   const bool image=res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||res.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   require(!image||(res.dimension==SpvDim2D&&!res.depth&&!res.arrayed&&!res.multisampled),"新增图像仅支持普通 2D 贴图");
+   auto [entry,inserted]=extra.try_emplace(slot.second,ExtraBinding{slot.second,stage,res});
+   require(inserted||(res.compatible(entry->second.resource)&&entry->second.resource.compatible(res)),
+           "VS 和 PS 的新增描述符类型不同");
+   entry->second.stages|=stage;
+   continue;
+  }
   require(old!=game.resources.end()&&res.compatible(old->second),
           "描述符 set="+std::to_string(slot.first)+" binding="+std::to_string(slot.second)+" 与游戏阶段不兼容");
  }
@@ -139,6 +163,7 @@ struct State {
  std::optional<VkCompareOp> depthCompare;
  std::optional<VkCullModeFlags> cull;
  std::optional<VkFrontFace> front;
+ std::optional<VkPrimitiveTopology> topology;
  std::optional<VkStencilOpState> stencilFront,stencilBack;
  std::optional<uint32_t> stencilRead,stencilWrite,stencilRef;
  std::optional<VkSampleMask> sampleMask;
@@ -246,6 +271,14 @@ inline State parseState(const migoto::Section& section){
   }else if(key=="front"){
    require(value=="clockwise"||value=="counterclockwise","无效的 front");
    state.front=value=="clockwise"?VK_FRONT_FACE_CLOCKWISE:VK_FRONT_FACE_COUNTER_CLOCKWISE;state.rasterTouched=true;
+  }else if(key=="topology"){
+   static const std::map<std::string,VkPrimitiveTopology> modes{
+    {"point_list",VK_PRIMITIVE_TOPOLOGY_POINT_LIST},{"pointlist",VK_PRIMITIVE_TOPOLOGY_POINT_LIST},
+    {"line_list",VK_PRIMITIVE_TOPOLOGY_LINE_LIST},{"linelist",VK_PRIMITIVE_TOPOLOGY_LINE_LIST},
+    {"line_strip",VK_PRIMITIVE_TOPOLOGY_LINE_STRIP},{"linestrip",VK_PRIMITIVE_TOPOLOGY_LINE_STRIP},
+    {"triangle_list",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},{"trianglelist",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
+    {"triangle_strip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},{"trianglestrip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP}};
+   state.topology=named(modes,value,"d3d11_primitive_topology_");
   }else if(key=="scissor_enable"&&boolValue(value)){
    // The original Vulkan pipeline already clips to its scissor.
   }else if(key=="alpha_to_coverage"){state.coverage=boolValue(value);state.blendTouched=true;}
@@ -297,11 +330,21 @@ struct GraphicsStage {
   return reflection;
  }
 };
+struct SetLayout {
+ VkDescriptorSetLayout handle{};
+ std::vector<VkDescriptorSetLayoutBinding> bindings;
+ std::atomic<bool> alive{true};
+};
+struct PipelineLayout {
+ std::vector<std::shared_ptr<const SetLayout>> sets;
+ std::vector<VkPushConstantRange> push;
+};
 struct Graphics {
  VkGraphicsPipelineCreateInfo state{};
  VkPipelineRenderingCreateInfo rendering{};
  bool dynamicRendering=false;
  std::atomic<bool> alive{true};
+ std::shared_ptr<const PipelineLayout> layout;
  Attachments attachments;
  std::array<GraphicsStage,2> stages;
  VkPipelineVertexInputStateCreateInfo vertex{};
@@ -390,11 +433,57 @@ struct BuildApi {
  PFN_vkCreateGraphicsPipelines createPipeline=nullptr;
  PFN_vkDestroyPipeline destroyPipeline=nullptr;
  PFN_vkGetPhysicalDeviceFormatProperties format=nullptr;
+ PFN_vkCreateDescriptorSetLayout createSetLayout=nullptr;
+ PFN_vkDestroyDescriptorSetLayout destroySetLayout=nullptr;
+ PFN_vkCreatePipelineLayout createLayout=nullptr;
+ PFN_vkDestroyPipelineLayout destroyLayout=nullptr;
+ PFN_vkGetPhysicalDeviceProperties properties=nullptr;
 };
 struct Variant {
  VkPipeline handle{};
  std::string reason;
+ VkPipelineLayout layout{};
+ VkDescriptorSetLayout setLayout{};
+ unsigned set=0;
+ std::vector<ExtraBinding> extra{};
 };
+inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
+ if(variant.handle){api.destroyPipeline(device,variant.handle,nullptr);}
+ if(variant.layout){api.destroyLayout(device,variant.layout,nullptr);}
+ if(variant.setLayout){api.destroySetLayout(device,variant.setLayout,nullptr);}
+}
+inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vector<VkDescriptorSetLayoutBinding>& extra,
+                                     const VkPhysicalDeviceLimits& limits){
+ using Counts=std::array<uint64_t,5>; // Samplers, UBOs, SSBOs, sampled images, all resources.
+ std::array<Counts,3> counts{};
+ auto add=[&](const auto& b){
+  auto count=[&](Counts& total){
+   const auto n=b.descriptorCount;
+   switch(b.descriptorType){
+    case VK_DESCRIPTOR_TYPE_SAMPLER:total[0]+=n;break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:total[1]+=n;break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:total[2]+=n;break;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:total[0]+=n;[[fallthrough]];
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:total[3]+=n;break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:break;
+    default:throw std::runtime_error("原始描述符类型无法验证设备上限");
+   }
+   if(b.descriptorType!=VK_DESCRIPTOR_TYPE_SAMPLER){total[4]+=n;}
+  };
+  count(counts[0]);
+  if(b.stageFlags&VK_SHADER_STAGE_VERTEX_BIT){count(counts[1]);}
+  if(b.stageFlags&VK_SHADER_STAGE_FRAGMENT_BIT){count(counts[2]);}
+ };
+ for(const auto& set:layout.sets){for(const auto& binding:set->bindings){add(binding);}}
+ for(const auto& binding:extra){add(binding);}
+ const Counts setMax{limits.maxDescriptorSetSamplers,limits.maxDescriptorSetUniformBuffers,
+                     limits.maxDescriptorSetStorageBuffers,limits.maxDescriptorSetSampledImages,UINT64_MAX};
+ const Counts stageMax{limits.maxPerStageDescriptorSamplers,limits.maxPerStageDescriptorUniformBuffers,
+                       limits.maxPerStageDescriptorStorageBuffers,limits.maxPerStageDescriptorSampledImages,limits.maxPerStageResources};
+ for(unsigned i=0;i<counts.size();i++){
+  for(unsigned j=0;j<counts[i].size();j++){require(counts[i][j]<=(i?stageMax:setMax)[j],"新增描述符超过设备管线限制");}
+ }
+}
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
                       const std::vector<ShaderPtr>& stack,const BuildApi& api){
  try{
@@ -402,6 +491,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
   auto raster=game.raster;
+  auto assembly=game.assembly;
   auto depth=game.depth;
   auto blends=game.blends;
   auto blend=game.blend;
@@ -432,6 +522,14 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
    const auto& s=shader->state;
+   if(s.topology){
+    require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
+            (!assembly.primitiveRestartEnable||*s.topology==assembly.topology),"拓扑覆盖与原管线的动态拓扑或重启索引不兼容");
+    const auto triangle=[](auto type){return type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;};
+    require(*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
+            "CustomShader 无法切换图元类别");
+    assembly.topology=*s.topology;
+   }
    if(s.rasterTouched){
     require(!extendedDynamic(),"光栅覆盖与游戏扩展动态状态不兼容");
     if(!s.rasterMerge){
@@ -524,20 +622,53 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(game.depth.depthTestEnable||!depth.depthTestEnable||game.attachments.depth!=VK_FORMAT_UNDEFINED,"深度附件无法确认");
    require(game.depth.stencilTestEnable||!depth.stencilTestEnable||game.attachments.stencil!=VK_FORMAT_UNDEFINED,"模板附件无法确认");
   }
+  std::map<unsigned,ExtraBinding> extra;
+  const unsigned appendSet=game.layout?unsigned(game.layout->sets.size()):UINT32_MAX;
   if(vertex||fragment){
    const auto& oldVS=game.stages[0].bindings();
    const auto& oldPS=game.stages[1].bindings();
    if(vertex){
     require(subset(vertex->bindings.input,oldVS.input),"VS 输入与原始顶点布局不兼容");
-    checkBindings(vertex->bindings,oldVS);
+    checkBindings(vertex->bindings,oldVS,VK_SHADER_STAGE_VERTEX_BIT,appendSet,extra);
    }
    if(fragment){
     require(fragment->bindings.output==oldPS.output,"PS 输出与原始颜色附件不兼容");
-    checkBindings(fragment->bindings,oldPS);
+    checkBindings(fragment->bindings,oldPS,VK_SHADER_STAGE_FRAGMENT_BIT,appendSet,extra);
    }
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
    require(subset(ps.input,vs.output),"VS / PS 阶段接口不兼容");
+  }
+  struct LayoutOwner {
+   VkDevice device;
+   const BuildApi& api;
+   Variant setup{};
+   ~LayoutOwner(){release(device,api,setup);}
+  } added{device,api};
+  if(!extra.empty()){
+   require(game.layout&&physical&&api.properties&&api.createSetLayout&&api.destroySetLayout&&api.createLayout&&api.destroyLayout,
+           "缺少可重建的原始 PipelineLayout");
+   VkPhysicalDeviceProperties properties{};api.properties(physical,&properties);
+   require(appendSet<8&&appendSet<properties.limits.maxBoundDescriptorSets&&extra.size()<=12,"新增描述符数量超过支持范围");
+   std::vector<VkDescriptorSetLayoutBinding> bindings;
+   std::vector<VkDescriptorSetLayout> layouts;
+   for(const auto& set:game.layout->sets){
+    require(set->alive.load(std::memory_order_acquire),"原始 DescriptorSetLayout 已释放");
+    layouts.push_back(set->handle);
+   }
+   for(const auto& [binding,desc]:extra){
+    bindings.push_back({binding,desc.resource.type,1,desc.stages,nullptr});
+    added.setup.extra.push_back(desc);
+   }
+   validateDescriptorLimits(*game.layout,bindings,properties.limits);
+   const VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,
+                                                 uint32_t(bindings.size()),bindings.data()};
+   require(api.createSetLayout(device,&setInfo,nullptr,&added.setup.setLayout)==VK_SUCCESS,"无法创建自定义 DescriptorSetLayout");
+   layouts.push_back(added.setup.setLayout);
+   const VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,uint32_t(layouts.size()),layouts.data(),
+                                                 uint32_t(game.layout->push.size()),game.layout->push.data()};
+   require(api.createLayout(device,&layoutInfo,nullptr,&added.setup.layout)==VK_SUCCESS,"无法创建自定义 PipelineLayout");
+   added.setup.set=appendSet;
   }
   // No shader modules, source buffers or Vulkan descriptions are borrowed from the game's create call.
   struct Modules {
@@ -563,6 +694,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
   }
   auto state=game.state;
+  if(added.setup.layout){state.layout=added.setup.layout;}
   auto rendering=game.rendering;
   if(game.dynamicRendering){
    rendering.pColorAttachmentFormats=game.attachments.color.empty()?nullptr:game.attachments.color.data();
@@ -574,13 +706,17 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   auto dyn=game.dynamic;dyn.pDynamicStates=game.dynamicStates.data();
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();
   blend.pAttachments=blends.empty()?nullptr:blends.data();
-  state.stageCount=stages.size();state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&game.assembly;
+  state.stageCount=stages.size();state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
   state.pViewportState=&viewport;state.pRasterizationState=&raster;state.pMultisampleState=&samples;
   state.pDepthStencilState=game.depthPresent?&depth:nullptr;state.pColorBlendState=&blend;
   state.pDynamicState=game.dynamicStates.empty()?nullptr:&dyn;
   VkPipeline result{};
   const auto status=api.createPipeline(device,{},1,&state,nullptr,&result);
-  if(status==VK_SUCCESS&&result)return {result,{}};
+  if(status==VK_SUCCESS&&result){
+   auto ready=std::exchange(added.setup,Variant{});
+   ready.handle=result;
+   return ready;
+  }
   if(result){api.destroyPipeline(device,result,nullptr);}
   return {{}, "Vulkan 创建兼容管线失败 "+std::to_string(status)};
  }catch(const std::exception& ex){return {{},ex.what()};}

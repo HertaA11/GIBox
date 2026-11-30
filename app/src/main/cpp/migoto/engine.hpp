@@ -52,12 +52,15 @@ struct DrawInfo {
  std::vector<std::string> checks;
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
  bool live=false;
+ bool shaderParams=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
- std::vector<std::string> shaderStack{};};
+ std::vector<std::string> shaderStack{};
+ std::map<std::pair<int,char>,float> shaderParams{};
+};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -92,7 +95,7 @@ struct RunState;
 enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
-struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section;};
+struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};};
 // A section with command lists ([TextureOverride], [CommandList], [Present], [Constants], a key's run). Locals live
 // with the section, start at 0 and keep their value between runs (upstream static_vars).
 struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> locals;};
@@ -210,6 +213,10 @@ public:
 
  // ---- execution (used by the commands)
  void runList(CommandList& l,RunState& s,bool recursive=true){
+  if(!l.unavailable.empty()){
+   if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(l.unavailable);}
+   return;
+  }
   if(s.recursion>maxRecursion){
    warning(l.section,"命令列表递归超过上限，可能存在循环引用");
    if(s.undo&&s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(l.section+"：命令列表递归超过上限");}
@@ -365,6 +372,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.shaderStack=s.shaderStack;
+  if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
@@ -373,7 +381,10 @@ inline RunState::RunState(Engine& engine):e(engine){}
 inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
  if(k.scope==Scope::Frame){if(n=="time")return float(e.nowSeconds);if(n=="frame_time")return e.frameTime;if(n=="fps")return e.fps;return float(e.frameNumber);}
  if(k.scope==Scope::Draw){if(!draw)return 0;auto it=draw->call.find(n);if(it!=draw->call.end())return it->second;
-  if(result){result->unsupported=true;}
+  if(result){
+   result->unsupported=true;
+   if(n=="vs"||n=="ps"){result->unsupportedCommands.push_back(n+" 缺少经 Vulkan Shader hash 验证的 filter_index");}
+  }
   e.limitation(n,"适配层未提供绘制调用的 "+n+"，按 0 读取");return 0;}
  auto it=e.host.find(n);if(it!=e.host.end())return it->second;e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
 inline float RunState::slotFilter(const std::string& slot){auto it=bindings->find(slot);if(it==bindings->end()||it->second.kind==Ref::None){
@@ -606,6 +617,8 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
  referenceOnly=vulkanShaders;
  ini.diag=&diag;
  for(auto& f:files)ini.add(f,[this](const std::string& cond,const std::string& ns){bool ok;float v=staticValue(lower(cond),ns,"include 条件",ok);return ok&&v!=0;});
+ std::set<std::string> libraryPaths,regexNamespaces;
+ if(vulkanShaders){for(const auto& file:files){if(file.library){libraryPaths.insert(file.path);}}}
  std::vector<Line> constants;parseConstantsGlobals(constants);
  // Every command list section exists before any is parsed, so a run may name one defined later.
  for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||
@@ -616,13 +629,42 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
    r.shortName=s.ns.empty()?s.name:std::string(p)+s.name.substr(std::string(p).size()+s.ns.size()+2);
    for(auto& l:s.lines)if(l.hasEquals&&!r.values.count(lower(l.key)))r.values[lower(l.key)]=l.val;
    resources[kv.first]=r;}
+  else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
+   regexNamespaces.insert(lower(s.ns));
+   diag.add(Diagnostic::Notice,"["+s.name+"]","公共组件依赖 D3D ShaderRegex，当前没有等价 Vulkan 着色器修改");
+  }
   else if((!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex"))limitation("["+s.name+"]","着色器覆盖需要游戏的 D3D 着色器，Android 上不运行");
   else if(istarts(s.name,"Pool")||istarts(s.name,"Preset"))limitation("["+s.name+"]","未移植");}
  for(auto& kv:lists){ListSection& ls=*kv.second;const Section* s=ini.find(ls.name);
-  if(lower(ls.name)=="constants"){parseList(ls,constants,{});continue;}
+  const auto name=lower(ls.name);
+  if(name=="constants"||name=="present"){
+   const auto& lines=name=="constants"?constants:s->lines;
+   if(regexNamespaces.empty()){parseList(ls,lines,{});}
+   else{
+    std::vector<Line> active;
+    for(const auto& line:lines){
+     if(!libraryPaths.count(line.file)||!regexNamespaces.count(lower(line.ns))){active.push_back(line);}
+    }
+    parseList(ls,active,{});
+   }
+   continue;
+  }
   bool texture=istarts(ls.name,"TextureOverride"),shader=vulkanShaders&&istarts(ls.name,"ShaderOverride");
+  const auto before=diag.list.size();
   parseList(ls,s->lines,texture||shader?overrideKeys():std::set<std::string>());
-  if(texture)parseTextureOverride(*s,ls);}
+  if(texture)parseTextureOverride(*s,ls);
+  if(libraryPaths.count(s->path)){
+   const auto problem=std::find_if(diag.list.begin()+before,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;});
+   if(problem!=diag.list.end()){
+    const auto reason=problem->where+"："+problem->message;
+    ls.pre.unavailable=ls.post.unavailable=reason;
+    for(auto it=diag.list.begin()+before;it!=diag.list.end();++it){it->level=Diagnostic::Notice;}
+   }
+   if(regexNamespaces.count(lower(s->ns))){
+    ls.pre.unavailable=ls.post.unavailable="["+s->name+"]：公共组件需要 D3D ShaderRegex";
+   }
+  }
+ }
  for(auto& kv:overrides)std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return a.priority!=b.priority?a.priority<b.priority:a.name<b.name;});
  for(auto* s:ini.withPrefix("Key"))parseKey(*s);}
 

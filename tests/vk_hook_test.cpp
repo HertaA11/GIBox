@@ -662,6 +662,32 @@ static void ordinaryTextureTrial(){
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  assert((calls==std::vector<uintptr_t>{533,6,504,533,6,504}));
  assert(dev.shaders.pending.empty()&&tintState().commands.at(command).second.gpuPipelines.count(fake<VkPipeline>(533)));
+ auto& extended=dev.shaders.cached.begin()->second.variant;
+ extended.set=2;extended.layout=fake<VkPipelineLayout>(534);extended.setLayout=fake<VkDescriptorSetLayout>(535);
+ extended.extra={{24,VK_SHADER_STAGE_FRAGMENT_BIT,{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,0,SpvDim2D,0,0,0,0}}};
+ ini.files[0].text+="[ResourceColor]\n";
+ // Bind before the first replay, with the same snapshot reused by the second.
+ const auto insert=ini.files[0].text.find("draw = 6, 0");
+ ini.files[0].text.insert(insert,"ps-t24 = ref ResourceColor\n");
+ dev.textureLogic.clear();
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo* info,VkDescriptorSet* out){
+  assert(*info->pSetLayouts==fake<VkDescriptorSetLayout>(535));*out=fake<VkDescriptorSet>(536);return VK_SUCCESS;
+ };
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==1&&writes[0].dstBinding==24&&writes[0].pImageInfo->imageView==fake<VkImageView>(509));
+ };
+ tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout layout,uint32_t first,uint32_t n,
+                               const VkDescriptorSet* sets,uint32_t offsets,const uint32_t*){
+  assert(layout==fake<VkPipelineLayout>(534)&&first==2&&n==1&&!offsets);
+  calls.push_back(gpuHandle(*sets));
+ };
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{533,536,6,504,533,536,6,504}));
+ assert(tintState().commands.at(command).second.gpuSets.count(fake<VkDescriptorSet>(536)));
+ // An already bound game set past the original layout prefix prevents any takeover.
+ tintState().commands.at(command).second.graphicsSetsUsed=3;
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{12}));
  std::cout<<"Vulkan CustomShader: PASS (background variant, all-pass fallback, repeated binds and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }

@@ -72,12 +72,43 @@ final class TextureMod {
         File root=o.sourcePath==null?src:new File(o.sourcePath);
         if(!Importer.inside(ini.file,root))root=src;
         TextureIni original=TextureIni.read(root,ini.file,doc,log);
+        File shared=dest.getAbsoluteFile().getParentFile().getParentFile();
+        if(shared!=null){original.libraryIncludes=new File(shared,"Libraries");}
         return installDocument(base,id,dest,o,decoder,log,doc,original);
     }
     static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc)throws Exception {
         return installDocument(base,id,dest,o,decoder,log,doc,null);
     }
     private static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,StringBuilder log,Map<String,Object> doc,TextureIni ini)throws Exception {
+        return installDocument(base,id,dest,o,decoder,log,doc,ini,false);
+    }
+
+    // Only the app prepares component resources. The Vulkan catalog reads the atomic output.
+    static synchronized void prepareComponents(File shared,ModelConverter.TextureDecoder decoder,StringBuilder log) {
+        File root=new File(shared,"Libraries"),output=new File(shared,".vulkan-libraries");
+        try {
+            if(!root.isDirectory()){return;}
+            List<File> files=ModConfig.allInis(root);
+            String signature=ModLibrary.signature(root);
+            File manifest=new File(output,FILE);
+            if(manifest.isFile()){
+                Map<String,Object> old=Json.obj(Json.read(manifest,2L<<20),FILE);
+                if(old.get("gpuComponent") instanceof Number&&((Number)old.get("gpuComponent")).intValue()==1&&
+                    signature.equals(old.get("librarySignature")))return;
+            }
+            // The component list can be empty after removing its source INIs. Publish an empty catalog as well.
+            Map<String,Object> doc=Json.of("format","gibox-texture-diag","version",TextureDiag.VERSION,"name",output.getName(),
+                "ini","Libraries.ini","character",10000000,"characterName","","prefix","","rules",new ArrayList<>(),
+                "resources",new ArrayList<>(),"variables",new ArrayList<>(),"otherInis",new ArrayList<>(),"notes",new ArrayList<>());
+            TextureIni ini=TextureIni.read(root,null,doc,log,true);
+            ModelConverter.Options opts=new ModelConverter.Options().replace(true).source(root.getAbsolutePath(),signature);
+            installDocument(root,10000000,output,opts,decoder,log,doc,ini,true);
+            log.append("Vulkan 公共组件：已准备 ").append(files.size()).append(" 个 INI\n");
+        }catch(Exception ex){log.append("Vulkan 公共组件无法更新：").append(ex.getMessage()).append('\n');}
+    }
+
+    private static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,
+                                        StringBuilder log,Map<String,Object> doc,TextureIni ini,boolean component)throws Exception {
         dest = dest.getCanonicalFile(); File parent = dest.getParentFile(); check(parent.isDirectory() || parent.mkdirs(), "无法创建输出根目录");
         check(o.replace || !dest.exists(), "输出目录已存在：" + dest);
         File tmp = Files.createTempDirectory(parent.toPath(), ".model-convert-").toFile();
@@ -159,7 +190,7 @@ final class TextureMod {
             for (Object raw : (List<?>) doc.get("rules")) { Map<?, ?> r = (Map<?, ?>) raw; if ("control".equals(r.get("kind"))) continue; rules++; boolean any = false;
                 for (Object t : (List<?>) r.get("textures")) { Map<?, ?> b = (Map<?, ?>) t; any = any || (("diffuse".equals(b.get("role")) || "lightmap".equals(b.get("role")) || "normal".equals(b.get("role")) || r.containsKey("matchVulkan")) && decoded.contains(b.get("resource"))); }
                 if (any) usable++; }
-            check(usable>0||(ini!=null&&(ini.hasOverrides&&!textures.isEmpty()||ini.hasGeometry()||ini.hasShaders())),
+            check(component||usable>0||(ini!=null&&(ini.hasOverrides&&!textures.isEmpty()||ini.hasGeometry()||ini.hasShaders()||ini.hasExternalCalls())),
                 "纯贴图 MOD 里没有能写入的贴图：" + rules + " 条规则都不是能确认的 diffuse / lightmap，或其贴图无法读取");
             List<Object> vars = new ArrayList<>(); Map<String, Object> defaults = new LinkedHashMap<>();
             for (Object raw : (List<?>) doc.get("variables")) { Map<?, ?> v = (Map<?, ?>) raw; List<?> values = (List<?>) v.get("values"); if (values == null || values.isEmpty() || values.size() > 64 || vars.size() >= 16) continue;
@@ -169,14 +200,17 @@ final class TextureMod {
             manifest.put("format", "gibox-texture-mod"); manifest.put("version", VERSION); manifest.put("name", dest.getName());
             manifest.put("generation", "t" + System.currentTimeMillis() + "-" + generation.incrementAndGet()); manifest.put("character", Json.of("id", id));
             if (o.sourcePath != null) manifest.put("source", Json.of("path", o.sourcePath, "signature", o.sourceSignature == null ? "" : o.sourceSignature));
-            if(ini!=null)ini.write(tmp,manifest,log);
-            check(!textures.isEmpty()||manifest.containsKey("gpuBuffers")||manifest.containsKey("gpuShaderVersion"),"没有可打包的 INI GPU 资源");
+            if(component){ini.writeComponent(tmp,manifest,log);manifest.put("librarySignature",o.sourceSignature);}
+            else if(ini!=null)ini.write(tmp,manifest,log);
+            check(!textures.isEmpty()||manifest.containsKey("gpuBuffers")||manifest.containsKey("gpuShaderVersion")||
+                (ini!=null&&ini.hasExternalCalls()),"没有可打包的 INI GPU 资源");
             manifest.put("variants", Json.of("vars", vars, "default", defaults)); manifest.put("textures", textures); manifest.put("diag", doc);
             log.append("纯贴图 MOD：").append(usable).append(" / ").append(rules).append(" 条规则有可写入的贴图，").append(textures.size()).append(" 张贴图共 ").append(bytes >> 20).append(" MiB");
             if(ini!=null)log.append("；Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源");
             log.append('\n');
             Files.write(new File(tmp, "conversion.log").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
             Files.write(new File(tmp, FILE).toPath(), Json.write(manifest).getBytes(StandardCharsets.UTF_8));   // last: the game reloads on it
+            if(component)check(o.sourceSignature.equals(ModLibrary.signature(base)),"公共组件源文件在转换期间发生变化");
             ModelConverter.commit(tmp, dest, o.replace); log.append("完成：").append(dest).append('\n'); return dest;
         } finally { if (tmp.exists()) ModelConverter.remove(tmp); }
     }

@@ -157,6 +157,7 @@ public final class Importer {
     private static Result convert(File mod,int id,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
                                   StringBuilder log,boolean use3dm,boolean saveSelection) throws Exception {
         if (!Characters.isScene(id) && !Characters.isLoading(id) && (id < 10000000 || id > 10001999)) throw new IllegalArgumentException("角色 ID 无效：" + id);
+        if(saveSelection)TextureMod.prepareComponents(boneRoot.getAbsoluteFile().getParentFile(),decoder,log);
         if(GliderMod.ini(mod)!=null){Json.check(Characters.isScene(id),"此风之翼包请导入到场景 MOD");Map<String,String> o=ModLibrary.overrides(mod);String name=ModLibrary.modelName(o.getOrDefault("name",mod.getName()));if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));return GliderMod.install(mod,new File(modelsRoot,name),decoder,log);}
         File ini = ModLibrary.mainIni(mod), src = ModConfig.switchedOn(mod, ini);
         Map<String, String> o = ModLibrary.overrides(mod); String name = ModLibrary.modelName(o.containsKey("name") ? o.get("name") : mod.getName());

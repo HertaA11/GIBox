@@ -123,6 +123,34 @@ static void customShaders(){
  CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
  CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
 }
+static void publicComponents(){
+ const std::vector<IniFile> files{
+  {"","[TextureOverrideGood]\nhash = 11\nrun = CommandList\\Public\\First\n"
+      "[TextureOverrideMissingFilter]\nhash = 12\nrun = CommandList\\Public\\Filter\n"
+      "[TextureOverrideUnsupported]\nhash = 13\nrun = CommandList\\Public\\Copy\n"},
+  {"Libraries\\One.ini","namespace = Public\n[CommandListFirst]\nrun = CustomShaderPass\n"
+    "[CustomShaderPass]\nx70 = 1\ndraw = 3,0\nx70 = 2\ndraw = 3,0\n"
+    "[CommandListFilter]\nx70 = ps\ndraw = 3,0\n",true},
+  {"Libraries\\Two.ini","namespace = Public\n[CommandListCopy]\nhandling = skip\nrun = BuiltInCommandListMissing\n",true}
+ };
+ Engine e;e.load(files,true);e.start();
+ CHECK_EQ(e.diag.count(Diagnostic::Limitation),size_t(0));
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});
+ draw.shaderParams=true;draw.live=true;
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.draws.size()==2);
+ if(result.draws.size()==2){
+  CHECK_EQ(result.draws[0].shaderParams.at({70,'x'}),1.0f);
+  CHECK_EQ(result.draws[1].shaderParams.at({70,'x'}),2.0f);
+ }
+ draw.bindings["ib"]=Ref::game(0x12);
+ CHECK(e.draw(draw).unsupported);
+ draw.call["ps"]=730037.1f;
+ CHECK(!e.draw(draw).unsupported);
+ draw.bindings["ib"]=Ref::game(0x13);
+ const auto bad=e.draw(draw);
+ CHECK(bad.unsupported&&!bad.skip);
+}
 
 // HackerDXGI.cpp RunFrameActions: [Present] pre, input, transitions, frame_number++, the game's Present, [Present]
 // post. A key's run list runs when the key is dispatched, before its values are applied; its post part after them.
@@ -329,7 +357,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

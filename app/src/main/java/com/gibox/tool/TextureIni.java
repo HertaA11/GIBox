@@ -14,6 +14,7 @@ final class TextureIni {
     private final Map<String,File> buffers = new LinkedHashMap<>();
     private final Map<String,Map<String,File>> shaders = new LinkedHashMap<>();
     private final List<String> shaderErrors = new ArrayList<>();
+    File libraryIncludes;
     boolean hasOverrides;
     private int bytes;
 
@@ -34,8 +35,12 @@ final class TextureIni {
     }
 
     static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log) throws Exception {
+        return read(root,entry,doc,log,false);
+    }
+
+    static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log,boolean component) throws Exception {
         TextureIni ini=new TextureIni(root);
-        ini.add(entry.getCanonicalFile(),log);
+        if(!component)ini.add(entry.getCanonicalFile(),log);
         List<File> helpers=ModConfig.allInis(root);
         helpers.sort(Comparator.comparing(File::getAbsolutePath));
         for(File helper:helpers){
@@ -43,8 +48,8 @@ final class TextureIni {
             if(ini.sources.containsKey(file)||!Importer.inside(file,root))continue;
             String source=ModConfig.source(file);
             String low=lower(source);
-            if(namespace(source,"").isEmpty()||(!low.contains("[commandlist")&&!low.contains("[customshader")&&!low.contains("[builtincustomshader"))||
-                low.contains("[textureoverride")||low.contains("[shaderoverride"))continue;
+            if(!component&&(namespace(source,"").isEmpty()||(!low.contains("[commandlist")&&!low.contains("[customshader")&&!low.contains("[builtincustomshader"))||
+                low.contains("[textureoverride")||low.contains("[shaderoverride")))continue;
             ini.add(file,log);
         }
         @SuppressWarnings("unchecked")
@@ -53,8 +58,8 @@ final class TextureIni {
         for(int i=0;i<resources.size();i++)rows.put((String)((Map<?,?>)resources.get(i)).get("name"),i);
         for(Map.Entry<File,String> source:ini.sources.entrySet()){
             File file=source.getKey();
-            boolean primary=file.equals(entry.getCanonicalFile());
-            String ns=namespace(source.getValue(),primary?"":ini.path(file));
+            boolean primary=!component&&file.equals(entry.getCanonicalFile());
+            String ns=namespace(source.getValue(),primary?"":(component?"Libraries\\":"")+ini.path(file));
             String section="";
             Set<String> seen=new HashSet<>();
             for(String raw:source.getValue().split("\\R")){
@@ -145,6 +150,11 @@ final class TextureIni {
     }
 
     boolean hasGeometry() { return hasOverrides&&!buffers.isEmpty(); }
+    boolean hasExternalCalls() {
+        if(!hasOverrides)return false;
+        return sources.values().stream().anyMatch(source->lower(source).matches(
+            "(?ms).*^\\s*(?:(?:pre|post)\\s+)?run\\s*=\\s*(?:commandlist|customshader)\\\\[^\\r\\n]+.*"));
+    }
     boolean hasShaders() {
         if(!hasOverrides)return false;
         for(String source:sources.values()){
@@ -166,6 +176,23 @@ final class TextureIni {
         manifest.put("gpuIni","source.ini");
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);
         if(hasShaders())writeShaders(dir,manifest,log);
+        writeBuffers(dir,manifest,log);
+    }
+
+    void writeComponent(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
+        List<Object> entries=new ArrayList<>();
+        for(Map.Entry<File,String> source:sources.entrySet()){
+            String file="source-"+entries.size()+".ini";
+            Files.write(new File(dir,file).toPath(),source.getValue().getBytes(StandardCharsets.UTF_8));
+            entries.add(Json.of("file",file,"path",path(source.getKey())));
+        }
+        manifest.put("gpuComponent",1);
+        manifest.put("gpuIncludes",entries);
+        writeShaders(dir,manifest,log);
+        writeBuffers(dir,manifest,log);
+    }
+
+    private void writeBuffers(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
         if(!buffers.isEmpty()){
             List<Object> assets=new ArrayList<>();
             long bytes=0;
@@ -200,6 +227,7 @@ final class TextureIni {
                 try{
                     Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
                     byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
+                        libraryIncludes!=null&&libraryIncludes.isDirectory()?libraryIncludes.getAbsolutePath():null,
                         stage.getKey().equals("vs")?0:1);
                     Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
                     String file="shaders/"+stages.size()+".spv";

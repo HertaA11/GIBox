@@ -37,6 +37,7 @@ inline const Keyword* keyword(const std::string& n){
  static const Keyword table[]={{"rt_width",Scope::Host,false},{"rt_height",Scope::Host,false},{"res_width",Scope::Host,true},{"res_height",Scope::Host,true},
   {"window_width",Scope::Host,false},{"window_height",Scope::Host,false},{"vertex_count",Scope::Draw,false},{"index_count",Scope::Draw,false},
   {"instance_count",Scope::Draw,false},{"first_vertex",Scope::Draw,false},{"first_index",Scope::Draw,false},{"first_instance",Scope::Draw,false},
+  {"vs",Scope::Draw,false},{"ps",Scope::Draw,false},
   {"thread_group_count_x",Scope::Draw,false},{"thread_group_count_y",Scope::Draw,false},{"thread_group_count_z",Scope::Draw,false},
   {"indirect_offset",Scope::Draw,false},{"draw_type",Scope::Draw,false},{"cursor_showing",Scope::Host,false},{"cursor_screen_x",Scope::Host,false},
   {"cursor_screen_y",Scope::Host,false},{"cursor_window_x",Scope::Host,false},{"cursor_window_y",Scope::Host,false},{"cursor_x",Scope::Host,false},
@@ -135,7 +136,7 @@ inline bool slotName(const std::string& s){
  auto digits=[&](size_t from){if(from>=s.size())return false;for(size_t i=from;i<s.size();i++)if(s[i]<'0'||s[i]>'9')return false;return true;};
  if(s=="ib"||s=="od"||s=="oD"||(startsWith(s,"vb")&&digits(2))||(s.size()>=2&&s[0]=='o'&&digits(1)))return true;
  static const char* stages[]={"vs-","hs-","ds-","gs-","ps-","cs-"};
- for(auto* st:stages)if(startsWith(s,st)){std::string rest=s.substr(3);if(startsWith(rest,"cb"))return rest.size()>2&&digits(5);if(rest[0]=='t'||rest[0]=='u')return digits(4);}
+ for(auto* st:stages)if(startsWith(s,st)){std::string rest=s.substr(3);if(startsWith(rest,"cb"))return rest.size()>2&&digits(5);if(!rest.empty()&&(rest[0]=='t'||rest[0]=='u'||rest[0]=='s'))return digits(4);}
  return false;}
 
 // The variable lookup of the place an expression is in: locals of the enclosing scopes, then the namespaced global,
@@ -173,10 +174,11 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
    while(len<rest.size()&&identifierChar(rest[len]))len++;
    std::string word=rest.substr(0,len);size_t slotLen=len;while(slotLen<rest.size()&&(identifierChar(rest[slotLen])||rest[slotLen]=='-'))slotLen++;
    if(!word.empty()&&slotName(word)){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
+   else if(slotName(rest.substr(0,slotLen))){node->kind=Node::Slot;node->slot=rest.substr(0,slotLen);len=slotLen;allowed(false,pos,"贴图过滤");}
    else if(!word.empty()&&iniParam(word,node->index,node->comp))node->kind=Node::Param;
+   else if(word=="null"){node->value=-0.0f;}
    else if(const Keyword* k=word.empty()?nullptr:keyword(word)){node->kind=Node::Key;node->key=k;allowed(k->outsideLists,pos,word);}
    else if(!word.empty()&&parseFloatToken(rest,node->value,len)){}   // inf, nan
-   else if(slotName(rest.substr(0,slotLen))){node->kind=Node::Slot;node->slot=rest.substr(0,slotLen);len=slotLen;allowed(false,pos,"贴图过滤");}
    else throw SyntaxError("不支持的操作数（资源目标、资源池、着色器和裁剪操作数未移植）："+rest,pos);
   }
   Item it;it.type=Item::Leaf;it.pos=pos;it.leaf=std::move(node);items.push_back(std::move(it));pos+=len;}

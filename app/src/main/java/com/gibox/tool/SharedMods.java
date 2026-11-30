@@ -101,8 +101,22 @@ public final class SharedMods {
         synchronized(this){replicate(null,null,read(state));}
     }}
     public List<String> publish(File source)throws Exception{synchronized(modelLock){
-        remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());List<String> failed=new ArrayList<>();for(String pkg:games.keySet())try{deploy(pkg,source.getName(),false);}catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}return failed;
+        remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());
+        List<String> failed=new ArrayList<>();
+        File libraries=new File(source.getAbsoluteFile().getParentFile().getParentFile(),".vulkan-libraries");
+        for(String pkg:games.keySet())try{
+            deploy(pkg,source.getName(),false);
+            if(new File(libraries,TextureMod.FILE).isFile())deployLibraries(libraries,root(pkg));
+        }catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}
+        return failed;
     }}
+    private static void deployLibraries(File source,File root)throws Exception{
+        File target=new File(root,source.getName());
+        if(source.equals(target)||(new File(target,TextureMod.FILE).isFile()&&same(source,target)))return;
+        File stage=Files.createTempDirectory(root.toPath(),".shared-libraries-").toFile();
+        try{copy(source,stage,true);replace(stage,target,false);}
+        finally{if(stage.exists())ModelConverter.remove(stage);}
+    }
     public boolean upgradeModelTextures(String n)throws Exception{synchronized(modelLock){
         name(n);
         boolean changed=GpuTextures.upgradeModel(new File(cache,n));
