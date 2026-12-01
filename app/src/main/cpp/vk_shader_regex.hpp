@@ -17,10 +17,10 @@ namespace ms::vkshader::regex {
 
 enum Effect : unsigned { Bloom=1, Outline=2, OutlineFlipped=3 };
 inline constexpr unsigned maskBinding=69,outlineBinding=70,paramsBinding=120;
-inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2;
+inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3;
 
 // Operands for GLSL.std.450. The import ID is read from the module.
-constexpr unsigned sqrtOp=31,minOp=37,maxOp=40,clampOp=43;
+constexpr unsigned absOp=4,fractOp=10,sqrtOp=31,minOp=37,maxOp=40,clampOp=43;
 struct Instruction {
  const uint32_t* words;
  unsigned length;
@@ -44,7 +44,7 @@ struct Patch {
  uint32_t mainTex=0,output=0,colorOutput=0,integer=0,zero=0,one=0,zeroFloat=0,oneFloat=0;
  size_t types=0,function=0,sample=0;
  uint32_t bounds;
- std::vector<uint32_t> annotations,declarations;
+ std::vector<uint32_t> annotations,declarations,functions;
  std::map<size_t,std::vector<uint32_t>> after;
  std::map<size_t,std::pair<unsigned,uint32_t>> replace;
 
@@ -389,6 +389,100 @@ struct Patch {
   replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
  }
 
+ // Upstream only recolors mask alpha in [8/256, 64/256). Filtered samples
+ // follow those same boundaries. The caller zeros disabled HSV parameters.
+ void patchHsv(uint32_t pixel,uint32_t tune){
+  auto number=[&](float value){
+   uint32_t bits;
+   std::memcpy(&bits,&value,sizeof(bits));
+   for(const auto& [key,word]:constants)if(word[1]==floatType&&word[3]==bits)return key;
+   const auto key=id();
+   emit(declarations,SpvOpConstant,{floatType,key,bits});
+   return key;
+  };
+  const auto three=number(3.f),six=number(6.f),oneThird=number(1.f/3),twoThirds=number(2.f/3);
+  const auto alphaMin=number(0.03125f),alphaEnd=number(0.25f);
+  const auto type=id(),transform=id(),color=id(),mask=id(),params=id(),entry=id(),recolor=id(),done=id();
+  emit(declarations,SpvOpTypeFunction,{type,vec4,vec4,vec4,vec4});
+  emit(functions,SpvOpFunction,{vec4,transform,SpvFunctionControlMaskNone,type});
+  for(auto arg:{color,mask,params})emit(functions,SpvOpFunctionParameter,{vec4,arg});
+  emit(functions,SpvOpLabel,{entry});
+
+  auto op=[&](SpvOp command,uint32_t type,std::initializer_list<uint32_t> args){
+   const auto result=id();
+   functions.push_back(uint32_t((args.size()+3)<<16)|unsigned(command));
+   functions.push_back(type);
+   functions.push_back(result);
+   functions.insert(functions.end(),args.begin(),args.end());
+   return result;
+  };
+  const auto alpha=op(SpvOpCompositeExtract,floatType,{mask,3});
+  const auto inRange=op(SpvOpLogicalAnd,boolType,{
+   op(SpvOpFOrdGreaterThanEqual,boolType,{alpha,alphaMin}),
+   op(SpvOpFOrdLessThan,boolType,{alpha,alphaEnd})});
+  const auto hue=op(SpvOpCompositeExtract,floatType,{params,1});
+  const auto saturation=op(SpvOpCompositeExtract,floatType,{params,2});
+  const auto value=op(SpvOpCompositeExtract,floatType,{params,3});
+  auto nonzero=[&](uint32_t field){return op(SpvOpFOrdNotEqual,boolType,{field,zeroFloat});};
+  const auto changed=op(SpvOpLogicalOr,boolType,{
+   nonzero(hue),op(SpvOpLogicalOr,boolType,{nonzero(saturation),nonzero(value)})});
+  const auto enabled=op(SpvOpLogicalAnd,boolType,{inRange,changed});
+  emit(functions,SpvOpSelectionMerge,{done,SpvSelectionControlMaskNone});
+  emit(functions,SpvOpBranchConditional,{enabled,recolor,done});
+  emit(functions,SpvOpLabel,{recolor});
+
+  const auto red=op(SpvOpCompositeExtract,floatType,{color,0});
+  const auto green=op(SpvOpCompositeExtract,floatType,{color,1});
+  const auto blue=op(SpvOpCompositeExtract,floatType,{color,2});
+  const auto high=op(SpvOpExtInst,floatType,{glsl,maxOp,red,op(SpvOpExtInst,floatType,{glsl,maxOp,green,blue})});
+  const auto low=op(SpvOpExtInst,floatType,{glsl,minOp,red,op(SpvOpExtInst,floatType,{glsl,minOp,green,blue})});
+  const auto chroma=op(SpvOpFSub,floatType,{high,low});
+  auto divisor=[&](uint32_t field){return op(SpvOpSelect,floatType,{nonzero(field),field,oneFloat});};
+  const auto hueDivisor=op(SpvOpFMul,floatType,{divisor(chroma),six});
+  // RGB-to-HSV, then apply the INI offsets in turns, saturation and value.
+  auto sector=[&](uint32_t left,uint32_t right,uint32_t offset){
+   const auto diff=op(SpvOpFSub,floatType,{left,right});
+   const auto angle=op(SpvOpFDiv,floatType,{diff,hueDivisor});
+   return op(SpvOpFAdd,floatType,{angle,offset});
+  };
+  const auto redHue=sector(green,blue,zeroFloat);
+  const auto greenHue=sector(blue,red,oneThird);
+  const auto blueHue=sector(red,green,twoThirds);
+  const auto isRed=op(SpvOpFOrdEqual,boolType,{red,high});
+  const auto isGreen=op(SpvOpFOrdEqual,boolType,{green,high});
+  const auto baseHue=op(SpvOpSelect,floatType,{isRed,redHue,op(SpvOpSelect,floatType,{isGreen,greenHue,blueHue})});
+  const auto shiftedHue=op(SpvOpFAdd,floatType,{baseHue,hue});
+  const auto shiftedSat=op(SpvOpFAdd,floatType,{op(SpvOpFDiv,floatType,{chroma,divisor(high)}),saturation});
+  const auto shiftedVal=op(SpvOpFAdd,floatType,{high,value});
+
+  // Hue turns select the three RGB sectors. Saturation and value offsets stay
+  // additive as in TexFx, including negative offsets.
+  auto component=[&](uint32_t offset){
+   const auto turn=op(SpvOpFAdd,floatType,{shiftedHue,offset});
+   const auto phase=op(SpvOpExtInst,floatType,{glsl,fractOp,turn});
+   const auto wave=op(SpvOpFSub,floatType,{op(SpvOpFMul,floatType,{phase,six}),three});
+   const auto positive=op(SpvOpExtInst,floatType,{glsl,absOp,wave});
+   const auto unit=op(SpvOpFSub,floatType,{positive,oneFloat});
+   const auto clamped=op(SpvOpExtInst,floatType,{glsl,clampOp,unit,zeroFloat,oneFloat});
+   const auto fraction=op(SpvOpFSub,floatType,{clamped,oneFloat});
+   const auto mixed=op(SpvOpFAdd,floatType,{op(SpvOpFMul,floatType,{shiftedSat,fraction}),oneFloat});
+   return op(SpvOpFMul,floatType,{shiftedVal,mixed});
+  };
+  const auto rgba=op(SpvOpCompositeConstruct,vec4,{
+   component(zeroFloat),component(twoThirds),component(oneThird),op(SpvOpCompositeExtract,floatType,{color,3})});
+  emit(functions,SpvOpBranch,{done});
+  emit(functions,SpvOpLabel,{done});
+  const auto result=op(SpvOpPhi,vec4,{color,entry,rgba,recolor});
+  emit(functions,SpvOpReturnValue,{result});
+  emit(functions,SpvOpFunctionEnd,{});
+
+  // Keep the original result ID (including its precision decorations) on the
+  // selected RGBA value, so every material consumer reads it with the same layout.
+  const auto original=id();
+  replace.emplace(sample,std::make_pair(2,original));
+  emit(after[sample],SpvOpFunctionCall,{vec4,instructions[sample][2],transform,original,pixel,tune});
+ }
+
  // Shader compiler's two-branch material selection: both branches fill a vec3 temporary.
  std::pair<size_t,uint32_t> colorJoin(size_t start,uint32_t fallback)const{
   const auto end=std::min(start+64,instructions.size());
@@ -404,8 +498,78 @@ struct Patch {
   }
   return {};
  }
- size_t outlineSite()const{
-  size_t found=0;
+ // A branch outside the material color selection can take the outline from
+ // the vertex color. Override after both branches join, as TexFx does on PC.
+ size_t outlineAfterVertexColor(size_t storeAt,uint32_t color)const{
+  const size_t end=std::min(storeAt+48,instructions.size());
+  for(size_t fallback=storeAt+2;fallback+4<end;fallback++){
+   const auto& edge=instructions[fallback-1];
+   const auto* p=instructions.data()+fallback;
+   if(!edge.is(SpvOpBranch,2)||!p[0].is(SpvOpLabel,2)||!p[1].is(SpvOpLoad,4)||p[1][1]!=vec4||
+      valueType(p[1][3],SpvStorageClassInput)!=vec4||!extractRgb(p[2],p[1][2])||
+      p[2][5]!=0||p[2][6]!=1||p[2][7]!=2||!store(p[3],color,p[2][2]))continue;
+   for(size_t tail=fallback+4;tail+1<end;tail++){
+    const auto& next=instructions[tail];
+    const auto& join=instructions[tail+1];
+    if(next.is(SpvOpLabel,2))break;
+    if(!next.is(SpvOpBranch,2))continue;
+    if(next[1]!=edge[1]||!join.is(SpvOpLabel,2)||join[1]!=edge[1])break;
+    for(size_t split=sample+1;split+1<storeAt;split++){
+     const auto& merge=instructions[split];
+     const auto& choose=instructions[split+1];
+     if(!merge.is(SpvOpSelectionMerge,3)||merge[1]!=join[1]||!choose.is(SpvOpBranchConditional,4)||choose[3]!=p[0][1])continue;
+     if(!sampleDominates(join[1]))return 0;
+     size_t at=tail+1;
+     while(at+1<instructions.size()&&(instructions[at+1][0]&0xffff)==SpvOpPhi)++at;
+     return at;
+    }
+    break;
+   }
+  }
+  return 0;
+ }
+ bool sampleDominates(uint32_t target)const{
+  // If the join is reachable while skipping the sample's block, its result
+  // isn't defined on all paths to the join. Keep the original match then.
+  std::map<uint32_t,size_t> blocks;
+  uint32_t entry=0,current=0;
+  for(size_t i=function+1;i<instructions.size();i++){
+   const auto& op=instructions[i];
+   if(op.is(SpvOpFunctionEnd,1))break;
+   if(op.is(SpvOpLabel,2)){
+    current=op[1];
+    if(!entry)entry=current;
+    blocks.emplace(current,i);
+   }
+   if(i==sample)blocks.erase(current);
+  }
+  std::vector<uint32_t> successors{entry};
+  while(!successors.empty()){
+   const auto block=successors.back();
+   successors.pop_back();
+   if(block==target)return false;
+   const auto it=blocks.find(block);
+   if(it==blocks.end())continue;
+   const size_t begin=it->second+1;
+   blocks.erase(it);
+   for(size_t i=begin;i<instructions.size();i++){
+    const auto& op=instructions[i];
+    if(op.is(SpvOpLabel,2)||op.is(SpvOpFunctionEnd,1))break;
+    if((op[0]&0xffff)==SpvOpSwitch)return false;
+    if(op.is(SpvOpBranch,2)){successors.push_back(op[1]);break;}
+    if((op[0]&0xffff)==SpvOpBranchConditional){
+     successors.push_back(op[2]);
+     successors.push_back(op[3]);
+     break;
+    }
+   }
+  }
+  return true;
+ }
+
+ struct OutlineSite {size_t at=0;uint32_t mergedColor=0;};
+ OutlineSite outlineSite()const{
+  OutlineSite found;
   for(size_t i=sample+1;i+8<instructions.size();i++){
    const auto* p=instructions.data()+i;
    if(!member(p[0],"_OutlineColor",4)||!p[1].is(SpvOpLoad,4)||p[1][3]!=p[0][2]||
@@ -414,8 +578,14 @@ struct Patch {
       !p[7].is(SpvOpStore,3)||p[7][2]!=p[6][2]||valueType(p[7][1],SpvStorageClassPrivate)!=vec3)continue;
    const auto first=colorJoin(i+8,p[7][1]);if(!first.first)continue;
    const auto last=colorJoin(first.first+1,first.second);if(!last.first)continue;
-   if(found)return {};
-   found=last.first;
+   if(found.at)return {};
+   found={last.first,0};
+   auto selected=last;
+   for(unsigned step=0;step<4&&selected.first;step++){
+    const auto merged=outlineAfterVertexColor(selected.first,selected.second);
+    if(merged){found={merged,selected.second};break;}
+    selected=colorJoin(selected.first+1,selected.second);
+   }
   }
   return found;
  }
@@ -423,17 +593,21 @@ struct Patch {
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false){
   const auto deferred=effect==Bloom&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
   const auto emission=effect==Bloom&&hdr?forwardEmissionSite():EmissionSite{};
-  const auto outline=effect==Outline||effect==OutlineFlipped?outlineSite():0;
-  if(deferred.empty()&&!outline&&!emission.selected)return {};
+  const bool hsv=effect==Bloom&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
+                 sample+1<instructions.size()&&instructions[sample+1].is(SpvOpStore,3)&&
+                 instructions[sample+1][2]==instructions[sample][2]&&
+                 valueType(instructions[sample+1][1],SpvStorageClassPrivate)==vec4;
+  const auto outline=effect==Outline||effect==OutlineFlipped?outlineSite():OutlineSite{};
+  if(deferred.empty()&&!outline.at&&!emission.selected)return {};
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
   const auto texture=id(),image=id(),pixel=id();
-  const auto binding=outline?outlineBinding:maskBinding;
+  const auto binding=outline.at?outlineBinding:maskBinding;
   emit(annotations,SpvOpDecorate,{texture,SpvDecorationDescriptorSet,set});
   emit(annotations,SpvOpDecorate,{texture,SpvDecorationBinding,binding});
   emit(declarations,SpvOpVariable,{variables.at(mainTex)[1],texture,SpvStorageClassUniformConstant});
   auto& sampling=after[sample];
   emit(sampling,SpvOpLoad,{imageType,image,texture});
-  if(outline){
+  if(outline.at){
    uint32_t type=0;
    for(const auto& x:instructions)if(x.is(SpvOpTypeVector,4)&&x[2]==integer&&x[3]==2){type=x[1];break;}
    if(!type){type=id();emit(declarations,SpvOpTypeVector,{type,integer,2});}
@@ -446,7 +620,8 @@ struct Patch {
    emit(declarations,SpvOpConstantComposite,{type,offset,one,vertical});
    emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,instructions[sample][4],SpvImageOperandsConstOffsetMask,offset});
    emit(sampling,SpvOpVectorShuffle,{vec3,color,pixel,pixel,0,1,2});
-   replace.emplace(outline,std::make_pair(2,color));
+   if(outline.mergedColor){emit(after[outline.at],SpvOpStore,{outline.mergedColor,color});}
+   else{replace.emplace(outline.at,std::make_pair(2,color));}
   }else{
    emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,instructions[sample][4]});
    const auto structure=id(),blockPointer=id(),params=id(),ptr=id(),tune=id();
@@ -457,11 +632,18 @@ struct Patch {
    emit(annotations,SpvOpDecorate,{params,SpvDecorationBinding,paramsBinding});
    emit(annotations,SpvOpDecorate,{structure,SpvDecorationBlock});
    emit(annotations,SpvOpMemberDecorate,{structure,0,SpvDecorationOffset,0});
-   emit(declarations,SpvOpTypeStruct,{structure,vec4});
+   emit(annotations,SpvOpMemberDecorate,{structure,1,SpvDecorationOffset,16});
+   emit(declarations,SpvOpTypeStruct,{structure,vec4,vec4});
    emit(declarations,SpvOpTypePointer,{blockPointer,SpvStorageClassUniform,structure});
    emit(declarations,SpvOpVariable,{blockPointer,params,SpvStorageClassUniform});
    emit(sampling,SpvOpAccessChain,{vecPointer,ptr,params,zero});
    emit(sampling,SpvOpLoad,{vec4,tune,ptr});
+   if(hsv){
+    const auto hsvPtr=id(),hsvTune=id();
+    emit(sampling,SpvOpAccessChain,{vecPointer,hsvPtr,params,one});
+    emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
+    patchHsv(pixel,hsvTune);
+   }
    if(emission.selected){patchForwardEmission(emission,pixel,tune);}
    uint32_t delta=0;
    if(!deferred.empty()){
@@ -495,12 +677,14 @@ struct Patch {
    if(const auto edit=replace.find(i);edit!=replace.end()){code[begin+edit->second.first]=edit->second.second;}
    if(const auto tail=after.find(i);tail!=after.end()){code.insert(code.end(),tail->second.begin(),tail->second.end());}
   }
+  code.insert(code.end(),functions.begin(),functions.end());
 #ifdef GIBOX_VK_SPIRV_VALIDATION
   spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
   if(!validator.Validate(code))throw std::runtime_error("修改后的 ShaderRegex SPIR-V 未通过 Vulkan 校验");
 #endif
   if(channels){*channels=emission.selected?emissiveChannel:0;}
   if(channels&&!deferred.empty()){*channels=emissiveChannel|bloomChannel;}
+  if(channels&&hsv){*channels|=hsvChannel;}
   return code;
  }
 };

@@ -3493,12 +3493,14 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
   if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
-   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 自发光／辉光：")+reason);
+   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 材质效果：")+reason);
   }
  };
- const unsigned activeChannels=(input.params[1]!=0?emissiveChannel:0)|(input.params[2]!=0?bloomChannel:0);
+ const bool hsv=input.hsvEnabled();
+ const unsigned activeChannels=(input.params[1]!=0?emissiveChannel:0)|(input.params[2]!=0?bloomChannel:0)|
+                               (hsv?hsvChannel:0);
  for(const unsigned effect:{unsigned(Outline),unsigned(Bloom)}){
-  if(hdr&&(effect==Outline||!(activeChannels&emissiveChannel)))continue;
+  if(hdr&&(effect==Outline||!(activeChannels&(emissiveChannel|hsvChannel))))continue;
   const unsigned slot=effect==Outline?1:0;
   const auto& ref=input.textures[slot];
   if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&!activeChannels))continue;
@@ -3510,7 +3512,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
   const auto channels=variant.regexChannels&activeChannels;
-  if(effect==Bloom&&!channels){note(effect,"当前着色器的自发光数据流未识别");continue;}
+  if(effect==Bloom&&!channels){note(effect,"当前着色器缺少请求效果的数据流");continue;}
   if(bind.graphicsSetsUsed>variant.set){note(effect,"独立描述符槽与原版绑定冲突");continue;}
   if(!id||!view){note(effect,id?"效果贴图正在上传":"转换包没有效果贴图 "+ref.resource);continue;}
   const auto sampler=[&]() -> VkSampler {
@@ -3533,8 +3535,10 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    const auto binding=variant.extra[i].binding;
    if(binding==maskBinding||binding==outlineBinding){values[i]={view,sampler,{},0};continue;}
    if(binding!=paramsBinding){ready=false;break;}
-   ms::Bytes bytes(sizeof(input.params));
-   std::memcpy(bytes.data(),input.params.data(),bytes.size());
+   auto snapshot=input.params;
+   if(!hsv)std::fill(snapshot.begin()+5,snapshot.end(),0.f);
+   ms::Bytes bytes(sizeof(snapshot));
+   std::memcpy(bytes.data(),snapshot.data(),bytes.size());
    const auto params=shaderParameters(dev,std::move(bytes));
    const auto gpu=dev.iniBuffers.find(params);
    if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){ready=false;break;}
@@ -3545,14 +3549,13 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const auto set=extraShaderSet(device,dev,*shader,values,bind);
   if(!set){note(effect,"独立描述符暂不可用");continue;}
   bind.pinPipeline(pipeline);
-  const char* readyMessage="已准备可绘制的兼容管线";
-  if(effect==Bloom){
-   if(channels==(emissiveChannel|bloomChannel)){readyMessage="绿通道自发光和蓝通道辉光管线就绪";}
-   else if(channels&emissiveChannel){readyMessage=hdr?"HDR 绿通道自发光管线就绪":"绿通道自发光管线就绪";}
-   else if(activeChannels&emissiveChannel){readyMessage="蓝通道辉光管线就绪，未识别绿通道自发光";}
-   else{readyMessage="蓝通道辉光管线就绪";}
+  if(effect==Outline){
+   note(effect,"自定义描边管线就绪");
+  }else if(hsv){
+   note(effect,(channels&hsvChannel)?"HSV 局部变色管线就绪":"当前着色器的 HSV 颜色输入未识别");
+  }else{
+   note(effect,hdr?"HDR 自发光管线就绪":"自发光／辉光管线就绪");
   }
-  note(effect,readyMessage);
   return {pipeline,{variant.set,{},set,{},{},{},variant.layout},hdr,false,channels};
  }
  return {};
@@ -4844,7 +4847,8 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
                             std::to_string(shared.slot)+"，MOD 索引起点 "+std::to_string(pass.range.start)+
                             "，索引数 "+std::to_string(pass.range.count)+
                             "，启用 G="+std::to_string(bool(pass.shader.channels&customShader::regex::emissiveChannel))+
-                            " B="+std::to_string(bool(pass.shader.channels&customShader::regex::bloomChannel)));
+                            " B="+std::to_string(bool(pass.shader.channels&customShader::regex::bloomChannel))+
+                            " HSV="+std::to_string(bool(pass.shader.channels&customShader::regex::hsvChannel)));
       }
      }
      if(plan.originalAfter==plan.draws.size()){original();}

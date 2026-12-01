@@ -158,6 +158,60 @@ post x69 = 1
  CHECK_EQ(result.draws[1].shaderRegex.params[2],0.75f);
  CHECK(!e.draw(draw).draws[0].shaderRegex);
 }
+static void shaderRegexHsvSnapshots(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $enabled = 1
+[ResourceMask]
+filename = mask.dds
+[ResourceOutlineA]
+filename = outline-a.dds
+[ResourceOutlineB]
+filename = outline-b.dds
+[TextureOverrideEffect]
+hash = 11
+handling = skip
+ps-t69 = ResourceMask
+if $enabled == 1
+ x69 = 34
+else
+ x69 = 32
+endif
+ps-t70 = ResourceOutlineA
+y70 = 0.25
+z70 = -0.1
+w70 = 0.4
+draw = 3, 0
+ps-t70 = ResourceOutlineB
+y70 = -0.5
+z70 = 0.2
+w70 = -0.3
+draw = 3, 3
+ps-t70 = null
+y70 = 0
+z70 = 0
+w70 = 0
+draw = 3, 6
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});draw.live=true;draw.shaderRegex=true;
+ const auto result=engine.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.draws.size()==3);
+ if(result.draws.size()!=3)return;
+ const auto& first=result.draws[0].shaderRegex;
+ const auto& second=result.draws[1].shaderRegex;
+ const auto& reset=result.draws[2].shaderRegex;
+ CHECK(first.hsvEnabled()&&second.hsvEnabled()&&!reset.hsvEnabled());
+ CHECK_EQ(first.params[5],0.25f);CHECK_EQ(first.params[6],-0.1f);CHECK_EQ(first.params[7],0.4f);
+ CHECK_EQ(second.params[5],-0.5f);CHECK_EQ(second.params[6],0.2f);CHECK_EQ(second.params[7],-0.3f);
+ CHECK(first.textures[1]==Ref::mod("resourceoutlinea"));
+ CHECK(second.textures[1]==Ref::mod("resourceoutlineb"));
+ CHECK(reset.textures[1].kind==Ref::None);
+ engine.globals.at("$enabled").value=0;
+ const auto disabled=engine.draw(draw);
+ CHECK(disabled.draws.size()==3&&!disabled.draws[0].shaderRegex.hsvEnabled());
+}
 static void publicComponents(){
  const std::vector<IniFile> files{
   {"","[TextureOverrideGood]\nhash = 11\nrun = CommandList\\Public\\First\n"
@@ -392,7 +446,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

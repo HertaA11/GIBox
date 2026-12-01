@@ -61,7 +61,12 @@ struct DrawInfo {
 };
 struct ShaderRegexInputs {
  std::array<Ref,2> textures{};
- std::array<float,4> params{0,1,1,0};
+ // Two vec4 rows in the Vulkan uniform block, indexed as INI params 69 and 70.
+ std::array<float,8> params{0,1,1,0,0,0,0,0};
+ bool hsvEnabled()const{
+  return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
+         (params[5]!=0||params[6]!=0||params[7]!=0);
+ }
  explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod;}
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
@@ -207,7 +212,7 @@ public:
   }
   if(!result)return result;
   for(size_t i=0;i<result.params.size();i++){
-   const auto at=params.find({69,"xyzw"[i]});
+   const auto at=params.find({69+int(i/4),"xyzw"[i%4]});
    if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}
   }
   if(std::fmod(std::fabs(result.params[0]),2.0f)>=1.0f)return {};
