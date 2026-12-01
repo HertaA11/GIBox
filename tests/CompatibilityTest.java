@@ -42,7 +42,8 @@ public final class CompatibilityTest {
                 // The mod's cycle key is offered to the App, and the App reads the same list back.
                 List<Object> keys=Json.arr(Json.obj(logicData,"logic").get("keys"),"keys",1,8);boolean swap=false;for(Object k:keys)swap|=Json.obj(k,"key").get("section").equals("KeySwap")&&Json.obj(k,"key").get("type").equals("cycle");
                 ok(swap&&ModelManifest.read(out).keys.size()==keys.size(),"logic keys: "+keys);}
-            if(mode==1)ok(logicData==null&&log.toString().contains("用了 TexFx / ORFix 兼容转换"),"ORFix's NNFix convention is not something the logic core can state: "+log);
+            if(mode==1){ok(logicData!=null,"NNFix keeps live logic: "+log);
+                if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native NNFix material snapshots");}
             for(int state=0;state<5;state++)for(Object raw:Fixtures.draws(out,0,Fixtures.set("$swapvar",state))){
                 Map<String,Object> draw=Json.obj(raw,"draw"),m=Fixtures.material(out,(String)draw.get("material"));
                 if(mode==0){ok(pixel(out,m,"main")== (state==4?44:22),"legacy IB must select real color across variants");
@@ -51,6 +52,50 @@ public final class CompatibilityTest {
                     ok(!m.containsKey("normalmap"),"no inferred normal on NNFix or unknown layout");}
             }
             ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
+        }
+    }
+    private static void materialSnapshots(File base)throws Exception{
+        for(boolean named:new boolean[]{false,true}){
+            String apply=named?"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
+                +"Resource\\GIMI\\LightMap = ref null unless_null\nrun = CommandList\\GIMI\\SetTextures\n"
+                :"run = CommandList\\global\\ORFix\\ORFix\n";
+            String draw="run = CommandListApply\nps-t2 = ResourceRamp\ndrawindexed = 3,0,0\n";
+            String commands="ps-t1 = ResourceCitlaliHeadDiffuse\nps-t2 = ResourceFirst\n"+draw+
+                "if $horns == 1\nps-t69 = ResourceMask\nps-t2 = ResourceSecond\n"+draw+"endif\n";
+            String text=GimiPatternsTest.ini("global persist $horns = 1\n","","","namespace = MaterialTest\n")
+                .replace("drawindexed = auto\n","")
+                .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",commands)
+                .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = auto\n")
+                +"[CommandListApply]\n"+apply+"[KeyHorns]\nkey = h\ntype = cycle\n$horns = 0,1\n";
+            String[] names={"First","Second","Ramp","Mask"};
+            for(String n:names)text+="[Resource"+n+"]\nfilename = "+n+".dds\n";
+            File src=GimiPatternsTest.mod(base,"material-"+named,text);
+            for(int i=0;i<names.length;i++)GimiPatternsTest.put(src,names[i]+".dds",new byte[]{(byte)(71+i)});
+            for(boolean nativeCore:new boolean[]{false,true}){
+                if(nativeCore&&nativeChecker==null)continue;
+                File out=new File(base,"material-"+named+"-"+nativeCore);
+                ModelConverter.Options opts=new ModelConverter.Options().variants(true).mapping("CitlaliHead=Body;CitlaliBody=Body");
+                if(nativeCore)opts.core(req->runNative("--draws",req,base));
+                StringBuilder log=new StringBuilder();ModelConverter.convert(src,null,out,10000107,opts,DECODE,log);
+                if(nativeCore)ok(log.toString().contains("由逻辑核心按 XXMI"),"native material conversion: "+log);
+                String field=named?"mat-lightmap":"mat-or2";
+                Map<String,Object> model=Fixtures.manifest(out);
+                String logic=String.valueOf(model.get("logic"));
+                ok(logic.contains(field+"=file:first.dds;")&&logic.contains(field+"=file:second.dds;")
+                    &&logic.contains("ps-t2=file:ramp.dds;"),"per-draw identities: "+logic);
+                ok(new String(Files.readAllBytes(new File(out,"logic/0.ini").toPath()),StandardCharsets.UTF_8).equals(text)
+                    &&String.valueOf(model.get("shaderTextures")).contains("69:resource\\materialtest\\mask"),"original INI and TexFx mask");
+                for(int horns=0;horns<=1;horns++){
+                    List<Integer> pixels=new ArrayList<>();
+                    for(Object row:Fixtures.draws(out,0,Fixtures.set("$horns",horns))){
+                        Map<String,Object> m=Fixtures.material(out,(String)Json.obj(row,"draw").get("material"));
+                        if(m.containsKey("lightmap"))pixels.add(pixel(out,m,"lightmap"));
+                    }
+                    ok(pixels.equals(horns==1?Arrays.asList(71,72):Collections.singletonList(71)),"packed draw masks: "+pixels);
+                }
+                if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.toString()).inheritIO().start().waitFor()==0,
+                    "native replay finds each packed choice");
+            }
         }
     }
     private static void hohe(File base)throws Exception{
@@ -556,7 +601,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges, ambiguity, INI schemes, avatar color space)");}
+        try{logicKeys();legacy(base);materialSnapshots(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges, ambiguity, INI schemes, avatar color space)");}
         finally{ModelConverter.remove(base);}
     }
 }

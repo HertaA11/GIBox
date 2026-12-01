@@ -235,7 +235,23 @@ struct TextureSwap {std::string renderer,material;};
 // each with every part's signature: per animation frame ("frames"), or per distinct outfit with its values of the
 // variant variables ("variants", static models). The runtime shows the choice whose signatures all match. Older logic data (0.7.34, no "signature") loads
 // but is never used: it names resources by section only and has no draw ranges (unsupported says so).
+using MaterialCalls=std::map<std::string,std::map<std::string,std::string>>;
+inline MaterialCalls materialCallsOf(const Json& j){
+ MaterialCalls result;
+ if(j.type==Json::Null)return result;
+ require(j.type==Json::Object&&j.object.size()<=16,"logic：材质入口列表无效");
+ for(const auto& [call,fields]:j.object){
+  require(call.rfind("commandlist",0)==0&&call.size()<128&&fields.type==Json::Object&&fields.object.size()<=8,"logic：材质入口无效");
+  for(const auto& [field,source]:fields.object){
+   require(field.rfind("mat-",0)==0&&field.size()<=16&&source.type==Json::String&&source.string.size()<128&&
+           (source.string.rfind("ps-t",0)==0||source.string.rfind("resource",0)==0),"logic：材质引用无效");
+   result[call][field]=source.string;
+  }
+ }
+ return result;
+}
 struct LogicSpec {
+ MaterialCalls materialCalls;
  struct File {std::string ns,file,text;};
  struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;};
  struct Field {std::string name,pass,slot;};
@@ -258,7 +274,8 @@ inline bool logicSlot(const std::string& s){return !s.empty()&&s.size()<=16&&s.f
 inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpec& animation,const Variants& variants){LogicSpec l;const auto& j=m.at("logic");if(j.type==Json::Null)return l;
  require(j.type==Json::Object,"logic：不是对象");
  if(j.at("signature").type==Json::Null){require(animation.present(),"logic：仅用于动画模型");l.unsupported="0.7.34 版的 logic 数据（资源仅按段名记录，没有绘制范围和隐藏部件）：请重新转换此 MOD";return l;}
- require(juint(j,"signature",2,2)==2,"logic：签名版本不受支持");uint64_t total=0;std::set<std::string> files;l.mainNs=jstr(j,"main",512);
+ if(juint(j,"signature",2,3)==3)l.materialCalls=materialCallsOf(jfield(j,"materialCalls"));
+ uint64_t total=0;std::set<std::string> files;l.mainNs=jstr(j,"main",512);
  for(auto& f:jarr(j,"files",1,64)){LogicSpec::File x{jstr(f,"namespace",512),jstr(f,"file",32),""};
   require(x.file.compare(0,6,"logic/")==0&&x.file.size()>10&&x.file.compare(x.file.size()-4,4,".ini")==0&&x.file.find_first_not_of("0123456789",6)==x.file.size()-4,"logic：文件名无效："+x.file);
   require(files.insert(x.file).second,"logic：文件重复列出");auto b=read(dir+"/"+x.file,4*1024*1024);x.text.assign(b.begin(),b.end());total+=x.text.size();require(total<=8*1024*1024,"logic：INI 文件总计超过 8 MiB");
@@ -279,7 +296,14 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
  for(auto& d:parts.object){require(names.count(d.first)&&d.second.type==Json::Object,"logic：部件 "+d.first+" 没有自己的 pass");auto& list=l.parts[d.first];
   for(auto& f:logicFields()){const auto& at=jfield(d.second,f.c_str());require(at.type==Json::Array&&at.array.size()==2&&at.array[0].type==Json::String&&names.count(at.array[0].string)&&at.array[1].type==Json::String&&logicSlot(at.array[1].string),"logic：字段无效："+d.first+" "+f);
    list.push_back({f,at.array[0].string,at.array[1].string});}
-  require(d.second.object.size()==logicFields().size(),"logic：未知字段："+d.first);}
+  for(const auto& item:d.second.object){
+   const auto& field=item.first;const auto& at=item.second;
+   if(field.rfind("mat-",0)!=0)continue;
+   require(std::any_of(l.materialCalls.begin(),l.materialCalls.end(),[&](const auto& call){return call.second.count(field);})&&
+           at.type==Json::Array&&at.array.size()==2&&at.array[0].string==d.first&&at.array[1].string==field,"logic：材质字段无效");
+   list.push_back({field,d.first,field});
+  }
+  require(d.second.object.size()==list.size(),"logic：未知字段："+d.first);}
  auto partsOf=[&](const Json& d,const std::string& what){require(d.type==Json::Object&&d.object.size()==l.parts.size(),"logic：部件列表无效："+what);std::map<std::string,std::string> sig;
   for(auto& kv:d.object){require(l.parts.count(kv.first)&&kv.second.type==Json::String&&!kv.second.string.empty()&&kv.second.string.size()<=65536,"logic：部件 "+kv.first+" 无效："+what);sig[kv.first]=kv.second.string;}
   return sig;};

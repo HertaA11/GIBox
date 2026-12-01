@@ -183,12 +183,35 @@ public final class ModelConverter {
         if(count>0){Draw d=new Draw(part,bindings,count,start);d.bindings.put("compat:texfx-component","true");draws.add(d);}
         for(int i=1;i<=3;i++)bindings.remove(prefix+"_"+i);
     }
-    /** ORFix's ReferenceNoNormal captures ps-t0 as Diffuse and ps-t1 as Lightmap, regardless of filenames.
-     * Keep the resources at the call site: later bindings and other draws must not change this snapshot. */
-    private static void referenceNoNormal(Map<String,String> bindings){
-        bindings.put("texture-role:layout","nnfix");
-        bindings.put("texture-role:diffuse",bindings.getOrDefault("ps-t0","null"));
-        bindings.put("texture-role:lightmap",bindings.getOrDefault("ps-t1","null"));
+    // Captured input references are per application of a public material CommandList. These
+    // names describe packed-model metadata, never extra Vulkan descriptor bindings.
+    private static final Map<String,Map<String,String>> MATERIAL_CALLS=new LinkedHashMap<>();
+    private static final Set<String> MATERIAL_FIELDS=new TreeSet<>();
+    static {
+        Map<String,String> orfix=new LinkedHashMap<>(),nn=new LinkedHashMap<>(),gimi=new LinkedHashMap<>();
+        for(int i=0;i<4;i++)orfix.put("mat-or"+i,"ps-t"+i);
+        nn.put("mat-nn-color","ps-t0");nn.put("mat-nn-light","ps-t1");
+        for(String role:new String[]{"diffuse","lightmap","normalmap"})gimi.put("mat-"+role,"resource\\gimi\\"+role);
+        MATERIAL_CALLS.put("commandlist\\global\\orfix\\orfix",orfix);
+        MATERIAL_CALLS.put("commandlist\\global\\orfix\\nnfix",nn);
+        MATERIAL_CALLS.put("commandlist\\gimi\\settextures",gimi);
+        MATERIAL_CALLS.put("commandlist\\gimi\\settexture",gimi);
+        for(Map<String,String> call:MATERIAL_CALLS.values())MATERIAL_FIELDS.addAll(call.keySet());
+    }
+    private static void applyMaterial(Map<String,String> bindings,Map<String,String> sources){
+        for(String field:MATERIAL_FIELDS)bindings.remove(field);
+        for(Map.Entry<String,String> e:sources.entrySet()){
+            String value=lower(bindings.getOrDefault(e.getValue(),"null")).trim();
+            bindings.put(e.getKey(),value.replaceFirst("^ref(?:erence)?\\s+",""));
+        }
+        bindings.keySet().removeIf(k->k.startsWith("resource\\gimi\\"));
+    }
+    private static void namedMaterialRef(Map<String,String> bindings,String key,String value){
+        String src=lower(value.trim());
+        boolean unless=src.endsWith(" unless_null")||src.startsWith("unless_null ")||src.contains(" unless_null ");
+        src=src.replaceFirst("^(?:(?:ref|reference|copy|unless_null)\\s+)+","").replaceFirst("\\s+unless_null$","");
+        if(src.startsWith("ps-t")||src.startsWith("resource\\gimi\\"))src=bindings.get(src);
+        if(!unless||!unbound(src))bindings.put(key,src==null?"null":src);
     }
     private static String streamKey(int kind){return "vertex-stream:"+kind;}
     private static String streamName(int kind){return new String[]{"Position","Blend","Texcoord","Packed28"}[kind];}
@@ -221,9 +244,10 @@ public final class ModelConverter {
     private static int drawArgument(String text,Map<String,Integer> vars){long n=new Expr(text.trim(),vars).eval();check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);return (int)n;}
     private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
         check(depth<16,"CommandList 递归过深");for(String l:ini.active(s,vars)){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
+            else if(k.startsWith("resource\\gimi\\"))namedMaterialRef(bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
             else if(texFxArgument(k)){long n=new Expr(v,vars).eval();check(n>=0&&n<=Integer.MAX_VALUE,"TexFx 绘制参数越界");bindings.put(k,Long.toString(n));}
-            else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(nnFix(v))referenceNoNormal(bindings);
+            else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
                 else if(texFxComponent(v)){componentDraw(bindings,draws,part);ini.compatibility.add("已还原 TexFx Component 的条件绘制区间；透明、发光和自定义描边使用手机原材质，未复刻 PC 着色器");}}
             else if(k.equals("drawindexed")){String[] f=v.split(",");check(f.length<=3,"drawindexed 参数");int count=f[0].trim().equalsIgnoreCase("auto")?-1:drawArgument(f[0],vars);int start=f.length>1?drawArgument(f[1],vars):0;check(f.length<3||drawArgument(f[2],vars)==0,"仅支持 baseVertex=0");check(count>=-1,"drawindexed 数量");check(start>=0,"drawindexed 起始");if(count!=0){Draw d=new Draw(part,bindings,count,start);d.issuer=part;draws.add(d);}}
         }
@@ -765,7 +789,7 @@ public final class ModelConverter {
         // Reject a mod only after examining all available assignments, not before its active state is visited.
         List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);List<Draw> draws=new ArrayList<>();
         if(core!=null)for(Draw d:core){Draw x=new Draw(d.part,d.bindings,d.count,d.start);x.hash=d.hash;x.issuer=d.issuer;draws.add(x);}else draws=drawCalls(ini,vars,rs,mapping);
-        gimiTextures(ini,vars,draws);thisTextures(ini,vars,draws,rs);
+        thisTextures(ini,vars,draws,rs);
         if(draws.isEmpty())return new LinkedHashMap<>();
         LinkedHashMap<Draw,Bones> targets=new LinkedHashMap<>();Map<String,Bones> byHash=new HashMap<>();List<Draw> pending=new ArrayList<>();
         for(Draw d:draws){if("skip".equalsIgnoreCase(mapping.get(lower(d.part))))continue;try{Bones b=target(d.part,boneRecords,mapping);targets.put(d,b);if(!d.hash.isEmpty()){Bones prev=byHash.putIfAbsent(d.hash,b);check(prev==null||prev==b,"同一 IB hash 的部件映射到了不同渲染器："+d.hash);}}catch(IllegalArgumentException e){if(d.hash.isEmpty()||mapping.containsKey(lower(d.part)))throw e;pending.add(d);}}
@@ -796,15 +820,19 @@ public final class ModelConverter {
                 if(log!=null)log.append(draw.part).append("：复用同一索引流对应的完整浪船顶点\n");}
         }
     }
+    // Normal/diffuse/light, diffuse/light without a normal, and the four-slot ORFix layout.
+    // Without PC shader filters, use the default on a tie between supported input layouts.
+    private static final int[][] ORFIX_LAYOUTS={{1,2,0},{0,1,-1},{2,3,0}};
+    private static final String[] ORFIX_ROLES={"diffuse","lightmap","normal"};
     private static Resource[] textures(Draw d,Map<String,Resource> rs){Resource diffuse=null,light=null,normal=null;
-        if("nnfix".equals(d.bindings.get("texture-role:layout"))){
-            String color=d.bindings.get("texture-role:diffuse"),mask=d.bindings.get("texture-role:lightmap");
+        if(d.bindings.containsKey("mat-nn-color")){
+            String color=d.bindings.get("mat-nn-color"),mask=d.bindings.get("mat-nn-light");
             return new Resource[]{unbound(color)?null:resource(rs,color),unbound(mask)?null:resource(rs,mask),null};
         }
         // GIMI's legacy Nahida IB identifies the normal/diffuse/lightmap layout even in older exports whose
         // filenames misleadingly say Diffuse/LightMap/Shadow. Apply per draw, only with the full three-slot layout.
         // Explicit NNFix above has priority, including on this IB. Unknown hashes keep the existing role resolver.
-        if("8b268d05".equals(d.hash)&&!unbound(d.bindings.get("ps-t0"))&&!unbound(d.bindings.get("ps-t1"))&&!unbound(d.bindings.get("ps-t2")))
+        if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&!unbound(d.bindings.get("ps-t0"))&&!unbound(d.bindings.get("ps-t1"))&&!unbound(d.bindings.get("ps-t2")))
             return new Resource[]{resource(rs,d.bindings.get("ps-t1")),resource(rs,d.bindings.get("ps-t2")),resource(rs,d.bindings.get("ps-t0"))};
         for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){
             if(binding.getKey().equals("ps-t69")||binding.getKey().equals("ps-t70"))continue;
@@ -813,8 +841,24 @@ public final class ModelConverter {
             // ResourceAyakaHeadDiffuse.hair_type_2.black points at HairDifuse_Type_2_black.dds). Preserve file hints first.
             String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(binding.getValue());
             if(role.contains("lightmap"))light=r;else if(role.contains("normal"))normal=r;else if(role.contains("diffuse"))diffuse=r;}
-        Resource[] out={diffuse,light,normal};String[] gimi={"gimi:diffuse","gimi:lightmap","gimi:normalmap"};
-        for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);out[k]=unbound(v)?null:resource(rs,v);}
+        Resource[] out={diffuse,light,normal};String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
+        for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);if(!unbound(v))out[k]=resource(rs,v);}
+        if(d.bindings.containsKey("mat-or0")){
+            // ORFix receives different slot layouts. Named inputs identify the alternate
+            // layouts even when a D3D shader filter is unavailable during conversion.
+            Resource[] inputs=new Resource[4];String[] roles=new String[4];
+            for(int i=0;i<4;i++){String name=d.bindings.get("mat-or"+i);
+                inputs[i]=unbound(name)?null:resource(rs,name);
+                roles[i]=inputs[i]==null?"":lower(name+" "+inputs[i].file.getName());}
+            int bestScore=-1;
+            for(int[] layout:ORFIX_LAYOUTS){
+                int score=0;
+                for(int k=0;k<3;k++)if(layout[k]>=0&&roles[layout[k]].contains(ORFIX_ROLES[k]))score++;
+                if(score<=bestScore)continue;
+                bestScore=score;
+                for(int k=0;k<3;k++)out[k]=layout[k]<0?null:inputs[layout[k]];
+            }
+        }
         String[] viaThis={"this:diffuse","this:lightmap","this:normalmap"};
         for(int k=0;k<3;k++)if(out[k]==null&&d.bindings.containsKey(viaThis[k]))out[k]=resource(rs,d.bindings.get(viaThis[k]));
         return out;}
@@ -840,22 +884,6 @@ public final class ModelConverter {
                 if(role==null){String on=lower(o[1].substring("textureoverride".length())).replaceAll("[^a-z0-9]","");for(String r:new String[]{"diffuse","lightmap","normalmap"})if(on.equals(stem+r)){role=r;why="段名";}}
                 if(role==null||d.bindings.containsKey("this:"+role))continue;
                 d.bindings.put("this:"+role,o[2]);ini.compatibility.add("贴图替换 ["+o[1]+"]（this =）→ "+d.part+" 的"+(role.equals("diffuse")?"颜色贴图":role.equals("lightmap")?"光照贴图":"法线贴图")+"（依据"+why+"）");}}}
-    /**
-     * GIMI's own way to give a draw its textures: Resource\GIMI\Diffuse / LightMap / NormalMap = ref ..., then
-     * run = CommandList\GIMI\SetTextures, which GIMI's d3dx.ini (not the mod) binds to the shader's slots. The roles are
-     * named, so they are taken as named (bindings gimi:diffuse ...), over what file names suggest; only when the draw's
-     * section runs SetTextures, as on PC nothing is bound without it.
-     */
-    private static void gimiTextures(Ini ini,Map<String,Integer> vars,List<Draw> draws){
-        for(Draw d:draws){Section s=ini.sections.get("textureoverride"+lower(d.part));if(s==null)continue;Map<String,String> roles=new LinkedHashMap<>();boolean[] run={false};
-            gimiScan(ini,s,vars,roles,run,0);if(run[0])for(Map.Entry<String,String> e:roles.entrySet())d.bindings.put("gimi:"+e.getKey(),e.getValue());}}
-    private static void gimiScan(Ini ini,Section s,Map<String,Integer> vars,Map<String,String> roles,boolean[] run,int depth){
-        if(depth>=16)return;
-        for(String l:ini.active(s,vars)){String[] a=kv(l);if(a==null)continue;
-            if(a[0].startsWith("resource\\gimi\\")){String role=a[0].substring(14);if(!role.equals("diffuse")&&!role.equals("lightmap")&&!role.equals("normalmap"))continue;
-                String v=a[1].trim(),lv=lower(v);if(lv.startsWith("ref "))v=v.substring(4).trim();else if(lv.startsWith("copy "))v=v.substring(5).trim();roles.put(role,v);}
-            else if(a[0].equals("run")){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)gimiScan(ini,t,vars,roles,run,depth+1);else if(gimiSetTextures(a[1]))run[0]=true;}}}
-    private static boolean gimiSetTextures(String commandList){return lower(commandList).replace(" ","").endsWith("\\settextures")&&lower(commandList).contains("gimi");}
     private static boolean rigid(Bones b){return b.target!=null&&((Number)b.target.get("bones")).intValue()==0;}
     private static String path(Resource r){return r==null?"-":r.file.getPath();}
     private static String textureIdentity(Resource r){return r==null?"-":path(r)+"|"+r.colorSpace;}
@@ -920,7 +948,9 @@ public final class ModelConverter {
         Map<String,Resource> rs=resources(ini,src,vars);LinkedHashMap<Draw,Bones> resolved=resolve(ini,src,boneRecords,mapping,vars,rs,null,fallback);
         StringBuilder s=new StringBuilder(!resolved.isEmpty()||geometryOverride(ini,vars,rs)?"replace\n":"original\n");
         for(Map.Entry<Draw,Bones> e:resolved.entrySet()){Draw d=e.getKey();Resource[] t=textures(d,rs);
-            s.append(e.getValue().name).append('|').append(d.part).append('#').append(slot(ini,d)).append('|').append(path(stream(rs,d.bindings,0))).append('|').append(path(rigid(e.getValue())?null:stream(rs,d.bindings,1))).append('|').append(path(stream(rs,d.bindings,2))).append('|').append(path(resource(rs,d.bindings.get("ib")))).append('|').append(d.start).append('|').append(d.count).append('|').append(textureIdentity(t[0])).append('|').append(textureIdentity(t[1])).append('|').append(textureIdentity(t[2])).append('\n');}
+            s.append(e.getValue().name).append('|').append(d.part).append('#').append(slot(ini,d)).append('|').append(path(stream(rs,d.bindings,0))).append('|').append(path(rigid(e.getValue())?null:stream(rs,d.bindings,1))).append('|').append(path(stream(rs,d.bindings,2))).append('|').append(path(resource(rs,d.bindings.get("ib")))).append('|').append(d.start).append('|').append(d.count).append('|').append(textureIdentity(t[0])).append('|').append(textureIdentity(t[1])).append('|').append(textureIdentity(t[2]));
+            for(String field:MATERIAL_FIELDS)if(d.bindings.containsKey(field))s.append('|').append(field).append('=').append(d.bindings.get(field));
+            s.append('\n');}
         return s.toString();}
     private static void collect(Ini ini,File src,List<Bones> boneRecords,Map<String,String> mapping,Map<String,Integer> vars,int combo,Build b,StringBuilder log,String fallback)throws Exception {
         Map<String,Resource> rs=resources(ini,src,vars);LinkedHashMap<Draw,Bones> targets=resolve(ini,src,boneRecords,mapping,vars,rs,combo==0?log:null,fallback);
@@ -963,7 +993,7 @@ public final class ModelConverter {
                 range=new int[]{start,count};g.ranges.put(rangeKey,range);
             }
             ComboRows rows=g.combos.computeIfAbsent(combo,k->new ComboRows());String materialKey=textureIdentity(tx[0])+"|"+textureIdentity(tx[1])+"|"+textureIdentity(tx[2])+"|"+flipV;
-            if("8b268d05".equals(d.hash)&&!"nnfix".equals(d.bindings.get("texture-role:layout"))&&tx[0]!=null&&tx[1]!=null&&tx[2]!=null)
+            if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-nn-color")&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&tx[0]!=null&&tx[1]!=null&&tx[2]!=null)
                 ini.compatibility.add("已按纳西妲 IB 8b268d05 识别贴图：ps-t0 为法线，ps-t1 为颜色，ps-t2 为光照遮罩（优先于文件名）");
             MaterialDef m=b.materials.get(materialKey);if(m==null){m=new MaterialDef();m.name="Material"+b.materials.size();m.diffuse=tx[0];m.light=tx[1];m.normal=tx[2];m.flipRows=flipV;b.materials.put(materialKey,m);}
             int materialSlot=slot(ini,d);
@@ -1258,13 +1288,13 @@ public final class ModelConverter {
         List<Draw> order=new ArrayList<>(draws);
         order.sort((x,y)->{LogicSection a=byName.get(x.issuer),b=byName.get(y.issuer);int pa=a==null?0:a.priority,pb=b==null?0:b.priority;return pa!=pb?Integer.compare(pa,pb):("TextureOverride"+x.issuer).compareTo("TextureOverride"+y.issuer);});
         return order;}
-    private static String logicSignature(List<Draw> draws,boolean skip,Map<String,LogicSection> byName,Map<String,String> table,String mainNs,StringBuilder why){
+    private static String logicSignature(List<Draw> draws,boolean skip,Map<String,LogicSection> byName,Map<String,String> table,String mainNs,Set<String> fields,StringBuilder why){
         if(draws.isEmpty())return skip?"hidden":"original";
         List<Draw> order=logicOrder(draws,byName);
         StringBuilder out=new StringBuilder(skip?"":"original|");
-        for(Draw d:order){for(String k:d.bindings.keySet())if(k.startsWith("compat:")||k.startsWith("texture-role:")){why.append(d.part).append(" 用了 TexFx / ORFix 兼容转换");return null;}
+        for(Draw d:order){for(String k:d.bindings.keySet())if(k.startsWith("compat:")){why.append(d.part).append(" 用了 TexFx Component 兼容转换");return null;}
             out.append("kind=drawindexed;count=").append(d.count<0?"auto":Integer.toString(d.count)).append(";start=").append(d.start).append(";base=0;");
-            for(String f:LOGIC_FIELDS){String v=f.equals("ib")||f.startsWith("ps-t")?d.bindings.get(f):d.bindings.get(streamKey(f.equals("position")?0:f.equals("blend")?1:2));
+            for(String f:fields){String v=f.equals("ib")||f.startsWith("ps-t")||MATERIAL_FIELDS.contains(f)?d.bindings.get(f):d.bindings.get(streamKey(f.equals("position")?0:f.equals("blend")?1:2));
                 String id=logicRef(v,table,mainNs);if(id==null){why.append(d.part).append(" 的 ").append(f).append(" = ").append(v).append(" 不是本 MOD 的 [Resource]");return null;}
                 out.append(f).append('=').append(id).append(';');}
             out.append('|');}
@@ -1318,6 +1348,7 @@ public final class ModelConverter {
         String[] names={"ib","position","blend","texcoord"};String[] keys={"ib",streamKey(0),streamKey(1),streamKey(2)};
         for(int k=0;k<4;k++){String v=d.bindings.get(keys[k]);t.append(' ').append(names[k]).append('=').append(unbound(v)?"-":resource(rs,v).file.getName());}
         for(int k=0;k<3;k++){String v=d.bindings.get("ps-t"+k);t.append(" ps-t").append(k).append('=').append(v==null?"-":unbound(v)?"null":resource(rs,v).file.getName());}
+        for(String field:MATERIAL_FIELDS)if(d.bindings.containsKey(field))t.append(' ').append(field).append('=').append(d.bindings.get(field));
         return t.toString();}
     /** The core's draws for every assignment: one request per 512 assignments (the INIs sent once), each run on its own
      *  engine in the core. */
@@ -1326,7 +1357,7 @@ public final class ModelConverter {
         List<List<Draw>> out=new ArrayList<>();
         for(int from=0;from<assignments.size();from+=512){List<Object> batch=new ArrayList<>();
             for(Map<String,Integer> vars:assignments.subList(from,Math.min(assignments.size(),from+512))){Map<String,Object> v=new LinkedHashMap<>();for(Map.Entry<String,Integer> e:vars.entrySet())v.put(e.getKey(),(long)e.getValue());batch.add(v);}
-            Map<String,Object> reply=Json.obj(Json.parse(core.run(Json.write(Json.of("main",L.mainNs,"files",files,"assignments",batch,"passes",L.passes)))),"3dm 后端结果");
+            Map<String,Object> reply=Json.obj(Json.parse(core.run(Json.write(Json.of("main",L.mainNs,"files",files,"assignments",batch,"passes",L.passes,"materialCalls",L.materialCalls)))),"3dm 后端结果");
             check(Boolean.TRUE.equals(reply.get("ok")),"逻辑核心无法运行此 INI："+reply.get("reason"));
             List<Object> results=Json.arr(reply.get("results"),"results",batch.size(),batch.size());
             for(Object r:results)out.add(coreDrawsOf(L,Json.obj(r,"3dm 后端结果")));}
@@ -1343,6 +1374,7 @@ public final class ModelConverter {
                 String ib=coreName(b.get("ib"),prefix);if("null".equals(ib))continue;check(ib!=null,part+" 的绘制没有用 MOD 的索引缓冲");
                 Map<String,String> bindings=new LinkedHashMap<>();bindings.put("ib",ib);
                 for(int k=0;k<3;k++){String t=coreName(b.get("ps-t"+k),prefix);if(t!=null)bindings.put("ps-t"+k,t);}
+                for(String field:MATERIAL_FIELDS)if(b.containsKey(field))bindings.put(field,coreName(b.get(field),prefix));
                 String[] f={"position","blend","texcoord"};
                 for(int k=0;k<3;k++){List<Object> at=Json.arr(fields.get(f[k]),"field",2,2);String from=(String)at.get(0),slot=(String)at.get(1);Object ref;
                     if(from.equals(part))ref=b.get(slot);else{Map<String,Object> other=byName.get(from);check(other!=null,"缺少绘制结果："+from);List<Object> od=Json.arr(other.get("draws"),"draws",0,64);
@@ -1359,6 +1391,7 @@ public final class ModelConverter {
      *  then each part's IB hash and first index) and where each field of a part is read; plus the converter's own
      *  draws per assignment. Null, with the reason in why, when that cannot be stated. */
     static final class LogicLayout {final List<File> files=new ArrayList<>();final List<String> namespaces=new ArrayList<>(),texts=new ArrayList<>();String mainNs;Map<String,String> table;
+        final Map<String,Map<String,String>> materialCalls=new LinkedHashMap<>();
         final Map<String,LogicSection> byName=new HashMap<>();final List<Object> passes=new ArrayList<>();final Map<String,Object> fields=new LinkedHashMap<>();
         final Map<String,Draw> firstDraw=new LinkedHashMap<>();final List<List<Draw>> drawn=new ArrayList<>();}
     static LogicLayout layout(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,StringBuilder why)throws Exception{
@@ -1391,6 +1424,11 @@ public final class ModelConverter {
         if(hash[0]!=null||hash[1]!=null){Map<String,Object> b=new LinkedHashMap<>();List<Object> checks=new ArrayList<>();
             for(int k=0;k<2;k++)if(hash[k]!=null){if(b.containsKey(slot[k])){why.append("Position 和 Blend 在同一槽位");return null;}b.put(slot[k],hash[k]);checks.add(slot[k]);}
             L.passes.add(Json.of("name","skin","bindings",b,"checks",checks));}
+        Map<String,Set<String>> captured=new HashMap<>();
+        for(List<Draw> draws:L.drawn)for(Draw row:draws){
+            Set<String> used=captured.computeIfAbsent(row.part,k->new TreeSet<>());
+            for(String field:MATERIAL_FIELDS)if(row.bindings.containsKey(field))used.add(field);
+        }
         for(Draw d:L.firstDraw.values()){LogicSection own=L.byName.get(d.part);Long first=own==null?null:own.first;
             if(!keys.add(d.hash+"|"+first)){why.append(d.part).append(" 和另一个部件的 hash / match_first_index 相同，无法分开");return null;}
             Map<String,Object> b=new LinkedHashMap<>();b.put("ib",d.hash);if(hash[2]!=null)b.put(slot[2],hash[2]);
@@ -1401,7 +1439,13 @@ public final class ModelConverter {
                     for(Map.Entry<String,String> x:d.bindings.entrySet())if(x.getKey().matches("vb[0-9]+")&&v!=null&&v.equals(x.getValue()))at=x.getKey();   // its own binding
                     if(at==null){if(hash[k]==null){why.append(d.part).append(" 的 ").append(streamName(k)).append(" 来源不明");return null;}at=slot[k];if(k<2)from="skin";}}
                 r.put(f,Arrays.asList(from,at));}
+            for(String field:captured.get(d.part))
+                r.put(field,Arrays.asList(d.part,field));
             L.fields.put(d.part,r);}
+        for(String body:L.texts)for(String line:body.split("\\R")){
+            String[] call=kv(clean(line));if(call==null||!call[0].replaceFirst("^(?:pre|post)\\s+","").equals("run"))continue;
+            String name=lower(call[1]);if(MATERIAL_CALLS.containsKey(name))L.materialCalls.put(name,MATERIAL_CALLS.get(name));
+        }
         return L;}
     private static Map<String,Object> logicData(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,File out,StringBuilder log,String unit)throws Exception{
         StringBuilder why=new StringBuilder();LogicLayout L=layout(ini,src,assignments,mapping,why);if(L==null){log.append("逻辑核心数据：").append(why).append("，不写入\n");return null;}
@@ -1418,12 +1462,12 @@ public final class ModelConverter {
                     if(x==null||!x.hash.equals(part.hash)||(x.first!=null&&!x.first.equals(first)))continue;skip|="skip".equals(new Evaluated(ini,s,vars,rs).bindings.get("handling"));}
                 List<Draw> mine=new ArrayList<>();for(Draw d:drawn.get(i))if(d.part.equals(part.part))mine.add(d);
                 if(ordered&&!mine.equals(logicOrder(mine,byName)))ordered=false;
-                String text=logicSignature(mine,skip,byName,table,mainNs,why);if(text==null){log.append("逻辑核心数据：").append(why).append("，不写入\n");return null;}
+                String text=logicSignature(mine,skip,byName,table,mainNs,Json.obj(fields.get(part.part),"fields").keySet(),why);if(text==null){log.append("逻辑核心数据：").append(why).append("，不写入\n");return null;}
                 sig.put(part.part,text);}
             frames.add(sig);}
         List<Object> keyList=logicKeys(texts);
-        log.append("逻辑核心数据：").append(files.size()).append(" 个 INI、").append(table.size()).append(" 个资源、").append(passes.size()).append(" 次绘制、").append(frames.size()).append(" ").append(unit).append("的资源记录、").append(keyList.size()).append(" 个可在 App 里按的按键（实验开关“逻辑核心驱动”使用；关闭时仍按原来的方式）\n");
-        return Json.of("signature",2,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);}
+        log.append("逻辑核心数据：").append(files.size()).append(" 个 INI、").append(table.size()).append(" 个资源、").append(passes.size()).append(" 次绘制、").append(frames.size()).append(" ").append(unit).append("的资源记录、").append(keyList.size()).append(" 个可在 App 里按的按键\n");
+        Map<String,Object> result=Json.of("signature",L.materialCalls.isEmpty()?2:3,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);if(!L.materialCalls.isEmpty())result.put("materialCalls",L.materialCalls);return result;}
     /** The [Key] sections of the logic files, for the App's switch panel: every type (activate, toggle, hold, cycle; the
      *  first type= line counts, as in 3DMigoto), the file's index, the section as the file writes it, "back" for a cycle
      *  with back =, "bind" (its key= values, as labels) and "presets": what each preset assigns, split as 3DMigoto splits a
@@ -1622,7 +1666,16 @@ public final class ModelConverter {
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}
             for(Group g:b.groups.values()){int trimmed=g.vertices.trimmed;if(trimmed>0)log.append(g.bones.name).append("：已清理 ").append(trimmed).append(" 个顶点中占比不超过 ").append(WEIGHT_EPSILON).append(" 的微小权重，并重新归一化\n");int fixed=fixUnweighted(g);if(fixed>0)log.append(g.bones.name).append("：").append(fixed).append(" 个顶点没有权重（MOD 本身的问题，PC 上这些点会被拉到原点），已沿用最近顶点的权重\n");}
             for(Group g:b.groups.values())log.append(g.bones.name).append(": ").append(g.vertices.size()).append(" 顶点，").append(g.indices.size()).append(" 索引").append(g.bones.synthetic?(SceneModels.loginDoor(g.bones.target)?"（使用登录场景天空门的原骨骼索引）":"（骨骼取自游戏内角色）"):g.bones.target==null?"（骨骼库没有网格特征，首次在场景中出现时识别）":"").append('\n');
-            for(String x:ini.external){if(nnFix(x))log.append("已按 NNFix 识别贴图：ps-t0 为颜色图，ps-t1 为材质遮罩，不使用法线图\n");else if(gimiSetTextures(x))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap 按名称对应颜色、光照和法线贴图（").append(x).append(" 由 GIMI 提供）\n");else if(!texFxComponent(x))log.append("已忽略外部 CommandList：").append(x).append('\n');}ini.external.clear();
+            for(String x:ini.external){
+                String call=lower(x);
+                if(nnFix(x))log.append("已按 NNFix 识别贴图：ps-t0 为颜色图，ps-t1 为材质遮罩，不使用法线图\n");
+                else if(call.equals("commandlist\\global\\orfix\\orfix"))log.append("已按 ORFix 调用时的资源引用打包材质\n");
+                else if(MATERIAL_CALLS.containsKey(call))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap 按名称对应颜色、光照和法线贴图（").append(x).append(" 由 GIMI 提供）\n");
+                else if(call.equals("commandlist\\texfx\\t")||call.equals("commandlist\\texfx\\transparency"))
+                    log.append("TexFx 命令由 Vulkan 实时 INI 处理：").append(x).append('\n');
+                else if(!texFxComponent(x))log.append("已忽略外部 CommandList：").append(x).append('\n');
+            }
+            ini.external.clear();
             for(String note:ini.compatibility)log.append(note).append('\n');
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
             Resource face=faceTexture(ini,src,var.runs,log);List<Object> swaps=face==null?null:faceSwap(face,b);

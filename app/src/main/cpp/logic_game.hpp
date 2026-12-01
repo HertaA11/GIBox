@@ -86,9 +86,9 @@ public:
   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
   std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
   files.insert(files.end(),libraries.begin(),libraries.end());
-  engine.load(files);engine.start(persisted);
+  engine.materialCalls=spec.materialCalls;engine.load(files);engine.start(persisted);
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
-  for(auto& r:engine.resources)if(!spec.resources.count(r.first))unknown.push_back(r.second.name);
+  for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
    for(auto& p:spec.passes){migoto::Session::Pass x;x.name=p.name;for(auto& b:p.bindings)x.draw.bindings[b.first]=migoto::Ref::game(b.second);x.draw.checks=p.checks;x.draw.call=p.call;passes.push_back(std::move(x));}
    draws();
@@ -122,10 +122,12 @@ public:
    const auto ib=draw.bindings.find("ib");
    if(draw.kind!="drawindexed"||draw.fromCaller||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod)return {};
    for(const auto& binding:draw.bindings){
+    if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
     const auto original=d.bindings.find(binding.first);
     if(original!=d.bindings.end()&&binding.second==original->second)continue;
     if(result.skip&&!slots.count(binding.first)&&
-       ((d.shaderRegex&&(binding.first=="ps-t69"||binding.first=="ps-t70"))||unusedPixelBinding(binding.first,binding.second)))continue;
+       ((d.shaderRegex&&(binding.first=="ps-t69"||binding.first=="ps-t70"))||unusedPixelBinding(binding.first,binding.second)
+        ||capturedPixelBinding(binding,draw.bindings,slots)))continue;
     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
    }
    if(i<result.preDraws){plan.pre++;}
@@ -238,6 +240,15 @@ private:
   const auto ib=d.bindings.find("ib");return ib!=d.bindings.end()&&ib->second.kind==migoto::Ref::Null;}
  // The packed material retains diffuse, lightmap and normal textures. Extra PC pixel slots whose resources have
  // no such role keep the existing Vulkan material effect; slots that may supply a packed role require a signature.
+ bool capturedPixelBinding(const Bindings::value_type& binding,const Bindings& issued,const std::set<std::string>& slots)const{
+  if(binding.second.kind!=migoto::Ref::Mod||binding.first.rfind("ps-t",0)!=0)return false;
+  for(const auto& call:spec.materialCalls)for(const auto& [field,source]:call.second){
+   if(source!=binding.first||!slots.count(field))continue;
+   auto snapshot=issued.find(field);
+   if(snapshot!=issued.end()&&snapshot->second==binding.second)return true;
+  }
+  return false;
+ }
  bool unusedPixelBinding(const std::string& slot,const migoto::Ref& ref)const{
   if(slot.rfind("ps-t",0)!=0||slot.size()==4||slot.find_first_not_of("0123456789",4)!=slot.npos)return false;
   if(ref.kind==migoto::Ref::Null)return true;

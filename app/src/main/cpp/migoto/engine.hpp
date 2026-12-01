@@ -123,6 +123,7 @@ struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
+ std::map<std::string,Ref> material;
  std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
@@ -131,6 +132,8 @@ struct RunState:Context {
 class Engine {
 public:
  static constexpr int maxRecursion=256;   // MAX_COMMAND_LIST_RECURSION
+ std::map<std::string,std::map<std::string,std::string>> materialCalls;
+ std::set<std::string> materialResources;
  Diagnostics diag;IniSet ini;std::vector<Event>* trace=nullptr;
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
@@ -320,6 +323,26 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   if(together){bool saved=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=saved;}
   else s.e.runList(s.post?target->post:target->pre,s);}};
+// Packed-model clients declare which references a public material application consumes.
+struct MaterialCall:Command {
+ std::map<std::string,std::string> fields;
+ void run(RunState& s)override{
+  if(!s.draw||!s.bindings)return;
+  s.material.clear();
+  for(const auto& [name,source]:fields){
+   const auto& refs=startsWith(source,"resource")?s.e.customResources:*s.bindings;
+   const auto at=refs.find(source);
+   s.material[name]=at!=refs.end()&&at->second.kind==Ref::Mod?at->second:Ref{Ref::Null,0,{}};
+  }
+  // ORFix Clear also clears the GIMI named inputs, for all three entry paths.
+  for(const auto& source:s.e.materialResources){
+   auto at=s.e.customResources.find(source);
+   if(at==s.e.customResources.end())continue;
+   if(s.undo)s.undo->resources.try_emplace(source,at->second);
+   at->second=Ref{Ref::Null,0,{}};
+  }
+ }
+};
 struct Skip:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
@@ -368,11 +391,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
  Ref resolve(RunState& s){if(src=="null")return Ref{Ref::Null,0,{}};
   if(slotName(src)||src=="this"){std::string slot=src=="this"?s.thisSlot:src;auto it=s.bindings->find(slot);return it==s.bindings->end()?Ref{}:it->second;}
   auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;
-  if(s.e.preparedCopies.count(src))return Ref{Ref::Null,0,{}};
+  if(s.e.preparedCopies.count(src)||s.e.materialResources.count(src))return Ref{Ref::Null,0,{}};
   return Ref::mod(src);}
  void run(RunState& s)override{Ref r=resolve(s);std::string to=dst=="this"?s.thisSlot:dst;
+  if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(s.e.referenceOnly){
-   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
    if(copies()&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
     if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
@@ -394,7 +417,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.shaderStack=s.shaderStack;
+ void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
@@ -514,6 +537,13 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
     limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+   if(!t&&!materialCalls.empty()){
+    auto material=materialCalls.find(val);
+    if(material!=materialCalls.end()){
+     auto c=std::make_shared<MaterialCall>();c->fields=material->second;c->line=line.raw;
+     add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;
+    }
+   }
    if(!t){
     if(!referenceOnly)return false;
     auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
@@ -556,7 +586,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    }
    // GIMI libraries also put unless_null after the source, e.g. ref ps-t0 unless_null.
    const auto suffix=rest.find_last_of(" \t");
-   if(referenceOnly&&suffix!=std::string::npos&&rest.substr(suffix+1)=="unless_null"){
+   if(suffix!=std::string::npos&&rest.substr(suffix+1)=="unless_null"){
     c->unlessNull=true;
     rest=trim(rest.substr(0,suffix));
    }
@@ -659,6 +689,11 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
   }
   else if((!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex"))limitation("["+s.name+"]","着色器覆盖需要游戏的 D3D 着色器，Android 上不运行");
   else if(istarts(s.name,"Pool")||istarts(s.name,"Preset"))limitation("["+s.name+"]","未移植");}
+ for(const auto& call:materialCalls)for(const auto& [field,source]:call.second){
+  if(!startsWith(source,"resource"))continue;
+  materialResources.insert(source);
+  if(!resources.count(source)){ResourceDef r;r.name=source;resources.emplace(source,std::move(r));}
+ }
  for(auto& kv:lists){ListSection& ls=*kv.second;const Section* s=ini.find(ls.name);
   const auto name=lower(ls.name);
   if(name=="constants"||name=="present"){
@@ -757,11 +792,12 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  };
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
- {RunState s(*this);s.draw=&d;s.result=&r;s.undo=undo;s.bindings=&r.bindings;shaders(s);for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot);}
+ RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
+ shaders(pre);for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
  r.preDraws=r.draws.size();const bool skip=r.skip;
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
- {RunState s(*this);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
+ {RunState s(*this);s.material=std::move(pre.material);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
  r.skip=skip;
  return r;}
 
