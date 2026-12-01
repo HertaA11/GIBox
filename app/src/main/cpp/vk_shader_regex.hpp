@@ -169,7 +169,7 @@ struct Patch {
 
  // Both native branches clamp bloom and square-root encode it into the same stored alpha.
  // Identify that alpha by the final store to location 1, then verify the native uniform branch.
- std::vector<std::pair<size_t,size_t>> bloomSites()const{
+ std::vector<std::pair<size_t,size_t>> deferredEmissionSites()const{
   if(!output)return {};
   uint32_t packed=0;size_t final=0;
   for(size_t i=sample+1;i+1<instructions.size();i++){
@@ -260,101 +260,11 @@ struct Patch {
  static bool sameLanes(const Instruction& x,const Instruction& y){
   return x[5]==y[5]&&x[6]==y[6]&&x[7]==y[7];
  }
- bool insertRgb(const Instruction& x,uint32_t original,uint32_t rgb,const Instruction& lanes)const{
-  if(!x.is(SpvOpVectorShuffle,9)||x[1]!=vec4||x[3]!=original||x[4]!=rgb)return false;
-  unsigned component=0;
-  for(unsigned lane=0;lane<4;lane++){
-   unsigned expected=lane;
-   if(component<3&&lanes[5+component]==lane){
-    expected=4+component;
-    ++component;
-   }
-   if(x[5+lane]!=expected)return false;
-  }
-  return component==3;
- }
-
  struct EmissionSite {
   size_t selected=0,outputWrite=0;
   uint32_t factor=0,guard=0,lit=0,nativeDifference=0;
   unsigned operand=4;
-  size_t lightingWeight=0;
  };
-
- // Locate lit + (emissive - lit) * factor and the branches selecting that color or lit.
- EmissionSite emissionBlend(size_t at,uint32_t factorVariable)const{
-  const auto* p=instructions.data()+at;
-  if(!load(p[0],floatType,factorVariable)||!p[1].is(SpvOpCompositeConstruct,6)||p[1][1]!=vec3||
-     p[1][3]!=p[0][2]||p[1][4]!=p[0][2]||p[1][5]!=p[0][2])return {};
-  const auto difference=p[2][3],lit=p[5][3];
-  if(difference==lit||valueType(difference,SpvStorageClassPrivate)!=vec4||valueType(lit,SpvStorageClassPrivate)!=vec4||
-     !load(p[2],vec4,difference)||!extractRgb(p[3],p[2][2])||
-     !binary(p[4],SpvOpFMul,vec3,p[1][2],p[3][2])||!load(p[5],vec4,lit)||!extractRgb(p[6],p[5][2])||
-     !binary(p[7],SpvOpFAdd,vec3,p[4][2],p[6][2])||!load(p[8],vec4,difference)||
-     !insertRgb(p[9],p[8][2],p[7][2],p[3])||!store(p[10],difference,p[9][2]))return {};
-
-  // The compiler packs the RGB lanes into private vec4 registers. Verify the subtraction
-  // that populated the difference register before using it to reduce native emission.
-  const auto* q=p-9;
-  const bool negatedFirst=q[2].is(SpvOpFNegate,4);
-  const auto* other=q+(negatedFirst?3:2);
-  const auto& negate=q[negatedFirst?2:4];
-  if(!q[0].is(SpvOpLoad,4)||q[0][1]!=vec4||!extractRgb(q[1],q[0][2])||
-     !other[0].is(SpvOpLoad,4)||other[0][1]!=vec4||!extractRgb(other[1],other[0][2])||
-     !negate.is(SpvOpFNegate,4)||negate[1]!=vec3||!binary(q[5],SpvOpFAdd,vec3,negate[2],
-      negate[3]==q[1][2]?other[1][2]:q[1][2])||!load(q[6],vec4,difference)||
-     !insertRgb(q[7],q[6][2],q[5][2],p[3])||!store(q[8],difference,q[7][2]))return {};
-  const auto* subtracted=negate[3]==q[1][2]?q:other;
-  if(negate[3]!=subtracted[1][2]||subtracted[0][3]!=lit||!sameLanes(subtracted[1],p[6]))return {};
-
-  const auto joined=p[17][1],merge=p[12][1];
-  if(!p[11].is(SpvOpLoad,4)||p[11][1]!=boolType||!p[12].is(SpvOpSelectionMerge,3)||
-     !p[13].is(SpvOpBranchConditional,4)||p[13][1]!=p[11][2]||
-     !p[14].is(SpvOpLabel,2)||p[14][1]!=p[13][2]||!load(p[15],vec4,difference)||
-     !extractRgb(p[16],p[15][2])||!sameLanes(p[16],p[3])||!store(p[17],joined,p[16][2])||
-     !p[18].is(SpvOpBranch,2)||p[18][1]!=merge||!p[19].is(SpvOpLabel,2)||p[19][1]!=p[13][3]||
-     !load(p[20],vec4,lit)||!extractRgb(p[21],p[20][2])||!sameLanes(p[21],p[6])||!store(p[22],joined,p[21][2])||
-     !p[23].is(SpvOpBranch,2)||p[23][1]!=merge||!p[24].is(SpvOpLabel,2)||p[24][1]!=merge||
-     !load(p[25],vec3,joined)||
-     !p[26].is(SpvOpLoad,4)||p[26][1]!=vec4||!p[27].is(SpvOpVectorShuffle,9)||p[27][1]!=vec4||
-     p[27][3]!=p[26][2]||p[27][4]!=p[25][2]||p[27][5]!=4||p[27][6]!=5||p[27][7]!=6||p[27][8]!=3||
-     !store(p[28],p[26][3],p[27][2]))return {};
-  return {at+25,at+27,p[0][2],p[11][2],p[6][2],p[3][2]};
- }
-
- EmissionSite emissionSite()const{
-  EmissionSite found;
-  for(size_t i=sample+39;i+6<instructions.size();i++){
-   const auto* p=instructions.data()+i;
-   if(!member(p[0],"_EmissionStrengthLerp",1))continue;
-   const auto factor=p[-4][3],tmp=p[-1][1];
-   if(valueType(factor,SpvStorageClassPrivate)!=floatType||!load(p[-4],floatType,factor)||
-      !p[-3].is(SpvOpFNegate,4)||p[-3][1]!=floatType||p[-3][3]!=p[-4][2]||
-      !p[-2].is(SpvOpFAdd,5)||p[-2][1]!=floatType||p[-2][3]!=p[-3][2]||
-      !constant(p[-2][4],0x3f800000,floatType)||
-      !store(p[-1],tmp,p[-2][2])||!load(p[1],floatType,p[0][2])||!load(p[2],floatType,tmp)||
-      !binary(p[3],SpvOpFMul,floatType,p[1][2],p[2][2])||!load(p[4],floatType,factor)||
-      !binary(p[5],SpvOpFAdd,floatType,p[3][2],p[4][2])||!store(p[6],tmp,p[5][2]))continue;
-   for(size_t candidate=std::max(sample+10,i>200?i-200:0);candidate+28<i-4;candidate++){
-    const auto site=emissionBlend(candidate,factor);
-    if(!site.selected)continue;
-    if(found.selected)return {};
-    found=site;
-    // Some variants reuse the same temporary for unrelated material calculations.
-    // Verify that this value still controls the character ambient-light branch.
-    for(size_t j=i+7;j+3<std::min(i+64,instructions.size());++j){
-     const auto* use=instructions.data()+j;
-     if(use[0].is(SpvOpLabel,2)||(use[0].is(SpvOpStore,3)&&use[0][1]==tmp))break;
-     if(load(use[0],floatType,tmp)&&use[1].is(SpvOpFOrdLessThan,5)&&use[1][4]==use[0][2]&&
-        use[2].is(SpvOpStore,3)&&use[2][2]==use[1][2]&&member(use[3],"_ES_CharacterAmbientLightOn",1)){
-      found.lightingWeight=i+5;
-      break;
-     }
-    }
-   }
-  }
-  return found;
- }
 
  struct ColorRead {
   uint32_t value=0,pointer=0;
@@ -454,7 +364,7 @@ struct Patch {
   return {};
  }
 
- void patchEmission(const EmissionSite& site,uint32_t pixel,uint32_t params,bool forward){
+ void patchForwardEmission(const EmissionSite& site,uint32_t pixel,uint32_t params){
   auto& code=after[site.selected];
   const auto mask=id(),strength=id(),amount=id(),original=id(),sum=id(),clamped=id(),active=id(),adjusted=id();
   auto& sampling=after[sample];
@@ -467,35 +377,16 @@ struct Patch {
   emit(code,SpvOpExtInst,{floatType,clamped,glsl,clampOp,sum,zeroFloat,oneFloat});
   emit(code,SpvOpSelect,{floatType,adjusted,active,clamped,original});
 
-  // The forward pass can add emissive radiance directly. The deferred pass packs a material
-  // color, so only replace the lit fraction of that color. Negative changes reduce native emission.
+  // Forward color is already lit, so add emissive radiance directly.
   const auto delta=id(),increase=id(),decrease=id(),added=id(),removed=id(),change=id(),color=id();
   emit(code,SpvOpFSub,{floatType,delta,adjusted,original});
   emit(code,SpvOpExtInst,{floatType,increase,glsl,maxOp,delta,zeroFloat});
   emit(code,SpvOpExtInst,{floatType,decrease,glsl,minOp,delta,zeroFloat});
-  auto difference=site.lit;
-  if(!forward){
-   const auto diffuse=instructions[sample][2],albedo=id();
-   difference=id();
-   emit(code,SpvOpVectorShuffle,{vec3,albedo,diffuse,diffuse,0,1,2});
-   emit(code,SpvOpFSub,{vec3,difference,albedo,site.lit});
-  }
-  emit(code,SpvOpVectorTimesScalar,{vec3,added,difference,increase});
+  emit(code,SpvOpVectorTimesScalar,{vec3,added,site.lit,increase});
   emit(code,SpvOpVectorTimesScalar,{vec3,removed,site.nativeDifference,decrease});
   emit(code,SpvOpFAdd,{vec3,change,added,removed});
   emit(code,SpvOpFAdd,{vec3,color,instructions[site.selected][2],change});
   replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
-  // The deferred pass separately mixes the material color with character ambient lighting.
-  // Keep its native weight for unmasked pixels, including values outside [0,1].
-  if(site.lightingWeight){
-   const auto weight=instructions[site.lightingWeight][2];
-   const auto combined=id(),limited=id(),selected=id();
-   auto& lighting=after[site.lightingWeight];
-   emit(lighting,SpvOpFAdd,{floatType,combined,weight,amount});
-   emit(lighting,SpvOpExtInst,{floatType,limited,glsl,clampOp,combined,zeroFloat,oneFloat});
-   emit(lighting,SpvOpSelect,{floatType,selected,active,limited,weight});
-   replace.emplace(site.lightingWeight+1,std::make_pair(2,selected));
-  }
  }
 
  // Shader compiler's two-branch material selection: both branches fill a vec3 temporary.
@@ -530,12 +421,10 @@ struct Patch {
  }
 
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false){
-  const auto bloom=effect==Bloom&&!hdr?bloomSites():std::vector<std::pair<size_t,size_t>>{};
-  auto emission=!bloom.empty()?emissionSite():EmissionSite{};
-  const bool forward=effect==Bloom&&hdr;
-  if(forward){emission=forwardEmissionSite();}
+  const auto deferred=effect==Bloom&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
+  const auto emission=effect==Bloom&&hdr?forwardEmissionSite():EmissionSite{};
   const auto outline=effect==Outline||effect==OutlineFlipped?outlineSite():0;
-  if(bloom.empty()&&!outline&&!emission.selected)return {};
+  if(deferred.empty()&&!outline&&!emission.selected)return {};
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
   const auto texture=id(),image=id(),pixel=id();
   const auto binding=outline?outlineBinding:maskBinding;
@@ -573,15 +462,22 @@ struct Patch {
    emit(declarations,SpvOpVariable,{blockPointer,params,SpvStorageClassUniform});
    emit(sampling,SpvOpAccessChain,{vecPointer,ptr,params,zero});
    emit(sampling,SpvOpLoad,{vec4,tune,ptr});
-   if(emission.selected){patchEmission(emission,pixel,tune,forward);}
+   if(emission.selected){patchForwardEmission(emission,pixel,tune);}
    uint32_t delta=0;
-   if(!bloom.empty()){
-    const auto scale=id(),blue=id();delta=id();
-    emit(sampling,SpvOpCompositeExtract,{floatType,scale,tune,2});
-    emit(sampling,SpvOpCompositeExtract,{floatType,blue,pixel,2});
-    emit(sampling,SpvOpFMul,{floatType,delta,blue,scale});
+   if(!deferred.empty()){
+    // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
+    // green (o1.w) and blue contributions in linear space before the native sqrt.
+    const auto glow=id(),glowScale=id(),glowDelta=id(),bloomMask=id(),bloomScale=id(),bloomDelta=id();
+    delta=id();
+    emit(sampling,SpvOpCompositeExtract,{floatType,glow,pixel,1});
+    emit(sampling,SpvOpCompositeExtract,{floatType,glowScale,tune,1});
+    emit(sampling,SpvOpFMul,{floatType,glowDelta,glow,glowScale});
+    emit(sampling,SpvOpCompositeExtract,{floatType,bloomMask,pixel,2});
+    emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
+    emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
+    emit(sampling,SpvOpFAdd,{floatType,delta,glowDelta,bloomDelta});
    }
-   for(const auto& [clamp,store]:bloom){
+   for(const auto& [clamp,store]:deferred){
     const auto sum=id(),clamped=id();
     const auto& original=instructions[clamp];
     emit(after[clamp],SpvOpFAdd,{floatType,sum,original[2],delta});
@@ -603,7 +499,8 @@ struct Patch {
   spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
   if(!validator.Validate(code))throw std::runtime_error("修改后的 ShaderRegex SPIR-V 未通过 Vulkan 校验");
 #endif
-  if(channels){*channels=(emission.selected?emissiveChannel:0)|(!bloom.empty()?bloomChannel:0);}
+  if(channels){*channels=emission.selected?emissiveChannel:0;}
+  if(channels&&!deferred.empty()){*channels=emissiveChannel|bloomChannel;}
   return code;
  }
 };
