@@ -721,6 +721,27 @@ static void ordinaryTextureTrial(){
  tintState().commands.at(command).second.graphicsSetsUsed=3;
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  assert((calls==std::vector<uintptr_t>{12}));
+ // Rebinding zero only releases higher game sets when the captured prefixes prove disturbance.
+ tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
+ const auto wide=fake<VkPipelineLayout>(537);
+ auto firstLayout=std::make_shared<customShader::SetLayout>();
+ auto wideInfo=std::make_shared<customShader::PipelineLayout>();
+ wideInfo->sets={firstLayout,firstLayout,firstLayout};
+ auto narrowInfo=std::make_shared<customShader::PipelineLayout>();
+ narrowInfo->sets={std::make_shared<customShader::SetLayout>()};
+ dev.shaders.layouts[wide]=wideInfo;
+ dev.shaders.layouts[layout]=narrowInfo;
+ const VkDescriptorSet many[]={original,original,original};
+ tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,wide,0,3,many,0,nullptr);
+ tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,many,0,nullptr);
+ auto& bound=tintState().commands.at(command).second;
+ assert(bound.graphicsSetsUsed==3); // distinct handles, identical prefix
+ tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,wide,0,3,many,0,nullptr);
+ auto incompatible=std::make_shared<customShader::PipelineLayout>(*narrowInfo);
+ incompatible->push={{VK_SHADER_STAGE_FRAGMENT_BIT,0,4}};
+ dev.shaders.layouts[layout]=incompatible;
+ tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,many,0,nullptr);
+ assert(bound.graphicsSetsUsed==1);
  std::cout<<"Vulkan CustomShader: PASS (background variant, all-pass fallback, repeated binds and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }

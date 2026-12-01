@@ -278,6 +278,7 @@ struct Patch {
   size_t selected=0,outputWrite=0;
   uint32_t factor=0,guard=0,lit=0,nativeDifference=0;
   unsigned operand=4;
+  size_t lightingWeight=0;
  };
 
  // Locate lit + (emissive - lit) * factor and the branches selecting that color or lit.
@@ -339,6 +340,17 @@ struct Patch {
     if(!site.selected)continue;
     if(found.selected)return {};
     found=site;
+    // Some variants reuse the same temporary for unrelated material calculations.
+    // Verify that this value still controls the character ambient-light branch.
+    for(size_t j=i+7;j+3<std::min(i+64,instructions.size());++j){
+     const auto* use=instructions.data()+j;
+     if(use[0].is(SpvOpLabel,2)||(use[0].is(SpvOpStore,3)&&use[0][1]==tmp))break;
+     if(load(use[0],floatType,tmp)&&use[1].is(SpvOpFOrdLessThan,5)&&use[1][4]==use[0][2]&&
+        use[2].is(SpvOpStore,3)&&use[2][2]==use[1][2]&&member(use[3],"_ES_CharacterAmbientLightOn",1)){
+      found.lightingWeight=i+5;
+      break;
+     }
+    }
    }
   }
   return found;
@@ -445,13 +457,14 @@ struct Patch {
  void patchEmission(const EmissionSite& site,uint32_t pixel,uint32_t params,bool forward){
   auto& code=after[site.selected];
   const auto mask=id(),strength=id(),amount=id(),original=id(),sum=id(),clamped=id(),active=id(),adjusted=id();
-  emit(code,SpvOpCompositeExtract,{floatType,mask,pixel,1});
-  emit(code,SpvOpCompositeExtract,{floatType,strength,params,1});
-  emit(code,SpvOpFMul,{floatType,amount,mask,strength});
+  auto& sampling=after[sample];
+  emit(sampling,SpvOpCompositeExtract,{floatType,mask,pixel,1});
+  emit(sampling,SpvOpCompositeExtract,{floatType,strength,params,1});
+  emit(sampling,SpvOpFMul,{floatType,amount,mask,strength});
+  emit(sampling,SpvOpFOrdNotEqual,{boolType,active,amount,zeroFloat});
   emit(code,SpvOpSelect,{floatType,original,site.guard,site.factor,zeroFloat});
   emit(code,SpvOpFAdd,{floatType,sum,original,amount});
   emit(code,SpvOpExtInst,{floatType,clamped,glsl,clampOp,sum,zeroFloat,oneFloat});
-  emit(code,SpvOpFOrdNotEqual,{boolType,active,amount,zeroFloat});
   emit(code,SpvOpSelect,{floatType,adjusted,active,clamped,original});
 
   // The forward pass can add emissive radiance directly. The deferred pass packs a material
@@ -472,6 +485,17 @@ struct Patch {
   emit(code,SpvOpFAdd,{vec3,change,added,removed});
   emit(code,SpvOpFAdd,{vec3,color,instructions[site.selected][2],change});
   replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
+  // The deferred pass separately mixes the material color with character ambient lighting.
+  // Keep its native weight for unmasked pixels, including values outside [0,1].
+  if(site.lightingWeight){
+   const auto weight=instructions[site.lightingWeight][2];
+   const auto combined=id(),limited=id(),selected=id();
+   auto& lighting=after[site.lightingWeight];
+   emit(lighting,SpvOpFAdd,{floatType,combined,weight,amount});
+   emit(lighting,SpvOpExtInst,{floatType,limited,glsl,clampOp,combined,zeroFloat,oneFloat});
+   emit(lighting,SpvOpSelect,{floatType,selected,active,limited,weight});
+   replace.emplace(site.lightingWeight+1,std::make_pair(2,selected));
+  }
  }
 
  // Shader compiler's two-branch material selection: both branches fill a vec3 temporary.

@@ -294,6 +294,7 @@ struct TintCmd {
  VkCommandPool pool{};VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
  VkPipelineLayout sampledLayout{};std::array<VkDescriptorSet,8> sampledSets{};
  uint32_t graphicsSetsUsed=0;
+ std::shared_ptr<const customShader::PipelineLayout> boundSetZeroLayout{};
  VkPipeline compute{};VkPipelineLayout computeLayout{};std::array<VkDescriptorSet,2> computeSets{};
  std::array<VkBuffer,maxSkinVertexBindings> vertex{};std::array<VkDeviceSize,maxSkinVertexBindings> vertexOffset{};
  VkBuffer index{};VkDeviceSize indexOffset=0;VkIndexType indexType=VK_INDEX_TYPE_MAX_ENUM;
@@ -662,13 +663,13 @@ struct ShaderPipelines {
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
- std::set<std::tuple<VkPipeline,unsigned,uint32_t>> hdrDrawReports;
+ std::set<std::tuple<VkPipeline,unsigned,uint32_t,unsigned>> regexDrawReports;
  std::map<Key,Cached> cached;
  std::deque<Request> pending;
  std::future<Result> running;
  VkPhysicalDevice physical{};
  bool independentBlend=false;
- bool appendedDescriptors=true;
+ const char* descriptorGuard=nullptr;
 };
 customShader::BuildApi shaderBuildApi(){
  return {tintCreateShaderModule.load(),tintDestroyShaderModule.load(),tintCreateGraphicsPipelines.load(),
@@ -1796,7 +1797,7 @@ void serviceCustomShaders(VkDevice device,TintDevice& dev){
   auto source=at->second.source;
   if(!source->alive.load(std::memory_order_acquire)){programs.cached.erase(at);continue;}
   auto api=shaderBuildApi();
-  if(!programs.appendedDescriptors){api.properties=nullptr;}
+  api.descriptorGuard=programs.descriptorGuard;
   try{
    programs.running=std::async(std::launch::async,[device,physical=programs.physical,independent=programs.independentBlend,
                                                source=std::move(source),request=std::move(request),api]{
@@ -1868,15 +1869,17 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
   device.shaders.independentBlend=c->pEnabledFeatures&&c->pEnabledFeatures->independentBlend;
   for(unsigned i=0;i<c->enabledExtensionCount;i++){
    const std::string_view ext=c->ppEnabledExtensionNames[i];
-   if(ext=="VK_KHR_push_descriptor"||ext=="VK_EXT_descriptor_buffer"||ext=="VK_KHR_maintenance6"){
-    device.shaders.appendedDescriptors=false;
-   }
+   if(ext=="VK_KHR_push_descriptor")device.shaders.descriptorGuard="VK_KHR_push_descriptor 的绑定状态尚未跟踪";
+   if(ext=="VK_EXT_descriptor_buffer")device.shaders.descriptorGuard="VK_EXT_descriptor_buffer 的绑定状态尚未跟踪";
+   if(ext=="VK_KHR_maintenance6")device.shaders.descriptorGuard="VK_KHR_maintenance6 的绑定状态尚未跟踪";
   }
   VkFormatProperties fmt{};upGetPhysicalDeviceFormatProperties.load()(p,VK_FORMAT_R8G8B8A8_SRGB,&fmt);
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
   if((fmt.optimalTilingFeatures&required)!=required)return;
   VkPhysicalDeviceProperties properties{};upGetPhysicalDeviceProperties.load()(p,&properties);
-  if(properties.apiVersion>=VK_MAKE_API_VERSION(0,1,4,0)){device.shaders.appendedDescriptors=false;}
+  if(!device.shaders.descriptorGuard&&properties.apiVersion>=VK_MAKE_API_VERSION(0,1,4,0)){
+   device.shaders.descriptorGuard="Vulkan 1.4 的扩展描述符绑定状态尚未跟踪";
+  }
   u.maxTextureSide=properties.limits.maxImageDimension2D;
   bool bc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionBC;
   bool astc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionASTC_LDR;
@@ -2079,6 +2082,7 @@ void tintOnDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a)
    if(!p->flags&&!p->pNext&&p->bindingCount<=128&&captured.size()<4096&&(!p->bindingCount||p->pBindings)){
     auto info=std::make_shared<customShader::SetLayout>();info->handle=*out;
     if(p->bindingCount){info->bindings.assign(p->pBindings,p->pBindings+p->bindingCount);}
+    std::sort(info->bindings.begin(),info->bindings.end(),[](const auto& a,const auto& b){return a.binding<b.binding;});
     captured.emplace(*out,std::move(info));
    }
   }
@@ -2640,7 +2644,21 @@ void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipe
  }
  if(n&&(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||(bp==VK_PIPELINE_BIND_POINT_COMPUTE&&T().skinnedModel)))tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& cmd=i->second.second;
   if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS){
-   if(T().renderTextures){cmd.graphicsSetsUsed=std::max(cmd.graphicsSetsUsed,first+n);}
+   if(T().renderTextures){
+    if(!first){
+     const auto& layouts=s.devices.at(i->second.first).shaders.layouts;
+     const auto at=layouts.find(layout);
+     const auto current=at==layouts.end()?nullptr:at->second;
+     if(cmd.graphicsSetsUsed>n&&current&&cmd.boundSetZeroLayout&&current->incompatibleSetZero(*cmd.boundSetZeroLayout)){
+      cmd.graphicsSetsUsed=0;
+     }
+     cmd.boundSetZeroLayout=current;
+    }else if(layout!=cmd.layout){
+     // A partial bind may disturb set zero. Keep the upper bound until a later proven disturbance.
+     cmd.boundSetZeroLayout.reset();
+    }
+    cmd.graphicsSetsUsed=std::max(cmd.graphicsSetsUsed,first+n);
+   }
    if(!first){cmd.layout=layout;cmd.set=p?p[0]:VkDescriptorSet{};}
    else if(cmd.layout!=layout){cmd.layout={};cmd.set={};}
    if(T().renderTextures&&p&&first<cmd.sampledSets.size()){
@@ -3439,6 +3457,7 @@ struct RegexDraw {
  VkPipeline pipeline{};
  TextureDraw::Binding descriptor{};
  bool hdr=false,report=false;
+ unsigned channels=0;
 };
 const customShader::ShaderPtr& regexShader(unsigned effect){
  static const auto definitions=[]{
@@ -3460,7 +3479,17 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  if(!input)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
  const bool hdr=recipe!=dev.shaders.originals.end()&&customShader::regexHdr(recipe->second->attachments.color);
- if(recipe!=dev.shaders.originals.end()&&!hdr&&!customShader::regexGbuffer(recipe->second->attachments.color))return {};
+ if(recipe!=dev.shaders.originals.end()&&!hdr&&!customShader::regexGbuffer(recipe->second->attachments.color)){
+  auto& source=*recipe->second;
+  if(!source.reportedRegexAttachments){
+   source.reportedRegexAttachments=true;
+   std::string formats;
+   for(const auto format:source.attachments.color){formats+=(formats.empty()?"":",")+std::to_string(format);}
+   T().noteTextureEvent("vulkan-shader-regex",mod+" 当前通道未适配，subpass="+std::to_string(source.state.subpass)+
+                        "，颜色附件=["+formats+"]");
+  }
+  return {};
+ }
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
   if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
@@ -3524,7 +3553,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    else{readyMessage="蓝通道辉光管线就绪";}
   }
   note(effect,readyMessage);
-  return {pipeline,{variant.set,{},set,{},{},{},variant.layout},hdr};
+  return {pipeline,{variant.set,{},set,{},{},{},variant.layout},hdr,false,channels};
  }
  return {};
 }
@@ -4471,18 +4500,18 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(set&&merged){plan.overlayUsed=true;}
    return set;
   };
-  bool hdrPlanned=false;
+  bool regexPlanned=false;
   auto finish=[&]{
    if(T().hotReload&&shared&&plan.bindings){
     state.pinCatalog(d.skinVersion);
     if(plan.newIndex){state.pinBuffer(plan.newIndex);}
     for(auto buffer:plan.newVertex){if(buffer){state.pinBuffer(buffer);}}
    }
-   if(hdrPlanned&&T().skinActive(shared.profile)){
-    auto& reported=d.shaders.hdrDrawReports;
+   if(regexPlanned&&T().skinActive(shared.profile)){
+    auto& reported=d.shaders.regexDrawReports;
     for(auto& pass:plan.draws){
-     if(pass.shader.hdr&&reported.size()<256){
-      const auto key=std::make_tuple(pass.shader.pipeline,shared.profile,pass.range.start);
+     if(pass.shader.pipeline&&reported.size()<256){
+      const auto key=std::make_tuple(pass.shader.pipeline,shared.profile,pass.range.start,pass.shader.channels);
       if(reported.find(key)==reported.end()){reported.insert(key);pass.shader.report=true;}
      }
     }
@@ -4669,7 +4698,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
         const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(row.flippedUv?":flip":""));
         return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
        },row.flippedUv);
-      hdrPlanned|=shader.hdr;
+      regexPlanned|=bool(shader.pipeline);
      }
      plan.draws.push_back({row.range,set?set:originalMaterial,shader});
     }
@@ -4810,9 +4839,12 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       draw(c,pass.range.count,instances,pass.range.start,0,firstInstance);
       if(pass.shader.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
       if(pass.shader.report){
-       T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+" HDR 自发光已记录绘制命令，原版槽 "+
+       T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+
+                            (pass.shader.hdr?" HDR 自发光":" G-buffer 效果")+"已记录绘制命令，原版槽 "+
                             std::to_string(shared.slot)+"，MOD 索引起点 "+std::to_string(pass.range.start)+
-                            "，索引数 "+std::to_string(pass.range.count));
+                            "，索引数 "+std::to_string(pass.range.count)+
+                            "，启用 G="+std::to_string(bool(pass.shader.channels&customShader::regex::emissiveChannel))+
+                            " B="+std::to_string(bool(pass.shader.channels&customShader::regex::bloomChannel)));
       }
      }
      if(plan.originalAfter==plan.draws.size()){original();}

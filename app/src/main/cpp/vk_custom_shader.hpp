@@ -340,11 +340,31 @@ struct SetLayout {
 struct PipelineLayout {
  std::vector<std::shared_ptr<const SetLayout>> sets;
  std::vector<VkPushConstantRange> push;
+ bool incompatibleSetZero(const PipelineLayout& other)const{
+  if(this==&other||sets.empty()||other.sets.empty())return false;
+  if(push.size()!=other.push.size())return true;
+  for(const auto& range:push){
+   if(std::none_of(other.push.begin(),other.push.end(),[&](const auto& r){
+    return r.offset==range.offset&&r.size==range.size&&r.stageFlags==range.stageFlags;
+   }))return true;
+  }
+  if(sets.front()==other.sets.front())return false;
+  const auto& a=sets.front()->bindings;
+  const auto& b=other.sets.front()->bindings;
+  if(a.size()!=b.size())return true;
+  // Bindings are ordered by number during capture. Immutable sampler identity is unknown.
+  for(size_t i=0;i<a.size();++i){
+   if(std::tie(a[i].binding,a[i].descriptorType,a[i].descriptorCount,a[i].stageFlags)!=
+      std::tie(b[i].binding,b[i].descriptorType,b[i].descriptorCount,b[i].stageFlags))return true;
+  }
+  return false;
+ }
 };
 struct Graphics {
  VkGraphicsPipelineCreateInfo state{};
  VkPipelineRenderingCreateInfo rendering{};
  bool dynamicRendering=false;
+ bool reportedRegexAttachments=false; // accessed under the command tracker lock
  std::atomic<bool> alive{true};
  std::shared_ptr<const PipelineLayout> layout;
  Attachments attachments;
@@ -440,6 +460,7 @@ struct BuildApi {
  PFN_vkCreatePipelineLayout createLayout=nullptr;
  PFN_vkDestroyPipelineLayout destroyLayout=nullptr;
  PFN_vkGetPhysicalDeviceProperties properties=nullptr;
+ const char* descriptorGuard=nullptr;
 };
 struct Variant {
  VkPipeline handle{};
@@ -670,6 +691,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    ~LayoutOwner(){release(device,api,setup);}
   } added{device,api};
   if(!extra.empty()){
+   if(api.descriptorGuard)throw std::runtime_error(api.descriptorGuard);
    require(game.layout&&physical&&api.properties&&api.createSetLayout&&api.destroySetLayout&&api.createLayout&&api.destroyLayout,
            "缺少可重建的原始 PipelineLayout");
    VkPhysicalDeviceProperties properties{};api.properties(physical,&properties);
