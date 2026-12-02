@@ -327,6 +327,129 @@ run = CommandList\Common\Paint
  CHECK(!released.unsupported&&released.bindings.at("ps-t0").kind==Ref::Null);
 }
 
+static void storeBuffers(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $index = 1
+global persist $value = 5
+[ResourceInput]
+type = StructuredBuffer
+data = R32_FLOAT 11 22 33 44
+[ResourceAlias]
+[TextureOverrideRead]
+hash = aa
+ResourceAlias = ref ResourceInput
+store = $value, ResourceAlias, $index + 1.75
+draw = $value, 0
+post store = $value, ResourceInput, 10
+[TextureOverrideNull]
+hash = bb
+ResourceAlias = null
+store = $value, ResourceAlias, 0
+draw = $value, 0
+[TextureOverrideUnknown]
+hash = cc
+$value = 55
+ResourceAlias = ref ps-cb0
+store = $value, ResourceAlias, 1
+handling = skip
+[TextureOverrideCallback]
+hash = dd
+store = $value, ps-cb0, 2
+draw = $value, 0
+)ini"}},true);
+ const std::array<float,4> values{11,22,33,44};
+ auto bytes=std::make_shared<std::vector<uint8_t>>(sizeof(values));
+ std::memcpy(bytes->data(),values.data(),bytes->size());
+ e.cpuBuffers=std::make_shared<const CpuBuffers>(CpuBuffers{{"resourceinput",bytes}});
+ e.start();
+ auto draw=drawOf({{"ib",Ref::game(0xaa)},{"ps-cb0",Ref::game(0x91)}},{"ib"});
+ draw.live=true;
+ const auto first=e.draw(draw);
+ CHECK(!first.unsupported&&first.draws.size()==1);
+ if(!first.draws.empty()){CHECK_EQ(first.draws.front().args.front(),33.f);}
+ CHECK_EQ(var(e,"$value"),0.f);
+ CHECK(!e.persistDirty);  // StoreCommand assigns directly, like XXMI.
+ e.globals.at("$value").value=7.f;
+ draw.bindings["ib"]=Ref::game(0xbb);
+ const auto empty=e.draw(draw);
+ CHECK(!empty.unsupported&&empty.draws.size()==1);
+ if(!empty.draws.empty()){CHECK_EQ(empty.draws.front().args.front(),7.f);}
+ draw.bindings["ib"]=Ref::game(0xcc);
+ const auto unknown=e.draw(draw);
+ CHECK(unknown.unsupported&&!e.persistDirty);
+ CHECK_EQ(var(e,"$value"),7.f);
+ CHECK(e.customResources.at("resourcealias").kind==Ref::Null);
+ draw.bindings["ib"]=Ref::game(0xdd);
+ draw.readCpuBuffer=[](const Ref& ref,uint64_t offset)->std::optional<float>{
+  if(ref.kind==Ref::Game&&ref.hash==0x91&&offset==8){return 13.f;}
+  return {};
+ };
+ const auto sampled=e.draw(draw);
+ CHECK(!sampled.unsupported&&sampled.draws.size()==1);
+ if(!sampled.draws.empty()){CHECK_EQ(sampled.draws.front().args.front(),13.f);}
+}
+
+static void officialResourceCommands(){
+ const std::string root="third_party/gimi-libraries/";
+ Engine window;
+ window.load({{"main.ini",ms::text(root+"main.ini"),true},
+              {"","[ShaderOverrideWindowProbe]\npre run = CommandList\\GIMIv8\\PassWindowInfo\ndraw = x0, y0\n"}},true);
+ window.start();
+ window.host["window_width"]=0.f;  // Run the official fallback to the size of o0.
+ DrawInfo target;
+ target.live=true;target.shaderLists={"ShaderOverrideWindowProbe"};
+ target.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{1280,720});};
+ const auto dimensions=window.draw(target);
+ CHECK(!dimensions.unsupported&&dimensions.draws.size()==1);
+ if(!dimensions.draws.empty()){CHECK(dimensions.draws.front().args==std::vector<float>({1280,720}));}
+
+ const auto texfx=root+"Libraries/TexFx/";
+ Engine resize;
+ resize.load({{"TexFx/Main.ini",ms::text(texfx+"Main.ini"),true},
+              {"TexFx/Config.ini",ms::text(texfx+"Config.ini"),true},
+              {"TexFx/TransparencyDriver.ini",ms::text(texfx+"hic_sunt_dracones/TransparencyDriver.ini"),true},
+              {"","[ShaderOverrideResizeProbe]\npre run = CommandList\\TexFx\\NullFakesIfResMismatch\n"}},true);
+ resize.start();
+ const std::string fake="resource\\texfx\\fakeo0.f";
+ resize.customResources[fake]=Ref::game(2);
+ target.shaderLists={"ShaderOverrideResizeProbe"};
+ CHECK(!resize.draw(target).unsupported);
+ CHECK_EQ(resize.global("$pixels","TexFx")->value,1280.f*720.f);
+ CHECK(resize.customResources.at(fake).kind==Ref::Null);
+ resize.customResources[fake]=Ref::game(3);
+ CHECK(!resize.draw(target).unsupported);
+ CHECK(resize.customResources.at(fake)==Ref::game(3));
+ target.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{1920,1080});};
+ CHECK(!resize.draw(target).unsupported);
+ CHECK_EQ(resize.global("$pixels","TexFx")->value,1920.f*1080.f);
+ CHECK(resize.customResources.at(fake).kind==Ref::Null);
+
+ Engine health;
+ health.load({{"Libraries\\HealthBar.ini",ms::text(root+"Libraries/HealthBar.ini"),true}},true);
+ health.start();
+ health.global("$total","global\\HealthBar")->value=1;
+ health.global("$hpactive","global\\HealthBar")->value=1;
+ DrawInfo bar;
+ bar.live=true;
+ bar.shaderLists={"ShaderOverride\\global\\HealthBar\\GroundHealthPS"};
+ bar.bindings["ps-cb0"]=Ref::game(1);
+ const auto missing=health.draw(bar);
+ CHECK(missing.unsupported);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\health"),-1.f);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\barcount"),0.f);
+ std::vector<uint8_t> buffer(34*sizeof(float));
+ const float value=0.625f;
+ std::memcpy(buffer.data()+33*sizeof(float),&value,sizeof(value));
+ bar.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  if(ref==Ref::game(1)&&offset==33*sizeof(float)){return storedFloat(buffer,offset);}
+  return {};
+ };
+ CHECK(!health.draw(bar).unsupported);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\health"),value);
+}
+
 static void timing(){
  Engine e=loaded({{"","[Constants]\nglobal $f = -1\nglobal $g = -1\nglobal $k = 0\nglobal $seen = -1\nglobal $seenpost = -1\nglobal $atdraw = -1\n"
   "[Present]\n$f = frame_number\npost $g = frame_number\n[KeyK]\nkey = VK_A\ntype = activate\n$k = 1\nrun = CommandListKeyRun\n"
@@ -530,7 +653,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

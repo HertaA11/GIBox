@@ -114,6 +114,68 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void attachmentTargetTrial(){
+ const auto device=fake<VkDevice>(9650);
+ const auto command=fake<VkCommandBuffer>(9651);
+ const auto pass=fake<VkRenderPass>(9652);
+ const auto framebuffer=fake<VkFramebuffer>(9653);
+ const std::array<VkImage,2> images{fake<VkImage>(9654),fake<VkImage>(9655)};
+ const std::array<VkImageView,2> views{fake<VkImageView>(9656),fake<VkImageView>(9657)};
+ auto& dev=tintState().devices[device];
+ auto& bind=tintState().commands.try_emplace(command,device,TintCmd{}).first->second.second;
+ const std::array<VkFormat,2> formats{VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D24_UNORM_S8_UINT};
+ const std::array<VkImageUsageFlags,2> usages{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT};
+ const std::array<VkImageAspectFlags,2> aspects{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT};
+ std::array<VkImageCreateInfo,2> infos{};
+ for(unsigned i=0;i<2;i++){
+  auto& info=infos[i];
+  info.imageType=VK_IMAGE_TYPE_2D;info.format=formats[i];info.extent={64,32,1};
+  info.usage=usages[i]|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;info.samples=VK_SAMPLE_COUNT_1_BIT;
+  info.mipLevels=2;info.arrayLayers=2;
+  captureAttachmentImage(device,images[i],info);
+  VkImageViewCreateInfo view{};
+  view.image=images[i];view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=formats[i];view.subresourceRange={aspects[i],1,1,1,1};
+  dev.targets.view(views[i],view);
+ }
+ const std::array<VkAttachmentDescription,2> definitions{{
+  {0,formats[0],VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
+   VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+  {0,formats[1],VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
+   VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}
+ }};
+ const VkAttachmentReference color{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ const VkAttachmentReference depth{1,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+ const VkSubpassDescription subpass{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,1,&color,nullptr,&depth,0,nullptr};
+ const std::array<VkSubpassDescription,2> subpasses{subpass,subpass};
+ const VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,2,definitions.data(),2,subpasses.data(),0,nullptr};
+ captureRenderPass(device,rp,pass);
+ const VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,pass,2,views.data(),32,16,1};
+ dev.targets.framebuffer(framebuffer,fb);
+ const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,framebuffer,{{0,0},{32,16}},0,nullptr};
+ captureAttachmentPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
+ const auto live=dev.targets.target(bind.targets,0);
+ assert(live&&live->image==images[0]&&live->view==views[0]&&live->size.width==32&&live->imageSize.width==64&&
+        live->range.baseMipLevel==1&&live->range.baseArrayLayer==1&&live->layout==color.layout&&live->usage==infos[0].usage);
+ assert(dev.targets.target(bind.targets,{ })->format==formats[1]);
+ assert(!dev.targets.target(bind.targets,1));
+ migoto::Engine ini;
+ ini.load({{"","[TextureOverrideAttachment]\nhash = 11223344\ndraw = rt_width, rt_height\n"}},true);
+ migoto::DrawInfo draw;
+ draw.bindings["ib"]=migoto::Ref::game(0x11223344);draw.checks={"ib"};draw.live=true;
+ describeRenderTarget(draw,dev,bind);
+ const auto selected=ini.draw(draw);
+ assert(!selected.unsupported&&selected.draws.front().args==std::vector<float>({64,32}));
+ advanceAttachmentPass(command,VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+ assert(ini.draw(draw).unsupported);
+ captureAttachmentPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
+ dev.targets.images.erase(images[0]);
+ dev.targets.image(images[0],infos[0]);
+ assert(!dev.targets.target(bind.targets,0)); // Old views cannot resolve a recycled image handle.
+ captureAttachmentPass(command,nullptr,VK_SUBPASS_CONTENTS_INLINE);
+ assert(!dev.targets.target(bind.targets,{}));
+ tintState().commands.erase(command);tintState().devices.erase(device);
+ std::cout<<"Vulkan attachment tracking: PASS (subpass, mip and layer, generation, render-target dimensions)\n";
+}
 static void texFxLifecycleTrial(){
  const std::string root="third_party/gimi-libraries/Libraries/TexFx/";
  ms::vkhook::LibraryPacks libraries{};
@@ -285,6 +347,8 @@ static void defaultLibraryPackTrial(){
   auto engine=publicLogic(device,program);
   assert(engine->global("$health","global\\HealthBar")->value==-1.f);
   assert(engine->global("$extra","TestExtension")->value==2.f);
+  assert(engine->readPackedBuffer("resource\\gimiv8\\topnotificationparams",0)==-0.25f);
+  assert(engine->readPackedBuffer("resource\\gimiv8\\topnotificationparams",72)==0.f);
   assert(engine->texFxDrawLists[0]&&engine->texFxDrawLists[1]);
   assert(engine->listSection("CommandList\\GIMIv8\\PrintText",""));
  }
@@ -1530,6 +1594,7 @@ int main(){
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
+ attachmentTargetTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();
  publicRuntimeTrial();

@@ -92,6 +92,7 @@ struct ImportScan {
     else if(b->dstResource&&b->src!="null")external.push_back(where+"："+b->line);}
    else if(!first)continue;
    else if(auto* s=cmd->kind()==Kind::CustomShader?static_cast<CustomShaderRun*>(cmd):nullptr)customShaders.push_back(s->where);
+   else if(cmd->kind()==Kind::Store)unported.push_back(where+"："+cmd->line+" 需要实时 Buffer 快照");
    else if(auto* u=cmd->kind()==Kind::Unported?static_cast<Unported*>(cmd):nullptr)unported.push_back(u->where);}}
 
  explicit ImportScan(Engine& e,uint64_t limit=4096){

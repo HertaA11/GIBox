@@ -42,6 +42,7 @@
 #include "loading_images.hpp"
 #include "pc_hashes.hpp"
 #include "texture_diag.hpp"
+#include "vk_attachments.hpp"
 #include "vk_custom_shader.hpp"
 #endif
 
@@ -97,6 +98,8 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define RESOURCE_BUFFER_HOOKS(X) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyBuffer2) X(CmdCopyBuffer2KHR) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
+#define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
+ X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CreateDescriptorPool)
@@ -113,12 +116,14 @@ SKIN_HOOKS(UPLOAD_DECLARE)
 RESOURCE_HOOKS(RESOURCE_DECLARE)
 RESOURCE_BUFFER_HOOKS(RESOURCE_DECLARE)
 SHADER_PASS_HOOKS(RESOURCE_DECLARE)
+ATTACHMENT_HOOKS(RESOURCE_DECLARE)
 #undef RESOURCE_DECLARE
 using BindIndexRange=void (VKAPI_PTR *)(VkCommandBuffer,VkBuffer,VkDeviceSize,VkDeviceSize,VkIndexType);
 std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffer2KHR{nullptr};
 using ms::vkcap::ResourceKind;
 using ms::vkcap::ResourceBinding;
 namespace customShader=ms::vkshader;
+namespace attachments=ms::vkattachments;
 template<class T>uint64_t gpuHandle(T handle){return uint64_t(reinterpret_cast<uintptr_t>(handle));}
 
 std::array<unsigned,3> imageBlock(VkFormat format){
@@ -141,8 +146,11 @@ std::array<unsigned,3> imageBlock(VkFormat format){
   default:return {};
  }
 }
+void captureAttachmentImage(VkDevice device,VkImage image,const VkImageCreateInfo& info);
 ::VkResult resourceOnCreateImage(VkDevice d,const VkImageCreateInfo* p,const VkAllocationCallbacks* a,VkImage* out){
  const auto result=gpuCreateImage.load()(d,p,a,out);
+ constexpr auto attachment=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+ if(result==VK_SUCCESS&&p&&out&&(p->usage&attachment)){captureAttachmentImage(d,*out,*p);}
  constexpr auto writable=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_STORAGE_BIT;
  if(result==VK_SUCCESS&&T().gpuEnabled()&&p&&out&&p->imageType==VK_IMAGE_TYPE_2D&&(p->usage&VK_IMAGE_USAGE_SAMPLED_BIT)&&!(p->usage&writable)&&p->samples==VK_SAMPLE_COUNT_1_BIT){
   const auto format=imageBlock(p->format);if(format[2])T().imageCreated(gpuHandle(*out),p->extent.width,p->extent.height,p->mipLevels,p->arrayLayers,format[0],format[1],format[2],unsigned(p->format));
@@ -301,6 +309,7 @@ struct TintCmd {
  std::set<VkBuffer> gpuBuffers{};
  std::set<VkDescriptorSet> gpuSets{};
  std::set<VkPipeline> gpuPipelines{};
+ attachments::Recording targets{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
@@ -385,6 +394,7 @@ struct PublicIni {
  };
  std::vector<migoto::IniFile> files;
  std::string persistFile;
+ std::shared_ptr<const migoto::CpuBuffers> cpuBuffers;
  std::array<std::unordered_map<uint32_t,std::vector<Observer>>,6> observers;
  std::array<uint32_t,2> observerStages{};
  std::set<std::string> observedSections;
@@ -709,6 +719,7 @@ struct TintDevice {
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
  std::vector<IniGeometryAsset> warmIniBuffers,stagedIniBuffers;
  ShaderPipelines shaders;
+ attachments::Catalog targets;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
  std::map<VkImageView,VkFormat> sampledFormats;
@@ -1613,7 +1624,9 @@ void synchronizeSkinProfiles(TintDevice& dev){
  }
  for(auto it=dev.logic.begin();it!=dev.logic.end();){
   if(logic.count(it->first)){++it;}
-  else{it->second.save(it->second.owner->mainNs);it=dev.logic.erase(it);}
+  else{
+   it->second.save(it->second.owner->mainNs);it->second.driver.releasePublicReferences();it=dev.logic.erase(it);
+  }
  }
  skin.layoutSamples.clear();dev.skinVersion=T().skinVersion;
 }
@@ -2047,11 +2060,15 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command){
  });
 }
 
+void captureAttachmentImage(VkDevice device,VkImage image,const VkImageCreateInfo& info){
+ tintObserve([&](auto& s){s.devices[device].targets.image(image,info);});
+}
 ::VkResult tintOnCreateImageView(VkDevice d,const VkImageViewCreateInfo* p,const VkAllocationCallbacks* a,VkImageView* out){
  const auto result=tintCreateImageView.load()(d,p,a,out);
  if(result==VK_SUCCESS&&T().gpuEnabled()&&p&&out&&p->viewType==VK_IMAGE_VIEW_TYPE_2D&&p->subresourceRange.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT)
   T().imageView(gpuHandle(*out),gpuHandle(p->image),p->subresourceRange.baseMipLevel,p->subresourceRange.baseArrayLayer);
  if(result==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];dev.images.erase(*out);
+  dev.targets.view(*out,*p);
   if(T().renderTextures&&p->viewType==VK_IMAGE_VIEW_TYPE_2D&&p->subresourceRange.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT){
    dev.sampledFormats.insert_or_assign(*out,p->format);
   }
@@ -2064,6 +2081,7 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command){
 void tintOnDestroyImageView(VkDevice d,VkImageView v,const VkAllocationCallbacks* a){
  if(T().gpuEnabled())T().viewDestroyed(gpuHandle(v));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.images.erase(v);dev.sampledFormats.erase(v);
+  dev.targets.views.erase(v);
   for(auto& entry:dev.clones){
    const auto& views=entry.second.views;
    if(std::find(views.begin(),views.end(),v)!=views.end()){entry.second.valid=false;}
@@ -2073,6 +2091,7 @@ void tintOnDestroyImageView(VkDevice d,VkImageView v,const VkAllocationCallbacks
 void tintOnDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a){
  if(T().gpuEnabled())T().imageDestroyed(gpuHandle(image));
  tintObserve([&](auto& s){auto& dev=s.devices[d];
+  dev.targets.images.erase(image);
   for(auto i=dev.images.begin();i!=dev.images.end();)if(i->second.info.image==image)i=dev.images.erase(i);else ++i;
   for(auto i=dev.ownedViews.begin();i!=dev.ownedViews.end();)if(i->first==image){tintDestroyImageView.load()(d,i->second,nullptr);i=dev.ownedViews.erase(i);}else ++i;
  });tintDestroyImage.load()(d,image,a);
@@ -2251,7 +2270,11 @@ template<class Info>void captureRenderPass(VkDevice device,const Info& info,VkRe
    }
   }
  }
- tintObserve([&](auto& s){s.devices[device].shaders.attachments.insert_or_assign(result,std::move(subpasses));});
+ tintObserve([&](auto& s){
+  auto& dev=s.devices[device];
+  dev.shaders.attachments.insert_or_assign(result,std::move(subpasses));
+  dev.targets.pass(result,info);
+ });
 }
 ::VkResult resourceOnCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo* p,const VkAllocationCallbacks* a,VkRenderPass* out){
  const auto result=gpuCreateRenderPass.load()(d,p,a,out);
@@ -2271,7 +2294,8 @@ template<class Info>void captureRenderPass(VkDevice device,const Info& info,VkRe
 void resourceOnDestroyRenderPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){
  std::unique_lock<std::shared_mutex> lifetime(shaderObjects);
  tintObserve([&](auto& s){
-  auto& shaders=s.devices[d].shaders;
+  auto& device=s.devices[d];auto& shaders=device.shaders;
+  device.targets.passes.erase(pass);
   shaders.attachments.erase(pass);
   for(auto i=shaders.originals.begin();i!=shaders.originals.end();){
    if(i->second->state.renderPass!=pass){++i;continue;}
@@ -2280,6 +2304,53 @@ void resourceOnDestroyRenderPass(VkDevice d,VkRenderPass pass,const VkAllocation
  });
  gpuDestroyRenderPass.load()(d,pass,a);
 }
+::VkResult resourceOnCreateFramebuffer(VkDevice d,const VkFramebufferCreateInfo* p,const VkAllocationCallbacks* a,VkFramebuffer* out){
+ const auto result=gpuCreateFramebuffer.load()(d,p,a,out);
+ if(result==VK_SUCCESS&&p&&out){tintObserve([&](auto& s){s.devices[d].targets.framebuffer(*out,*p);});}
+ return result;
+}
+void resourceOnDestroyFramebuffer(VkDevice d,VkFramebuffer framebuffer,const VkAllocationCallbacks* a){
+ tintObserve([&](auto& s){s.devices[d].targets.framebuffers.erase(framebuffer);});
+ gpuDestroyFramebuffer.load()(d,framebuffer,a);
+}
+void captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents){
+ tintObserve([&](auto& s){
+  const auto found=s.commands.find(c);if(found==s.commands.end())return;
+  auto& [device,command]=found->second;
+  command.targets=p?s.devices.at(device).targets.begin(*p,contents):attachments::Recording{};
+ });
+}
+void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
+ tintObserve([&](auto& s){
+  const auto found=s.commands.find(c);if(found==s.commands.end())return;
+  auto& targets=found->second.second.targets;
+  if(!targets.pass)return;
+  ++targets.subpass;
+  targets.inlineCommands=contents==VK_SUBPASS_CONTENTS_INLINE;
+ });
+}
+void resourceOnCmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents){
+ gpuCmdBeginRenderPass.load()(c,p,contents);captureAttachmentPass(c,p,contents);
+}
+void resourceOnCmdNextSubpass(VkCommandBuffer c,VkSubpassContents contents){
+ gpuCmdNextSubpass.load()(c,contents);advanceAttachmentPass(c,contents);
+}
+void resourceOnCmdEndRenderPass(VkCommandBuffer c){
+ gpuCmdEndRenderPass.load()(c);captureAttachmentPass(c,nullptr,VK_SUBPASS_CONTENTS_INLINE);
+}
+#define ATTACHMENT_PASS_VERSION(suffix) \
+void resourceOnCmdBeginRenderPass2##suffix(VkCommandBuffer c,const VkRenderPassBeginInfo* p,const VkSubpassBeginInfo* b){ \
+ gpuCmdBeginRenderPass2##suffix.load()(c,p,b);captureAttachmentPass(c,b&&!b->pNext?p:nullptr,b?b->contents:VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); \
+} \
+void resourceOnCmdNextSubpass2##suffix(VkCommandBuffer c,const VkSubpassBeginInfo* b,const VkSubpassEndInfo* e){ \
+ gpuCmdNextSubpass2##suffix.load()(c,b,e);advanceAttachmentPass(c,b&&!b->pNext&&e&&!e->pNext?b->contents:VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); \
+} \
+void resourceOnCmdEndRenderPass2##suffix(VkCommandBuffer c,const VkSubpassEndInfo* p){ \
+ gpuCmdEndRenderPass2##suffix.load()(c,p);captureAttachmentPass(c,nullptr,VK_SUBPASS_CONTENTS_INLINE); \
+}
+ATTACHMENT_PASS_VERSION()
+ATTACHMENT_PASS_VERSION(KHR)
+#undef ATTACHMENT_PASS_VERSION
 bool fixedSkinPipeline(const VkGraphicsPipelineCreateInfo& p){
  const auto* v=p.pVertexInputState;
  if(!v||v->pNext||!v->pVertexBindingDescriptions||!v->pVertexAttributeDescriptions||!p.pInputAssemblyState||
@@ -2908,12 +2979,20 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
    replacement=std::make_shared<migoto::Engine>();
    replacement->load(program->files,true);
   }
+  replacement->cpuBuffers=program->cpuBuffers;
   const auto saved=T().savedLogic(program->persistFile,"");
   replacement->start(saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();
  }
  return device.publicLogic;
+}
+void describeRenderTarget(migoto::DrawInfo& draw,const TintDevice& device,const TintCmd& command){
+ draw.renderTargetSize=[&catalog=device.targets,&recording=command.targets]() -> std::optional<std::array<uint32_t,2>>{
+  const auto current=catalog.target(recording,0);
+  if(!current)return {};
+  return std::array<uint32_t,2>{current->imageSize.width,current->imageSize.height};
+ };
 }
 struct PublicPass {
  VkCommandBuffer command{};
@@ -2952,6 +3031,7 @@ struct PublicPass {
     for(const auto& [name,value]:facts){observed->call.emplace(name,value);}
    }
    auto& device=state.devices.at(found->second.first);
+   describeRenderTarget(*observed,device,found->second.second);
    auto engine=publicLogic(device,program);
    for(auto rule=observed->shaderLists.begin();rule!=observed->shaderLists.end();){
     const auto reason=engine->observe(*rule,*observed,post);
@@ -3997,7 +4077,16 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  for(const auto& [stage,filter]:shaderFilters){if(filter){observed.call.emplace(stage,*filter);}}
  auto& logic=device.textureLogic[{textureKey(profile),true}];
  syncTextureLogic(device,logic,program,profile,true);
+ describeRenderTarget(observed,device,bind);
  if(observed.shaderRegex){observed.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
+ if(logic.engine.hasStoreCommands||(logic.engine.publicScope&&logic.engine.publicScope->hasStoreCommands)){
+  observed.readCpuBuffer=[&buffers=original.buffers](const migoto::Ref& ref,uint64_t offset)->std::optional<float>{
+   if(ref.kind!=migoto::Ref::Mod)return {};
+   const auto at=buffers.find(ref.resource);
+   if(at==buffers.end())return {};
+   return migoto::storedFloat(at->second->bytes,offset);
+  };
+ }
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto selected=logic.engine.draw(observed,&undo);
  if(selected.unsupported){
@@ -4576,7 +4665,7 @@ struct TintDraw {
 };
 using RelatedSkinDraw=std::pair<uint64_t,ms::LogicDriver::RelatedDraw>;
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
-                                       VkCommandBuffer command,VkPipeline pipeline,const SkinSource* source,unsigned vertexBindings,
+                                       VkCommandBuffer command,const TintCmd& bind,const SkinSource* source,unsigned vertexBindings,
                                        uint32_t firstInstance,migoto::DrawUndo& undo,SkinLogic*& pendingLogic,
                                        std::optional<RelatedSkinDraw>& pendingRelated){
  const auto& match=profile.logicPasses[hit.slot];
@@ -4624,7 +4713,8 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   break;
  }
  migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
- if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,pipeline);}
+ describeRenderTarget(draw,device,bind);
+ if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
   // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
@@ -4819,7 +4909,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      },flipped);
    };
    if(live){
-    selection=skinLogicDraw(d,profile,shared,c,state.pipeline,source,plan.bindings,firstInstance,
+    selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,
                             undo.emplace(),pendingLogic,pendingRelated);
     if(selection.signature=="original"){
      if(selection.callerEffect){
@@ -5113,9 +5203,10 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
   if(n=="vkCmdDrawIndexed")return wrap(cmdDrawIndexed,real,&onCmdDrawIndexed);
  }
 #ifdef GIBOX_VK_TINT
- if(T().renderTextures){
+ if(T().renderTextures||T().allSkins){
 #define SHADER_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
   SHADER_PASS_HOOKS(SHADER_WRAP)
+  ATTACHMENT_HOOKS(SHADER_WRAP)
 #undef SHADER_WRAP
  }
  if(T().renderTextures&&n=="vkCmdBindIndexBuffer2")return wrap(gpuCmdBindIndexBuffer2,real,&resourceOnCmdBindIndexRange<gpuCmdBindIndexBuffer2>);
@@ -5416,6 +5507,36 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  if(program->files.empty())return {};
  program->prepared=std::make_shared<migoto::Engine>();
  program->prepared->load(program->files,true);
+ auto cpuBuffers=std::make_shared<migoto::CpuBuffers>();
+ size_t bufferBytes=0;
+ for(const auto& pack:libraries){
+  if(!pack.storage||pack.manifest.at("gpuComponent").number!=2)continue;
+  for(const auto& item:pack.manifest.at("gpuPublicAssets").array){
+   const auto& inlineData=item.at("inline");
+   if(texdiag::str(item,"kind")!="buffer"||inlineData.type!=Json::Bool||!inlineData.boolean)continue;
+   const auto name=migoto::lower(texdiag::str(item,"resource"));
+   const auto* resource=program->prepared->resourceDefinition(name);
+   if(!resource||!resource->values.count("data")||cpuBuffers->count(name))continue;
+   auto definition=texdiag::str(item,"definition");
+   std::replace(definition.begin(),definition.end(),'/','\\');
+   if(migoto::lower(definition)!=migoto::lower(resource->path)||
+      std::none_of(pack.files.begin(),pack.files.end(),[&](const auto& file){return migoto::lower(file.ini.path)==migoto::lower(definition);}))continue;
+   const auto file=texdiag::str(item,"file");
+   const auto size=texdiag::num(item,"bytes",0);
+   constexpr auto prefix=std::string_view("public-buffers/");
+   const auto number=std::string_view(file).substr(std::min(prefix.size(),file.size()));
+   if(!migoto::startsWith(file,"public-buffers/")||number.size()<5||
+      number.substr(number.size()-4)!=".bin"||number.substr(0,number.size()-4).find_first_not_of("0123456789")!=number.npos||
+      size<=0||size>65536||bufferBytes+size>256u<<10)continue;
+   try{
+    auto bytes=read(pack.storage->dir+"/"+file,size_t(size));
+    require(bytes.size()==size_t(size),"公共 Buffer 快照大小变化");
+    bufferBytes+=bytes.size();
+    cpuBuffers->emplace(name,std::make_shared<const Bytes>(std::move(bytes)));
+   }catch(const std::exception& ex){program->prepared->diag.add(migoto::Diagnostic::Notice,name,ex.what());}
+  }
+ }
+ if(!cpuBuffers->empty()){program->cpuBuffers=std::move(cpuBuffers);}
  for(const auto& [key,section]:program->prepared->ini.sections){
   if(!migoto::istarts(key,"ShaderOverride"))continue;
   std::string selector;

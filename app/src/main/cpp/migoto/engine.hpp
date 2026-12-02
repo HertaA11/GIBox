@@ -20,6 +20,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -46,6 +47,13 @@ struct Ref {
 };
 
 struct ResourceDef {std::string name,shortName,ns,path;std::map<std::string,std::string> values;};   // values: lowercase key -> first value
+using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
+using CpuBuffers=std::map<std::string,CpuBuffer>;
+inline float storedFloat(const std::vector<uint8_t>& bytes,uint64_t offset){
+ float value=0;
+ if(offset<=bytes.size()&&sizeof(value)<=bytes.size()-offset){std::memcpy(&value,bytes.data()+offset,sizeof(value));}
+ return value;
+}
 
 // One draw as the adapter sees it: what the game bound, the draw arguments it knows, and the order in which the
 // host configuration (d3dx.ini ShaderOverride / ShaderRegex lists) runs checktextureoverride for it. That order is
@@ -61,6 +69,8 @@ struct DrawInfo {
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
+ std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
+ std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
 };
 struct ShaderRegexInputs {
  std::array<Ref,2> textures{};
@@ -112,7 +122,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Unported};
+enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};};
@@ -135,6 +145,8 @@ struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
  bool observing=false;
+ bool targetSizeRead=false;
+ std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
  std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
@@ -150,6 +162,7 @@ public:
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
+ std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::vector<KeySection> keys;
  std::map<std::pair<int,char>,float> params;
@@ -218,6 +231,21 @@ public:
   if(publicScope&&publicScope->resources.count(key)&&!resources.count(key)){return publicScope->customResources;}
   return customResources;
  }
+ const ResourceDef* resourceDefinition(const std::string& key)const{
+  if(const auto def=resources.find(key);def!=resources.end())return &def->second;
+  if(publicScope){
+   if(const auto def=publicScope->resources.find(key);def!=publicScope->resources.end())return &def->second;
+  }
+  return nullptr;
+ }
+ std::optional<float> readPackedBuffer(const std::string& key,uint64_t offset)const{
+  if(cpuBuffers){
+   const auto at=cpuBuffers->find(key);
+   if(at!=cpuBuffers->end())return storedFloat(*at->second,offset);
+  }
+  if(publicScope&&!resources.count(key))return publicScope->readPackedBuffer(key,offset);
+  return {};
+ }
  std::vector<const TextureOverride*> matches(uint32_t hash,const DrawInfo* d){std::vector<const TextureOverride*> out;auto it=overrides.find(hash);if(it==overrides.end())return out;
   for(auto& t:it->second){
    if(d&&d->live&&!t.vulkanMatch.empty()&&t.vulkanMatch!=d->vulkanMatch)continue;
@@ -257,6 +285,7 @@ public:
  // ---- loading
  bool referenceOnly=false;
  bool hasAttachmentCommands=false;
+ bool hasStoreCommands=false;
  std::array<ListSection*,2> texFxDrawLists{};
  ListSection* texFxDrawCleanup=nullptr;
  Var* texFxOutlineOverride=nullptr;
@@ -473,17 +502,52 @@ struct CustomShaderRun:Command {
  }
 };
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
+inline Ref resolveResource(RunState& s,const std::string& source){
+ if(source=="null")return Ref{Ref::Null,0,{}};
+ if(slotName(source)||source=="this"){
+  const auto it=s.bindings->find(source=="this"?s.thisSlot:source);
+  return it==s.bindings->end()?Ref{}:it->second;
+ }
+ const auto& refs=s.e.resourceBindings(source);
+ const auto bound=refs.find(source);
+ if(bound!=refs.end())return bound->second;
+ if(&refs!=&s.e.customResources&&s.e.publicScope->resources.at(source).values.empty())return Ref{Ref::Null,0,{}};
+ if(s.e.preparedCopies.count(source)||s.e.materialResources.count(source))return Ref{Ref::Null,0,{}};
+ return Ref::mod(source);
+}
+struct Store:Command {
+ Kind kind()const override{return Kind::Store;}
+ Var* var=nullptr;
+ std::string source,where;
+ Expression index;
+ void run(RunState& s)override{
+  const auto ref=resolveResource(s,source);
+  if(ref.kind==Ref::Null||!resourceVisible(s,ref,where))return;
+  if(ref.kind==Ref::Mod){
+   const auto* definition=s.e.resourceDefinition(ref.resource);
+   if(definition&&definition->values.empty())return;
+  }
+  const double element=std::trunc(index(s));
+  // XXMI's offset counts float-sized values across the Buffer, including structured Buffers.
+  const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
+  std::optional<float> value;
+  if(ref.kind==Ref::Mod){value=s.e.readPackedBuffer(ref.resource,offset);}
+  if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(ref,offset);}
+  if(!value){
+   const auto reason=line+"：源 Buffer 缺少当前内容的 CPU 快照，不能同步读取";
+   if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+reason);}
+   else{s.e.diag.add(Diagnostic::Notice,where,reason);}
+   return;
+  }
+  if(s.undo){s.undo->vars.try_emplace(var,var->value);}
+  s.e.note(Event::Assign,where,var->name,var->value,*value);
+  var->value=*value;
+ }
+};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
  bool vulkanCopies=false;
  bool copies()const{return copyOption||(dstResource&&!reference&&src!="null");}
- Ref resolve(RunState& s){if(src=="null")return Ref{Ref::Null,0,{}};
-  if(slotName(src)||src=="this"){std::string slot=src=="this"?s.thisSlot:src;auto it=s.bindings->find(slot);return it==s.bindings->end()?Ref{}:it->second;}
-  const auto& refs=s.e.resourceBindings(src);
-  auto c=refs.find(src);if(c!=refs.end())return c->second;
-  if(&refs!=&s.e.customResources&&s.e.publicScope->resources.at(src).values.empty())return Ref{Ref::Null,0,{}};
-  if(s.e.preparedCopies.count(src)||s.e.materialResources.count(src))return Ref{Ref::Null,0,{}};
-  return Ref::mod(src);}
  void run(RunState& s)override{
   const auto& from=src=="this"?s.thisSlot:src;
   const auto& to=dst=="this"?s.thisSlot:dst;
@@ -493,7 +557,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    else{s.e.diag.add(Diagnostic::Notice,where,reason);}
    return;
   }
-  Ref r=resolve(s);
+  Ref r=resolveResource(s,src);
   if(!resourceVisible(s,r,where))return;
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(vulkanCopies){
@@ -572,6 +636,15 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
    else if(observing){result->unsupportedCommands.push_back(n+" 未在当前 Vulkan 观测中提供");}
   }
   e.limitation(n,"适配层未提供绘制调用的 "+n+"，按 0 读取");return 0;}
+ if(draw&&draw->renderTargetSize&&(n=="rt_width"||n=="rt_height")){
+  if(!targetSizeRead){targetSizeRead=true;targetSize=draw->renderTargetSize();}
+  if(targetSize)return float((*targetSize)[n=="rt_height"]);
+  if(result){
+   result->unsupported=true;
+   result->unsupportedCommands.push_back(n+"：当前 Vulkan 颜色附件 o0 的尺寸不可用");
+  }
+  return -1;
+ }
  auto it=e.host.find(n);if(it!=e.host.end())return it->second;
  if(observing&&result){
   result->unsupported=true;
@@ -627,7 +700,9 @@ inline const std::set<std::string>& overrideKeys(){static const std::set<std::st
 inline void Engine::parseList(ListSection& ls,const std::vector<Line>& lines,const std::set<std::string>& whitelist){
  Scope scope;scope.levels.emplace_front();ls.pre.post=false;ls.post.post=true;ls.pre.section=ls.post.section=ls.name;
  for(auto& line:lines){std::string key=lower(line.key),val=lower(line.val),raw=lower(line.raw);
-  if(whitelist.count(key)||(customShaderSection(ls.name)&&customShaderSetting(key)))continue;
+  // This option controls duplicate-hash warnings at ShaderOverride registration time.
+  if(whitelist.count(key)||(key=="allow_duplicate_hash"&&istarts(ls.name,"ShaderOverride"))||
+     (customShaderSection(ls.name)&&customShaderSetting(key)))continue;
   CommandList* target=&ls.pre;CommandList* explicitList=nullptr;std::string k=key;
   if(startsWith(key,"post ")){k=trim(key.substr(5));target=&ls.post;explicitList=&ls.post;}else if(startsWith(key,"pre ")){k=trim(key.substr(4));explicitList=&ls.pre;}
   try{if(!parseLine(ls,scope,line,k,val,raw,explicitList,*target))warning("["+ls.name+"] @ "+line.ns,"无法识别的条目："+line.raw);}
@@ -700,7 +775,22 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    auto c=std::make_shared<RunList>();c->target=t;c->together=explicitList!=nullptr;c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
  if(key=="handling"){if(val=="skip"){auto c=std::make_shared<Skip>();c->where=where;c->line=line.raw;add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(val=="abort"){auto c=std::make_shared<Abort>();c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
- static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","clear","analyse_options","dump","special","store"};
+ if(key=="store"){
+  const auto first=val.find(',');
+  const auto second=first==val.npos?val.npos:val.find(',',first+1);
+  if(second==val.npos)return false;
+  auto* variable=resolver(ns,&scope)(trim(val.substr(0,first)));
+  auto source=trim(val.substr(first+1,second-first-1));
+  if(!variable||(variable->flags&VarLocked)||source.empty())return false;
+  if(istarts(source,"resource")){source=resourceKey(source,ns);}
+  if(source.empty()||(!istarts(source,"resource")&&!slotName(source)&&source!="this"&&source!="null"))return false;
+  auto command=std::make_shared<Store>();
+  command->line=line.raw;command->where=where;command->source=std::move(source);command->var=variable;
+  command->index=expression(val.substr(second+1),ns,&scope,true);
+  hasStoreCommands=true;
+  add(command,explicitList,nullptr,ls.pre,ls.post);return true;
+ }
+ static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","clear","analyse_options","dump","special"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
   if(key=="clear"){hasAttachmentCommands=true;}
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,key=="preset"||key=="exclude_preset"?nullptr:&ls.pre,ls.pre,ls.post);return true;}
@@ -974,7 +1064,7 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> attachmentUndo;
- if(!undo&&d.live&&(hasAttachmentCommands||publicScope)){undo=&attachmentUndo.emplace();}
+ if(!undo&&d.live&&(hasAttachmentCommands||hasStoreCommands||publicScope)){undo=&attachmentUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
