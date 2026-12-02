@@ -74,7 +74,8 @@ inline std::string logicPersistText(const std::string& main,const std::map<std::
 class LogicDriver {
 public:
  enum class Source {Replay,Live};
- struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;};
+ struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
+                  std::vector<std::string> unsupported;};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -111,7 +112,12 @@ public:
   current[name].bindings=related.selected;}
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d){
   auto result=engine.draw(d);
-  if(result.unsupported||!result.customShaders.empty()||(!result.skip&&result.bindings!=d.bindings))return {};
+  if(result.unsupported){
+   LiveDraw fallback;
+   fallback.unsupported=std::move(result.unsupportedCommands);
+   return fallback;
+  }
+  if(!result.customShaders.empty()||(!result.skip&&result.bindings!=d.bindings))return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}

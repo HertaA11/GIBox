@@ -577,6 +577,7 @@ struct SkinLogic {
  std::map<std::string,uint64_t> appliedEdits;
  bool editsChanged=false;
  std::map<uint64_t,ms::LogicDriver::RelatedDraw> skinPasses;
+ std::set<std::string> unsupportedCommands;
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
            const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={},
            ms::LogicDriver::Source source=ms::LogicDriver::Source::Live):
@@ -3461,7 +3462,7 @@ struct RegexDraw {
 };
 const customShader::ShaderPtr& regexShader(unsigned effect){
  static const auto definitions=[]{
-  std::array<customShader::ShaderPtr,3> out{};
+  std::array<customShader::ShaderPtr,customShader::regex::OutlineScalarCutout> out{};
   for(unsigned i=0;i<out.size();i++){
    auto shader=std::make_shared<customShader::Shader>();
    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
@@ -3493,30 +3494,33 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
   if(seen.size()<256&&seen.emplace(bind.pipeline,effect,reason).second){
-   T().noteTextureEvent("vulkan-shader-regex",mod+(effect==Outline?" 描边：":" 材质效果：")+reason);
+   T().noteTextureEvent("vulkan-shader-regex",mod+(outlineEffect(effect)?" 描边：":" 材质效果：")+reason);
   }
  };
  const bool hsv=input.hsvEnabled();
- const unsigned activeChannels=(input.params[1]!=0?emissiveChannel:0)|(input.params[2]!=0?bloomChannel:0)|
-                               (hsv?hsvChannel:0);
- for(const unsigned effect:{unsigned(Outline),unsigned(Bloom)}){
-  if(hdr&&(effect==Outline||!(activeChannels&(emissiveChannel|hsvChannel))))continue;
-  const unsigned slot=effect==Outline?1:0;
-  const auto& ref=input.textures[slot];
-  if(ref.kind!=migoto::Ref::Mod||(effect==Bloom&&!activeChannels))continue;
-  const auto id=image(slot,ref.resource);
-  const auto view=id?skinImage(dev.upload,*id):VkImageView{};
+ const bool hasMask=input.textures[0].kind==migoto::Ref::Mod;
+ const bool hasOutline=input.textures[1].kind==migoto::Ref::Mod;
+ const bool scalar=input.params[3]!=0;
+ const unsigned activeChannels=(hasMask&&input.params[1]!=0?emissiveChannel:0)|
+                               (hasMask&&input.params[2]!=0?bloomChannel:0)|
+                               (hasMask&&hsv?hsvChannel:0)|(hasMask||scalar?cutoutChannel:0);
+ unsigned outline=flippedUv?OutlineFlipped:Outline;
+ if(hasMask){outline=hasOutline?(flippedUv?OutlineMaskFlipped:OutlineMask):OutlineCutout;}
+ else if(scalar){outline=hasOutline?(flippedUv?OutlineScalarFlipped:OutlineScalar):OutlineScalarCutout;}
+ for(const unsigned effect:{outline,hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
+  const bool isOutline=outlineEffect(effect);
+  if(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&input.params[3]!=1)continue;
+  if(hdr&&(isOutline||!(activeChannels&(emissiveChannel|hsvChannel|cutoutChannel))))continue;
   ShaderPipelines::Cached* shader=nullptr;
   std::string reason;
-  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,{regexShader(effect==Outline&&flippedUv?unsigned(OutlineFlipped):effect)},reason,shader);
+  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,{regexShader(effect)},reason,shader);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
   const auto channels=variant.regexChannels&activeChannels;
-  if(effect==Bloom&&!channels){note(effect,"当前着色器缺少请求效果的数据流");continue;}
+  if(!isOutline&&!channels){note(effect,"当前着色器缺少请求效果的数据流");continue;}
   if(bind.graphicsSetsUsed>variant.set){note(effect,"独立描述符槽与原版绑定冲突");continue;}
-  if(!id||!view){note(effect,id?"效果贴图正在上传":"转换包没有效果贴图 "+ref.resource);continue;}
-  const auto sampler=[&]() -> VkSampler {
-   if(effect==Outline)return iniSampler(device,dev.shaders,{VK_FILTER_LINEAR,VK_SAMPLER_ADDRESS_MODE_REPEAT});
+  const auto samplerFor=[&](unsigned binding) -> VkSampler {
+   if(isOutline||binding==outlineBinding)return iniSampler(device,dev.shaders,{VK_FILTER_LINEAR,VK_SAMPLER_ADDRESS_MODE_REPEAT});
    const auto roles=dev.textureSlots.find(bind.pipeline);
    if(roles==dev.textureSlots.end()||!roles->second[0])return {};
    const auto& role=*roles->second[0];
@@ -3527,32 +3531,44 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    const auto descriptors=dev.sets.find(set);
    if(descriptors==dev.sets.end()||!(imageMask(descriptors->second)&(1u<<role.binding)))return {};
    return descriptors->second.images[role.binding].sampler;
-  }();
-  if(!sampler){note(effect,"原版纹理采样器不可用");continue;}
+  };
   ShaderPipelines::Cached::Values values{};
-  bool ready=true;
+  const char* pending=nullptr;
   for(size_t i=0;i<variant.extra.size();i++){
    const auto binding=variant.extra[i].binding;
-   if(binding==maskBinding||binding==outlineBinding){values[i]={view,sampler,{},0};continue;}
-   if(binding!=paramsBinding){ready=false;break;}
+   if(binding==maskBinding||binding==outlineBinding){
+    const unsigned slot=binding==maskBinding?0:1;
+    const auto& ref=input.textures[slot];
+    const auto asset=image(slot,ref.resource);
+    const auto view=asset?skinImage(dev.upload,*asset):VkImageView{};
+    const auto sampler=samplerFor(binding);
+    if(!view){pending=asset?"效果贴图正在上传":"转换包没有对应的效果贴图";break;}
+    if(!sampler){pending="原版纹理采样器不可用";break;}
+    values[i]={view,sampler,{},0};
+    continue;
+   }
+   if(binding!=paramsBinding){pending="无法绑定 ShaderRegex 参数";break;}
    auto snapshot=input.params;
+   snapshot[0]=std::fmod(std::trunc(std::max(0.f,snapshot[0])),16.f);
    if(!hsv)std::fill(snapshot.begin()+5,snapshot.end(),0.f);
    ms::Bytes bytes(sizeof(snapshot));
    std::memcpy(bytes.data(),snapshot.data(),bytes.size());
    const auto params=shaderParameters(dev,std::move(bytes));
    const auto gpu=dev.iniBuffers.find(params);
-   if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){ready=false;break;}
+   if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){pending="INI 参数快照正在上传";break;}
    values[i]={{},{},gpu->second.buffer,gpu->second.size};
    bind.pinBuffer(gpu->second.buffer);
   }
-  if(!ready){note(effect,"INI 参数快照正在上传");continue;}
+  if(pending){note(effect,pending);continue;}
   const auto set=extraShaderSet(device,dev,*shader,values,bind);
   if(!set){note(effect,"独立描述符暂不可用");continue;}
   bind.pinPipeline(pipeline);
-  if(effect==Outline){
-   note(effect,"自定义描边管线就绪");
+  if(isOutline){
+   note(effect,hasOutline?"自定义描边管线就绪":"描边裁切管线就绪");
   }else if(hsv){
    note(effect,(channels&hsvChannel)?"HSV 局部变色管线就绪":"当前着色器的 HSV 颜色输入未识别");
+  }else if((channels&(emissiveChannel|bloomChannel))==0){
+   note(effect,"红通道裁切管线就绪");
   }else{
    note(effect,hdr?"HDR 自发光管线就绪":"自发光／辉光管线就绪");
   }
@@ -3983,6 +3999,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    }
    const auto& selected=*resultFromIni;
    if(selected.unsupported||!selected.customShaders.empty()){
+    if(!original)for(const auto& reason:selected.unsupportedCommands){noteUnsupportedIni(logic,profile,reason);}
     for(const auto& shader:selected.customShaders){noteUnsupportedIni(logic,profile,"run = "+shader+"：找不到 CustomShader 段");}
     result.passthrough=original;return;
    }
@@ -4456,6 +4473,11 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw);
+ for(const auto& reason:result.unsupported){
+  if(logic.unsupportedCommands.size()<32&&logic.unsupportedCommands.insert(reason).second){
+   T().noteTextureEvent("vulkan-ini-unsupported",T().skinMods[hit.profile]+"："+reason);
+  }
+ }
  logic.save(profile.logic->mainNs);
  return result;
 }
@@ -4848,7 +4870,8 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
                             "，索引数 "+std::to_string(pass.range.count)+
                             "，启用 G="+std::to_string(bool(pass.shader.channels&customShader::regex::emissiveChannel))+
                             " B="+std::to_string(bool(pass.shader.channels&customShader::regex::bloomChannel))+
-                            " HSV="+std::to_string(bool(pass.shader.channels&customShader::regex::hsvChannel)));
+                            " HSV="+std::to_string(bool(pass.shader.channels&customShader::regex::hsvChannel))+
+                            " R="+std::to_string(bool(pass.shader.channels&customShader::regex::cutoutChannel)));
       }
      }
      if(plan.originalAfter==plan.draws.size()){original();}
@@ -5105,6 +5128,10 @@ bool referencesLibrary(const std::string& ini,const std::string& ns){
  }
  return false;
 }
+bool usesTexFx(const std::string& ini){
+ const auto code=migoto::lower(ini);
+ return code.find("ps-t69")!=code.npos||code.find("ps-t70")!=code.npos||referencesLibrary(ini,"texfx");
+}
 std::string libraryStamp(const std::string& shared){
  const auto builtin=manifestStamp(shared+"/"+libraryFolders[0]+"/texture.json");
  const auto external=manifestStamp(shared+"/"+libraryFolders[1]+"/texture.json");
@@ -5259,11 +5286,8 @@ struct TextureImport {
     for(const auto& ns:available){if(referencesLibrary(source.text,ns)){needed.insert(ns);}}
    };
    for(const auto& source:original.files){findDependencies(source);}
-   const bool effectSlots=std::any_of(original.files.begin(),original.files.end(),[](const auto& f){
-    const auto code=migoto::lower(f.text);
-    return code.find("ps-t69")!=code.npos||code.find("ps-t70")!=code.npos;
-   });
-   const auto effects=effectSlots?texFxEffects(libraries):nullptr;
+   const bool texFx=std::any_of(original.files.begin(),original.files.end(),[](const auto& f){return usesTexFx(f.text);});
+   const auto effects=texFx?texFxEffects(libraries):nullptr;
    if(effects){needed.erase("texfx");original.shaderRegex=true;}
    size_t previous=0;
    while(previous!=needed.size()){
@@ -5849,7 +5873,8 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
      ?std::make_shared<const LogicSpec>(model.logic):nullptr;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
  std::map<std::string,unsigned> effectImages;
- if(logic&&!model.shaderTextures.empty()){
+ if(logic&&(!model.shaderTextures.empty()||
+            std::any_of(logic->files.begin(),logic->files.end(),[](const auto& f){return usesTexFx(f.text); }))){
   const auto shared=std::filesystem::path(dir).parent_path().parent_path().string();
   effectLibraries=texFxEffects(loadIniLibraries(shared,libraryStamp(shared)));
   if(effectLibraries)for(const auto& [name,ref]:model.shaderTextures){

@@ -67,7 +67,7 @@ struct ShaderRegexInputs {
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
  }
- explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod;}
+ explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0;}
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  std::vector<std::string> shaderStack{};
@@ -201,6 +201,7 @@ public:
 
  // ---- loading
  bool referenceOnly=false;
+ bool hasAttachmentCommands=false;
  std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
  std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
  void load(const std::vector<IniFile>& files,bool vulkanShaders=false);
@@ -210,7 +211,7 @@ public:
    const auto slot=bindings.find(i==0?"ps-t69":"ps-t70");
    if(slot!=bindings.end()&&slot->second.kind==Ref::Mod){result.textures[i]=slot->second;}
   }
-  if(!result)return result;
+  if(!result&&!params.count({69,'w'}))return result;
   for(size_t i=0;i<result.params.size();i++){
    const auto at=params.find({69+int(i/4),"xyzw"[i%4]});
    if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}
@@ -398,7 +399,15 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;
   if(s.e.preparedCopies.count(src)||s.e.materialResources.count(src))return Ref{Ref::Null,0,{}};
   return Ref::mod(src);}
- void run(RunState& s)override{Ref r=resolve(s);std::string to=dst=="this"?s.thisSlot:dst;
+ void run(RunState& s)override{
+  const auto& from=src=="this"?s.thisSlot:src;
+  const auto& to=dst=="this"?s.thisSlot:dst;
+  if(s.result&&s.draw&&s.draw->live&&(outputSlot(from)||outputSlot(to))){
+   s.result->unsupported=true;
+   s.result->unsupportedCommands.push_back(where+" "+line+"：当前 Vulkan 绘制无法安全访问颜色或深度附件");
+   return;
+  }
+  Ref r=resolve(s);
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(s.e.referenceOnly){
    if(copies()&&r.kind!=Ref::Null){
@@ -560,6 +569,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   if(val=="abort"){auto c=std::make_shared<Abort>();c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
  static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","clear","analyse_options","dump","special","store"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
+  if(key=="clear"){hasAttachmentCommands=true;}
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,key=="preset"||key=="exclude_preset"?nullptr:&ls.pre,ls.pre,ls.post);return true;}
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
  auto dk=drawKinds.find(key);
@@ -605,6 +615,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
+   if(outputSlot(c->dst)||outputSlot(c->src)){hasAttachmentCommands=true;}
    if(referenceOnly&&dstResource){
     const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
@@ -788,6 +799,8 @@ inline void Engine::frame(double seconds){
 
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
+ std::optional<DrawUndo> attachmentUndo;
+ if(!undo&&d.live&&hasAttachmentCommands){undo=&attachmentUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
@@ -804,6 +817,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {RunState s(*this);s.material=std::move(pre.material);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
  r.skip=skip;
+ if(attachmentUndo&&!r.unsupported){attachmentUndo->commit();}
  return r;}
 
 }  // namespace migoto

@@ -70,6 +70,49 @@ drawindexed = 6, 0, 0
  assert(driver.set("$material",1));
  assert(driver.drawLive("Body",d).signature.empty()); // A real material texture needs a recorded slot.
 }
+static void attachmentFallbackTrial(){
+ const std::string ini=R"ini(
+[Constants]
+global persist $changed = 0
+[ResourceIB]
+[ResourceTemporary]
+[TextureOverrideBody]
+hash = 11223344
+handling = skip
+ib = ResourceIB
+w69 = 1
+$changed = 1
+drawindexed = 3, 0, 0
+ResourceTemporary = copy_desc o0 unless_null
+ResourceTemporary = ref oD unless_null
+o0 = null
+clear = oD
+drawindexed = 3, 3, 0
+)ini";
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourceib","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ migoto::DrawInfo draw;
+ draw.live=true;
+ draw.shaderRegex=true;
+ draw.checks={"ib"};
+ draw.bindings["ib"]=migoto::Ref::game(0x11223344);
+ ms::LogicDriver driver(spec,{},ms::LogicDriver::Source::Live);
+ const auto fallback=driver.drawLive("Body",draw);
+ assert(fallback.signature.empty()&&fallback.original&&fallback.total==0);
+ assert(fallback.unsupported.size()==4&&fallback.unsupported.front().find("copy_desc o0 unless_null")!=std::string::npos);
+ assert(driver.value("$changed")==0);
+
+ const auto body=ini.substr(0,ini.find("ResourceTemporary = copy_desc"));
+ migoto::Engine engine;
+ engine.load({{"",body}},true);
+ engine.start();
+ const auto planned=engine.draw(draw);
+ assert(!planned.unsupported&&planned.skip&&planned.draws.size()==1);
+ const auto& effect=planned.draws[0].shaderRegex;
+ assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
+}
 static void pcRouteTrial(){
  using namespace ms;
  pcdb::Mesh mesh;mesh.mesh="Body";mesh.avatar="avatar_test";mesh.vertices=100;mesh.subs={{0,120},{120,240}};
@@ -1171,6 +1214,7 @@ int main(){
 #ifdef GIBOX_VK_TINT
  shaderCaptureTrial();
  livePixelBindingTrial();
+ attachmentFallbackTrial();
  pcRouteTrial();
  vertexLayoutTrial();
  tintTrial();

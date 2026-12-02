@@ -132,9 +132,13 @@ inline bool validVariableName(const std::string& n){if(n.size()<2||n[0]!='$')ret
 inline bool iniParam(const std::string& s,int& index,char& comp){if(s.empty()||(s[0]!='x'&&s[0]!='y'&&s[0]!='z'&&s[0]!='w'))return false;comp=s[0];if(s.size()==1){index=0;return true;}
  long v=0;for(size_t i=1;i<s.size();i++){if(s[i]<'0'||s[i]>'9')return false;v=v*10+(s[i]-'0');if(v>INT_MAX)return false;}index=int(v);return true;}
 // Slots a texture filter or checktextureoverride can name: ib, vb0..vb31, <stage>-t/cb/u<n>, o0..o7, od.
+inline bool outputSlot(const std::string& s){
+ return s=="od"||s=="oD"||(s.size()>1&&s[0]=='o'&&
+        s.find_first_not_of("0123456789",1)==std::string::npos);
+}
 inline bool slotName(const std::string& s){
  auto digits=[&](size_t from){if(from>=s.size())return false;for(size_t i=from;i<s.size();i++)if(s[i]<'0'||s[i]>'9')return false;return true;};
- if(s=="ib"||s=="od"||s=="oD"||(startsWith(s,"vb")&&digits(2))||(s.size()>=2&&s[0]=='o'&&digits(1)))return true;
+ if(s=="ib"||outputSlot(s)||(startsWith(s,"vb")&&digits(2)))return true;
  static const char* stages[]={"vs-","hs-","ds-","gs-","ps-","cs-"};
  for(auto* st:stages)if(startsWith(s,st)){std::string rest=s.substr(3);if(startsWith(rest,"cb"))return rest.size()>2&&digits(5);if(!rest.empty()&&(rest[0]=='t'||rest[0]=='u'||rest[0]=='s'))return digits(4);}
  return false;}

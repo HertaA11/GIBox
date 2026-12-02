@@ -660,12 +660,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   unsigned regexChannels=0;
   if(regexEffect){
    const auto& color=game.attachments.color;
-   const bool hdr=regexEffect==regex::Bloom&&regexHdr(color);
+   const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
            "ShaderRegex 附件或片元阶段不兼容");
    const auto& source=game.stages[1];
    patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr);
-   require(!patched.code.empty(),"ShaderRegex 未找到已验证的原生自发光、辉光或描边数据流");
+   require(!patched.code.empty(),"ShaderRegex 未找到可安全修改的材质或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }

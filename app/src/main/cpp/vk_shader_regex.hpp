@@ -15,9 +15,13 @@
 
 namespace ms::vkshader::regex {
 
-enum Effect : unsigned { Bloom=1, Outline=2, OutlineFlipped=3 };
+enum Effect : unsigned { Bloom=1, ScalarCutout, Outline, OutlineFlipped, OutlineMask, OutlineMaskFlipped,
+                         OutlineCutout, OutlineScalar, OutlineScalarFlipped, OutlineScalarCutout };
+inline bool outlineEffect(unsigned effect){return effect>=Outline&&effect<=OutlineScalarCutout;}
+inline bool outlineFlipped(unsigned effect){return effect==OutlineFlipped||effect==OutlineMaskFlipped||effect==OutlineScalarFlipped;}
+inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout;}
 inline constexpr unsigned maskBinding=69,outlineBinding=70,paramsBinding=120;
-inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3;
+inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3,cutoutChannel=1u<<4;
 
 // Operands for GLSL.std.450. The import ID is read from the module.
 constexpr unsigned absOp=4,fractOp=10,sqrtOp=31,minOp=37,maxOp=40,clampOp=43;
@@ -40,9 +44,10 @@ struct Patch {
  std::map<uint32_t,Instruction> variables,pointers,constants;
  std::map<uint32_t,std::map<unsigned,uint32_t>> decorations;
  std::map<std::pair<uint32_t,unsigned>,std::string_view> members;
- uint32_t main=0,glsl=0,floatType=0,boolType=0,vec4=0,vec3=0,vec2=0;
+ uint32_t main=0,glsl=0,voidType=0,floatType=0,boolType=0,vec4=0,vec3=0,vec2=0;
  uint32_t mainTex=0,output=0,colorOutput=0,integer=0,zero=0,one=0,zeroFloat=0,oneFloat=0;
  size_t types=0,function=0,sample=0;
+ bool earlyTests=false;
  uint32_t bounds;
  std::vector<uint32_t> annotations,declarations,functions;
  std::map<size_t,std::vector<uint32_t>> after;
@@ -63,6 +68,8 @@ struct Patch {
     ++entries;
     if(x[1]==SpvExecutionModelFragment&&x.name(3)==entry)main=x[2];
    }
+   if(x.is(SpvOpExecutionMode,3)&&x[2]==SpvExecutionModeEarlyFragmentTests){earlyTests=true;}
+   if(x.is(SpvOpTypeVoid,2)){voidType=x[1];}
    if(x.is(SpvOpTypeFloat,3)&&x[2]==32)floatType=x[1];
    if(x.is(SpvOpTypeBool,2))boolType=x[1];
    if(x.is(SpvOpTypeInt,4)&&x[2]==32&&x[3]==1)integer=x[1];
@@ -389,6 +396,65 @@ struct Patch {
   replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
  }
 
+ std::vector<size_t> cutoutSites()const{
+  if(earlyTests||!voidType||!boolType||!zeroFloat||!oneFloat)return {};
+  std::vector<size_t> sites;
+  uint32_t block=0,sampledBlock=0;
+  for(size_t i=function+1;i<instructions.size();i++){
+   const auto& x=instructions[i];
+   if(x.is(SpvOpFunctionEnd,1))break;
+   if(x.is(SpvOpLabel,2)){block=x[1];}
+   if(i==sample){sampledBlock=block;}
+   if(x.is(SpvOpReturn,1)){
+    if(!sampledBlock||(block!=sampledBlock&&!sampleDominates(block)))return {};
+    sites.push_back(i-1);
+   }
+  }
+  return sites;
+ }
+
+ // Keep fractional material coverage until a later pass can composite it.
+ // An outline follows TexFx's bit 3 independently of the material coverage.
+ void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites){
+  const auto type=id(),procedure=id(),pixel=id(),params=id(),entry=id(),discard=id(),done=id();
+  const auto fallback=id(),hidden=id();
+  emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4});
+  emit(functions,SpvOpFunction,{voidType,procedure,SpvFunctionControlMaskNone,type});
+  emit(functions,SpvOpFunctionParameter,{vec4,pixel});
+  emit(functions,SpvOpFunctionParameter,{vec4,params});
+  emit(functions,SpvOpLabel,{entry});
+  emit(functions,SpvOpCompositeExtract,{floatType,fallback,params,3});
+  uint32_t effective=fallback;
+  if(mask){
+   const auto red=id(),missing=id();
+   effective=id();
+   emit(functions,SpvOpCompositeExtract,{floatType,red,pixel,0});
+   emit(functions,SpvOpFOrdEqual,{boolType,missing,red,zeroFloat});
+   emit(functions,SpvOpSelect,{floatType,effective,missing,fallback,red});
+  }
+  if(outline){
+   const auto flags=id(),bits=id(),eight=id(),sixteen=id(),opaqueOutline=id(),nonzero=id(),full=id();
+   emit(declarations,SpvOpConstant,{floatType,eight,0x41000000});
+   emit(declarations,SpvOpConstant,{floatType,sixteen,0x41800000});
+   emit(functions,SpvOpCompositeExtract,{floatType,flags,params,0});
+   emit(functions,SpvOpFMod,{floatType,bits,flags,sixteen});
+   emit(functions,SpvOpFOrdLessThan,{boolType,opaqueOutline,bits,eight});
+   emit(functions,SpvOpFOrdNotEqual,{boolType,nonzero,effective,zeroFloat});
+   emit(functions,SpvOpFOrdEqual,{boolType,full,effective,oneFloat});
+   emit(functions,SpvOpSelect,{boolType,hidden,opaqueOutline,nonzero,full});
+  }else{
+   emit(functions,SpvOpFOrdEqual,{boolType,hidden,effective,oneFloat});
+  }
+  emit(functions,SpvOpSelectionMerge,{done,SpvSelectionControlMaskNone});
+  emit(functions,SpvOpBranchConditional,{hidden,discard,done});
+  emit(functions,SpvOpLabel,{discard});
+  emit(functions,SpvOpKill,{});
+  emit(functions,SpvOpLabel,{done});
+  emit(functions,SpvOpReturn,{});
+  emit(functions,SpvOpFunctionEnd,{});
+  for(const auto site:sites){emit(after[site],SpvOpFunctionCall,{voidType,id(),procedure,mask?mask:tune,tune});}
+ }
+
  // Upstream only recolors mask alpha in [8/256, 64/256). Filtered samples
  // follow those same boundaries. The caller zeros disabled HSV parameters.
  void patchHsv(uint32_t pixel,uint32_t tune){
@@ -591,39 +657,56 @@ struct Patch {
  }
 
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false){
-  const auto deferred=effect==Bloom&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
-  const auto emission=effect==Bloom&&hdr?forwardEmissionSite():EmissionSite{};
+  const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
+  const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
   const bool hsv=effect==Bloom&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
                  sample+1<instructions.size()&&instructions[sample+1].is(SpvOpStore,3)&&
                  instructions[sample+1][2]==instructions[sample][2]&&
                  valueType(instructions[sample+1][1],SpvStorageClassPrivate)==vec4;
-  const auto outline=effect==Outline||effect==OutlineFlipped?outlineSite():OutlineSite{};
-  if(deferred.empty()&&!outline.at&&!emission.selected)return {};
+  const auto outline=outlineEffect(effect)?outlineSite():OutlineSite{};
+  const bool material=!deferred.empty()||emission.selected;
+  const bool mask=(material&&effect==Bloom)||(outline.at&&
+   (effect==OutlineMask||effect==OutlineMaskFlipped||effect==OutlineCutout));
+  const bool scalar=(material&&effect==ScalarCutout)||(outline.at&&effect>=OutlineScalar);
+  const auto sites=mask||scalar?cutoutSites():std::vector<size_t>{};
+  const bool cutout=!sites.empty();
+  const bool palette=outline.at&&effect!=OutlineCutout&&effect!=OutlineScalarCutout;
+  const bool lighting=material&&mask;
+  if(!lighting&&!palette&&!cutout)return {};
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
-  const auto texture=id(),image=id(),pixel=id();
-  const auto binding=outline.at?outlineBinding:maskBinding;
-  emit(annotations,SpvOpDecorate,{texture,SpvDecorationDescriptorSet,set});
-  emit(annotations,SpvOpDecorate,{texture,SpvDecorationBinding,binding});
-  emit(declarations,SpvOpVariable,{variables.at(mainTex)[1],texture,SpvStorageClassUniformConstant});
   auto& sampling=after[sample];
-  emit(sampling,SpvOpLoad,{imageType,image,texture});
-  if(outline.at){
+  auto sampleTexture=[&](unsigned binding,uint32_t constOffset=0){
+   const auto texture=id(),image=id(),pixel=id();
+   emit(annotations,SpvOpDecorate,{texture,SpvDecorationDescriptorSet,set});
+   emit(annotations,SpvOpDecorate,{texture,SpvDecorationBinding,binding});
+   emit(declarations,SpvOpVariable,{variables.at(mainTex)[1],texture,SpvStorageClassUniformConstant});
+   emit(sampling,SpvOpLoad,{imageType,image,texture});
+   const auto uv=instructions[sample][4];
+   if(constOffset){
+    emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,uv,SpvImageOperandsConstOffsetMask,constOffset});
+   }else{
+    emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,uv});
+   }
+   return pixel;
+  };
+  if(palette){
    uint32_t type=0;
    for(const auto& x:instructions)if(x.is(SpvOpTypeVector,4)&&x[2]==integer&&x[3]==2){type=x[1];break;}
    if(!type){type=id();emit(declarations,SpvOpTypeVector,{type,integer,2});}
    const auto offset=id(),color=id();
    uint32_t vertical=one;
-   if(effect==OutlineFlipped){
+   if(outlineFlipped(effect)){
     for(const auto& [key,value]:constants)if(value[1]==integer&&value[3]==UINT32_MAX){vertical=key;break;}
     if(vertical==one){vertical=id();emit(declarations,SpvOpConstant,{integer,vertical,UINT32_MAX});}
    }
    emit(declarations,SpvOpConstantComposite,{type,offset,one,vertical});
-   emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,instructions[sample][4],SpvImageOperandsConstOffsetMask,offset});
+   const auto pixel=sampleTexture(outlineBinding,offset);
    emit(sampling,SpvOpVectorShuffle,{vec3,color,pixel,pixel,0,1,2});
    if(outline.mergedColor){emit(after[outline.at],SpvOpStore,{outline.mergedColor,color});}
    else{replace.emplace(outline.at,std::make_pair(2,color));}
-  }else{
-   emit(sampling,SpvOpImageSampleImplicitLod,{vec4,pixel,image,instructions[sample][4]});
+  }
+  if(lighting||cutout){
+   const auto pixel=mask?sampleTexture(maskBinding):0;
    const auto structure=id(),blockPointer=id(),params=id(),ptr=id(),tune=id();
    uint32_t vecPointer=0;
    for(const auto& [key,item]:pointers)if(item[2]==SpvStorageClassUniform&&item[3]==vec4){vecPointer=key;break;}
@@ -644,9 +727,10 @@ struct Patch {
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
     patchHsv(pixel,hsvTune);
    }
-   if(emission.selected){patchForwardEmission(emission,pixel,tune);}
+   if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune);}
+   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites);}
    uint32_t delta=0;
-   if(!deferred.empty()){
+   if(lighting&&!deferred.empty()){
     // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
     // green (o1.w) and blue contributions in linear space before the native sqrt.
     const auto glow=id(),glowScale=id(),glowDelta=id(),bloomMask=id(),bloomScale=id(),bloomDelta=id();
@@ -659,7 +743,7 @@ struct Patch {
     emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
     emit(sampling,SpvOpFAdd,{floatType,delta,glowDelta,bloomDelta});
    }
-   for(const auto& [clamp,store]:deferred){
+   for(const auto& [clamp,store]:deferred)if(lighting){
     const auto sum=id(),clamped=id();
     const auto& original=instructions[clamp];
     emit(after[clamp],SpvOpFAdd,{floatType,sum,original[2],delta});
@@ -682,9 +766,10 @@ struct Patch {
   spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
   if(!validator.Validate(code))throw std::runtime_error("修改后的 ShaderRegex SPIR-V 未通过 Vulkan 校验");
 #endif
-  if(channels){*channels=emission.selected?emissiveChannel:0;}
-  if(channels&&!deferred.empty()){*channels=emissiveChannel|bloomChannel;}
+  if(channels){*channels=lighting&&emission.selected?emissiveChannel:0;}
+  if(channels&&lighting&&!deferred.empty()){*channels=emissiveChannel|bloomChannel;}
   if(channels&&hsv){*channels|=hsvChannel;}
+  if(channels&&cutout){*channels|=cutoutChannel;}
   return code;
  }
 };
