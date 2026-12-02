@@ -954,6 +954,10 @@ static void ordinaryTextureTrial(){
   "ResourceAlias = ref vs-cb49\nvs-cb49 = ref vs-cb50\ndraw = 9, 0\nvs-cb49 = ref ResourceAlias\n"
   "[TextureOverrideVertexRef]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 28\n"
   "ResourceAlias = ref vb0\nvb0 = ref vb1\ndraw = 10, 0\nvb0 = ref ResourceAlias\n"
+  "[TextureOverrideClear]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 30\n"
+  "draw = 7, 0\npre clear = o0 0.25\ndraw = 5, 7\npost clear = o0 0.75\n"
+  "[TextureOverrideClearRejected]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 31\n"
+  "handling = skip\n$rejected = 1\ndraw = 6, 0\npre clear = o0 0.25\ndraw = 32, 0\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
@@ -1035,6 +1039,48 @@ static void ordinaryTextureTrial(){
  assert(!dev.clones.at(fake<VkDescriptorSet>(526)).valid);
  calls.clear();resourceOnCmdDraw(command,26,1,0,0);
  assert((calls==std::vector<uintptr_t>{26}));
+ const auto clearImage=fake<VkImage>(539);
+ const auto clearView=fake<VkImageView>(540);
+ const auto clearPass=fake<VkRenderPass>(541);
+ const auto clearFramebuffer=fake<VkFramebuffer>(542);
+ auto& targetCatalog=dev.targets;
+ const auto colorFormat=VK_FORMAT_R8G8B8A8_UNORM;
+ const auto samples=VK_SAMPLE_COUNT_1_BIT;
+ const auto attachmentLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+ targetCatalog.images.emplace(clearImage,attachments::Image{colorFormat,{8,8},VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,samples,1,1,1});
+ targetCatalog.views.emplace(clearView,attachments::View{clearImage,colorFormat,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},2,1});
+ attachments::RenderPass pass;
+ pass.generation=3;
+ pass.attachments.push_back({0,colorFormat,samples,VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_STORE,
+  VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,attachmentLayout,attachmentLayout});
+ pass.subpasses.emplace_back().color[0]={0,attachmentLayout};
+ targetCatalog.passes.emplace(clearPass,std::move(pass));
+ targetCatalog.framebuffers.emplace(clearFramebuffer,attachments::Framebuffer{{{clearView,2}},{8,8},1,4});
+ auto& commandState=tintState().commands.at(command).second;
+ commandState.targets={clearPass,clearFramebuffer,{{0,0},{8,8}},3,4,0,true};
+ dev.unprotectedPools.insert(commandState.pool);
+ const auto oldClear=gpuCmdClearAttachments.load();
+ gpuCmdClearAttachments=+[](VkCommandBuffer,uint32_t count,const VkClearAttachment* clear,uint32_t rects,const VkClearRect* rect){
+  assert(count==1&&rects==1&&clear->aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&clear->colorAttachment==0);
+  assert(rect->rect.extent.width==8&&rect->rect.extent.height==8&&rect->layerCount==1);
+  const float value=clear->clearValue.color.float32[0];
+  assert(value==.25f||value==.75f);
+  calls.push_back(value==.25f?6001:6002);
+ };
+ calls.clear();resourceOnCmdDraw(command,30,1,0,0);
+ assert((calls==std::vector<uintptr_t>{7,6001,5,30,6002}));
+ calls.clear();resourceOnCmdDraw(command,31,1,0,0);
+ assert((calls==std::vector<uintptr_t>{31}));
+ assert(dev.textureLogic.at({0,true}).engine.global("$rejected","")->value==0);
+ commandState.conditionalRendering=true;
+ calls.clear();resourceOnCmdDraw(command,30,1,0,0);
+ assert((calls==std::vector<uintptr_t>{30}));
+ commandState.conditionalRendering=false;
+ commandState.targets={};
+ dev.unprotectedPools.erase(commandState.pool);
+ gpuCmdClearAttachments=oldClear;
+ assert(tracker.takeTextureEvents().size()>=2);
+ std::cout<<"Vulkan INI attachment clear: PASS (between draws, caller order and atomic fallback)\n";
  // Each original INI replay uses its own buffer bindings and restores the caller's offsets and index format.
  dev.vertexFormats[other][1].stride=12;
  dev.vertexFormats[other][1].rate=VK_VERTEX_INPUT_RATE_INSTANCE;

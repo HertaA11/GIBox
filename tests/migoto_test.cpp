@@ -3,7 +3,7 @@
 // paths at XXMI a7847eae named in each case; they are simulated runs, not runs of 3DMigoto itself.
 #include "migoto/adapters.hpp"
 #include "migoto/rehearsal.hpp"
-#include "model.hpp"
+#include "logic_game.hpp"
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -382,13 +382,61 @@ draw = $value, 0
  CHECK_EQ(var(e,"$value"),7.f);
  CHECK(e.customResources.at("resourcealias").kind==Ref::Null);
  draw.bindings["ib"]=Ref::game(0xdd);
- draw.readCpuBuffer=[](const Ref& ref,uint64_t offset)->std::optional<float>{
+ unsigned reads=0;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  ++reads;
   if(ref.kind==Ref::Game&&ref.hash==0x91&&offset==8){return 13.f;}
   return {};
  };
  const auto sampled=e.draw(draw);
- CHECK(!sampled.unsupported&&sampled.draws.size()==1);
+ CHECK(!sampled.unsupported&&sampled.draws.size()==1&&reads==1);
  if(!sampled.draws.empty()){CHECK_EQ(sampled.draws.front().args.front(),13.f);}
+}
+
+static void attachmentClearCommands(){
+ const std::string ini=R"ini(
+[ResourceMesh]
+[ResourceCaller]
+[CommandListNested]
+post clear = o1 0.25 0.75
+[TextureOverridePlan]
+hash = 11223344
+ResourceCaller = ref ib
+ib = ResourceMesh
+clear = o0 0.5
+drawindexed = 0, 0, 0
+pre run = CommandListNested
+drawindexed = 3, 0, 0
+pre clear = od depth stencil 0.5 7
+ib = ref ResourceCaller
+post clear = od stencil 0xab
+)ini";
+ Engine raw;raw.load({{"",ini}},true);raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ const auto selected=raw.draw(draw);
+ CHECK(!selected.unsupported&&selected.preDraws==2&&selected.clears.size()==4);
+ if(selected.clears.size()==4){
+  CHECK(selected.clears[0].colorSlot==0&&selected.clears[0].beforeDraw==0&&!selected.clears[0].afterCaller);
+  CHECK((selected.clears[0].value==std::array<float,4>{.5f,.5f,.5f,.5f}));
+  CHECK(selected.clears[1].colorSlot==1&&selected.clears[1].beforeDraw==1&&!selected.clears[1].afterCaller);
+  CHECK((selected.clears[1].value==std::array<float,4>{.25f,.75f,.75f,.75f}));
+  CHECK(!selected.clears[2].colorSlot&&!selected.clears[2].depthOnly&&!selected.clears[2].stencilOnly&&
+        selected.clears[2].stencil==7&&selected.clears[2].beforeDraw==2&&!selected.clears[2].afterCaller);
+  CHECK(!selected.clears[3].colorSlot&&selected.clears[3].stencilOnly&&selected.clears[3].stencil==0xab&&selected.clears[3].afterCaller);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourcemesh","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ const auto live=packed.drawLive("Body",draw);
+ CHECK(live.unsupported.empty()&&live.total==1&&live.pre==1&&live.clears.size()==4);
+ if(live.clears.size()==4){
+  CHECK(live.clears[1].beforeDraw==0&&live.clears[2].beforeDraw==1&&live.clears[3].beforeDraw==1);
+ }
+ draw.attachmentClears=false;
+ CHECK(raw.draw(draw).unsupported);
 }
 
 static void officialResourceCommands(){
@@ -653,7 +701,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

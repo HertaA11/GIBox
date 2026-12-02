@@ -3,6 +3,7 @@
 #include <vulkan/vulkan_core.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -64,6 +65,30 @@ struct Target {
  VkSampleCountFlagBits samples;
  uint64_t viewGeneration;
 };
+struct Clear {
+ VkClearAttachment attachment{};
+ VkClearRect rect{};
+ void record(PFN_vkCmdClearAttachments command,VkCommandBuffer buffer)const{command(buffer,1,&attachment,1,&rect);}
+};
+inline bool floatClearFormat(VkFormat format){
+ switch(format){
+  case VK_FORMAT_R8_UNORM:case VK_FORMAT_R8_SNORM:case VK_FORMAT_R8_SRGB:
+  case VK_FORMAT_R8G8_UNORM:case VK_FORMAT_R8G8_SNORM:case VK_FORMAT_R8G8_SRGB:
+  case VK_FORMAT_R8G8B8_UNORM:case VK_FORMAT_R8G8B8_SNORM:case VK_FORMAT_R8G8B8_SRGB:
+  case VK_FORMAT_B8G8R8_UNORM:case VK_FORMAT_B8G8R8_SNORM:case VK_FORMAT_B8G8R8_SRGB:
+  case VK_FORMAT_R8G8B8A8_UNORM:case VK_FORMAT_R8G8B8A8_SNORM:case VK_FORMAT_R8G8B8A8_SRGB:
+  case VK_FORMAT_B8G8R8A8_UNORM:case VK_FORMAT_B8G8R8A8_SNORM:case VK_FORMAT_B8G8R8A8_SRGB:
+  case VK_FORMAT_A8B8G8R8_UNORM_PACK32:case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+  case VK_FORMAT_A2R10G10B10_UNORM_PACK32:case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+  case VK_FORMAT_R16_UNORM:case VK_FORMAT_R16_SNORM:case VK_FORMAT_R16_SFLOAT:
+  case VK_FORMAT_R16G16_UNORM:case VK_FORMAT_R16G16_SNORM:case VK_FORMAT_R16G16_SFLOAT:
+  case VK_FORMAT_R16G16B16_UNORM:case VK_FORMAT_R16G16B16_SNORM:case VK_FORMAT_R16G16B16_SFLOAT:
+  case VK_FORMAT_R16G16B16A16_UNORM:case VK_FORMAT_R16G16B16A16_SNORM:case VK_FORMAT_R16G16B16A16_SFLOAT:
+  case VK_FORMAT_R32_SFLOAT:case VK_FORMAT_R32G32_SFLOAT:case VK_FORMAT_R32G32B32_SFLOAT:case VK_FORMAT_R32G32B32A32_SFLOAT:
+  case VK_FORMAT_B10G11R11_UFLOAT_PACK32:case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:return true;
+  default:return false;
+ }
+}
 
 struct Catalog {
  std::unordered_map<VkImage,Image> images;
@@ -167,6 +192,40 @@ struct Catalog {
   const VkExtent2D size{std::max(source.size.width>>mip,1u),std::max(source.size.height>>mip,1u)};
   return Target{view->second.image,handle,view->second.format,size,source.size,ref.layout,view->second.range,
                 source.usage,source.samples,view->second.generation};
+ }
+ std::optional<Clear> clear(const Recording& recording,std::optional<unsigned> color,const std::array<float,4>& values,
+                            uint8_t stencil,bool depthOnly,bool stencilOnly)const{
+  const auto current=target(recording,color);
+  if(!current)return {};
+  const auto& area=recording.area;
+  if(area.offset.x||area.offset.y||!area.extent.width||!area.extent.height||
+     area.extent.width!=current->size.width||area.extent.height!=current->size.height)return {};
+  Clear result;
+  result.rect={area,0,1};
+  auto& clear=result.attachment;
+  const auto layout=current->layout;
+  const bool writable=layout==VK_IMAGE_LAYOUT_GENERAL||layout==VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+  if(color){
+   if(!(current->usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)||current->range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||
+      !(writable||layout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)||!floatClearFormat(current->format)||
+      std::any_of(values.begin(),values.end(),[](float v){return !std::isfinite(v);}))return {};
+   clear.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;clear.colorAttachment=*color;
+   std::copy(values.begin(),values.end(),clear.clearValue.color.float32);
+  }else{
+   const auto depth=VK_IMAGE_ASPECT_DEPTH_BIT,stencilBit=VK_IMAGE_ASPECT_STENCIL_BIT;
+   const auto available=current->range.aspectMask&(depth|stencilBit);
+   clear.aspectMask=depthOnly?depth:stencilOnly?stencilBit:available;
+   if(!(current->usage&VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)||!clear.aspectMask||
+      (clear.aspectMask&available)!=clear.aspectMask)return {};
+   if(!(writable||layout==VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL||
+       (clear.aspectMask==depth&&(layout==VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL||
+                                   layout==VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL))||
+       (clear.aspectMask==stencilBit&&(layout==VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL||
+                                        layout==VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL))))return {};
+   if((clear.aspectMask&depth)&&(!(values[0]>=0)||values[0]>1))return {};
+   clear.clearValue.depthStencil={(clear.aspectMask&depth)?values[0]:0.f,stencil};
+  }
+  return result;
  }
 };
 

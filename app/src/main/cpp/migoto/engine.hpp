@@ -26,6 +26,7 @@
 #include <memory>
 #include <deque>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -71,6 +72,7 @@ struct DrawInfo {
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
+ bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
  std::array<Ref,2> textures{};
@@ -87,6 +89,14 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
 };
+struct AttachmentClear {
+ std::optional<unsigned> colorSlot;
+ std::array<float,4> value{};
+ uint8_t stencil=0;
+ bool depthOnly=false,stencilOnly=false,afterCaller=false;
+ size_t beforeDraw=0;
+ std::string where;
+};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -98,6 +108,7 @@ struct DrawResult {
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
  std::vector<std::string> shaderCalls;
  ShaderRegexInputs shaderRegex{};
+ std::vector<AttachmentClear> clears{};
 };
 
 // Everything that happened, in order; tests compare these against upstream's semantics.
@@ -122,7 +133,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Unported};
+enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};};
@@ -144,7 +155,7 @@ struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
- bool observing=false;
+ bool observing=false,afterCaller=false;
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
@@ -544,6 +555,36 @@ struct Store:Command {
   var->value=*value;
  }
 };
+struct ClearAttachment:Command {
+ Kind kind()const override{return Kind::Clear;}
+ AttachmentClear request;
+ std::string target;
+ void run(RunState& s)override{
+  const auto& slot=target=="this"?s.thisSlot:target;
+  if(slot=="null")return;
+  const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&outputSlot(slot);
+  if(supported&&s.result->clears.size()<128){
+   auto op=request;
+   if(slot!="od"&&slot!="oD"){
+    const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
+    if(index<8){op.colorSlot=unsigned(index);}
+    else{unsupported(s,"颜色附件槽位超出支持范围");return;}
+   }
+   op.beforeDraw=s.result->draws.size();
+   op.afterCaller=s.afterCaller;
+   s.result->clears.push_back(std::move(op));
+   return;
+  }
+  unsupported(s,supported?"单次绘制的清理次数超出上限":"需要可写的当前 Vulkan 颜色或深度附件");
+ }
+ void unsupported(RunState& s,const char* why)const{
+  const auto message=request.where+"："+why;
+  if(!s.result){s.e.diag.add(Diagnostic::Notice,request.where,message);return;}
+  s.result->unsupported=true;
+  auto& errors=s.result->unsupportedCommands;
+  if(std::find(errors.begin(),errors.end(),message)==errors.end()){errors.push_back(message);}
+ }
+};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
  bool vulkanCopies=false;
@@ -788,11 +829,49 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   command->line=line.raw;command->where=where;command->source=std::move(source);command->var=variable;
   command->index=expression(val.substr(second+1),ns,&scope,true);
   hasStoreCommands=true;
-  add(command,explicitList,nullptr,ls.pre,ls.post);return true;
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);return true;
  }
- static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","clear","analyse_options","dump","special"};
+ if(key=="clear"){
+  auto command=std::make_shared<ClearAttachment>();
+  auto& op=command->request;
+  command->line=line.raw;op.where=where;
+  std::array<uint32_t,4> integers{};
+  bool depth=false,stencil=false;
+  size_t count=0;
+  std::istringstream tokens(val);
+  for(std::string token;tokens>>token;){
+   if(command->target.empty()&&(slotName(token)||istarts(token,"resource")||token=="this"||token=="null"||token=="bb")){
+    command->target=std::move(token);continue;
+   }
+   if(token=="depth"){depth=true;continue;}
+   if(token=="stencil"){stencil=true;continue;}
+   if(token=="int")continue; // The modifier selects a UAV clear. RTV uses the float values.
+   if(count==op.value.size())return false;
+   char* end=nullptr;
+   if(startsWith(token,"0x")){
+    const auto value=std::strtoull(token.c_str(),&end,16);
+    if(end!=token.c_str()+token.size()||value>UINT32_MAX)return false;
+    integers[count]=uint32_t(value);
+    std::memcpy(&op.value[count],&integers[count],sizeof(float));
+   }else{
+    const auto value=std::strtof(token.c_str(),&end);
+    if(end!=token.c_str()+token.size()||!std::isfinite(value))return false;
+    op.value[count]=value;
+    const auto whole=std::trunc(double(value));
+    if(whole>=INT32_MIN&&whole<=UINT32_MAX){integers[count]=uint32_t(int64_t(whole));}
+   }
+   ++count;
+  }
+  if(command->target.empty())return false;
+  op.depthOnly=depth&&!stencil;op.stencilOnly=stencil&&!depth;
+  op.stencil=uint8_t(integers[op.stencilOnly?0:1]);
+  for(size_t i=std::max(size_t(1),count);i<op.value.size();++i){op.value[i]=op.value[i-1];}
+  hasAttachmentCommands=true;
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);
+  return true;
+ }
+ static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","analyse_options","dump","special"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
-  if(key=="clear"){hasAttachmentCommands=true;}
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,key=="preset"||key=="exclude_preset"?nullptr:&ls.pre,ls.pre,ls.post);return true;}
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
  auto dk=drawKinds.find(key);
@@ -1055,7 +1134,7 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  runList(post?list->post:list->pre,state);
  if(!result.unsupportedCommands.empty())return result.unsupportedCommands.front();
  if(result.unsupported)return "当前 Vulkan 观测未提供命令需要的资源或状态";
- if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||
+ if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||
     !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
  undo.commit();
  return {};
@@ -1085,7 +1164,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
-  RunState s(*this);s.material=std::move(pre.material);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;
+  RunState s(*this);s.material=std::move(pre.material);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
   auto after=r.bindings;s.bindings=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);

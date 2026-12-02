@@ -75,7 +75,7 @@ class LogicDriver {
 public:
  enum class Source {Replay,Live};
  struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
-                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;};
+                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -100,9 +100,10 @@ public:
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
  RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
   auto r=engine.draw(d,undo);
-  if(!r.customShaders.empty()||r.unsupported){
+  if(!r.customShaders.empty()||!r.clears.empty()||r.unsupported){
    auto problems=std::move(r.unsupportedCommands);
    for(const auto& shader:r.customShaders){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}
+   if(!r.clears.empty()){problems.push_back("蒙皮关联阶段无法清理绘制附件");}
    if(problems.empty()){problems.push_back("蒙皮关联的 INI 命令无法执行");}
    return {{},{},std::move(problems)};
   }
@@ -141,8 +142,11 @@ public:
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
   LiveDraw plan;plan.original=!result.skip;
+  std::vector<size_t> precedingDraws;
+  if(!result.clears.empty()){precedingDraws.resize(result.draws.size()+1);}
   for(size_t i=0;i<result.draws.size();i++){
    const auto& draw=result.draws[i];
+   if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
    if(emptyIndexed(draw))continue;
    const auto ib=draw.bindings.find("ib");
    if(draw.kind!="drawindexed"||draw.fromCaller||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod)return {};
@@ -158,6 +162,14 @@ public:
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
    if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
+  }
+  if(!precedingDraws.empty()){
+   precedingDraws.back()=plan.total;
+   for(auto& clear:result.clears){
+    if(clear.beforeDraw>=precedingDraws.size())return {};
+    clear.beforeDraw=precedingDraws[clear.beforeDraw];
+   }
+   plan.clears=std::move(result.clears);
   }
   plan.callerEffect=std::move(result.shaderRegex);
   plan.signature=signature(part,&result,&d.bindings);
