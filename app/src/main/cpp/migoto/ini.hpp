@@ -69,7 +69,7 @@ struct IniSet {
     // taken only the first time (GetPrivateProfileString behaviour).
     bool namespaced=!ns.empty()&&namespacedSection(name,ns,full),appendable=!ns.empty()&&!namespaced;std::string key=lower(full);auto it=sections.find(key);
     if(it!=sections.end()&&!appendable){warn(path,"段重复：["+full+"]");current=nullptr;continue;}
-    if(it==sections.end()){Section s;s.name=full;if(namespaced){s.ns=ns;s.path=path;}it=sections.emplace(key,s).first;order.push_back(key);}
+    if(it==sections.end()){Section s;s.name=full;s.path=path;if(namespaced){s.ns=ns;}it=sections.emplace(key,s).first;order.push_back(key);}
     current=&it->second;
     if(!isCommandListSection(name)&&!inList(name,regularSections()))warn(path,"未知的段类型：["+name+"]");
     noEquals=isCommandListSection(name)||istarts(name,"ShaderRegex")||lower(name)=="profile";continue;}

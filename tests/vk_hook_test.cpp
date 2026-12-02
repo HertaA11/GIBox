@@ -273,8 +273,95 @@ static void defaultLibraryPackTrial(){
   assert(pack.namespaces.count("global\\region")&&pack.namespaces.count("global\\healthbar"));
   assert(pack.shaders.count({"customshader\\gimiv8\\rendertext","vs"}));
   assert(pack.manifest.at("gpuPublicAssets").type==ms::Json::Array);
+  libraries[1].stamp="host-extension";
+  libraries[1].files={
+   {"global\\healthbar",{"Libraries\\Conflict.ini","namespace = global\\HealthBar\n[Constants]\nglobal $health = 1\n",true}},
+   {"testextension",{"Libraries\\Extra.ini","namespace = TestExtension\n[Constants]\nglobal $extra = 2\n",true}},
+   {"testextension",{"libraries\\extra.ini","namespace = TestExtension\n[Constants]\nglobal $extra = 3\n",true}}
+  };
+  const auto program=publicIniProgram("fixture/default-public-libraries",libraries);
+  assert(program==publicIniProgram("fixture/default-public-libraries",libraries));
+  TintDevice device;
+  auto engine=publicLogic(device,program);
+  assert(engine->global("$health","global\\HealthBar")->value==-1.f);
+  assert(engine->global("$extra","TestExtension")->value==2.f);
+  assert(engine->texFxDrawLists[0]&&engine->texFxDrawLists[1]);
+  assert(engine->listSection("CommandList\\GIMIv8\\PrintText",""));
  }
  std::cout<<"Vulkan locked library package: PASS (namespace paths and compiled modules)\n";
+}
+static void publicRuntimeTrial(){
+ using ms::vkcap::Profiles;
+ auto& tracker=ms::vkcap::tracker();
+ const auto device=fake<VkDevice>(9701);
+ const auto queue=fake<VkQueue>(9702);
+ auto& dev=tintState().devices[device];
+ dev.upload.queued=true;dev.upload.usedFamily=1;
+ tintState().queues[queue]={device,1};
+ auto common=std::make_shared<PublicIni>();
+ common->files.push_back({"Libraries\\Shared.ini",R"ini(
+namespace = Shared
+[Constants]
+global $starts = 0
+global $ticks = 0
+global $post = 0
+$starts = $starts + 1
+[Present]
+$ticks = $ticks + 1
+post $post = $ticks
+)ini",true});
+ const std::string local=R"ini(
+[Constants]
+global $ticks = 0
+[Present]
+$ticks = $\Shared\ticks
+)ini";
+ TextureProgram texture;
+ texture.original.emplace();
+ texture.original->files.push_back({"",local});
+ texture.original->publicIni=common;
+ auto model=std::make_shared<ms::LogicSpec>();
+ model->files.push_back({"","",local});
+ SharedSkin skin;
+ skin.logic=model;skin.publicIni=common;
+ assert(texturePrograms.empty()&&sharedSkins.empty());
+ texturePrograms.push_back(std::move(texture));
+ sharedSkins.push_back(std::move(skin));
+ tracker.renderMods.push_back("CommonTexture");tracker.skinMods.push_back("CommonModel");
+ const auto oldTextures=std::atomic_load(&tracker.activeRenderMods),oldModels=std::atomic_load(&tracker.activeSkins);
+ const auto ready=tracker.routesReady.exchange(true);
+ const auto oldPresent=logicQueuePresent.load();
+ std::atomic_store(&tracker.activeRenderMods,std::make_shared<const Profiles>(Profiles{0}));
+ std::atomic_store(&tracker.activeSkins,std::make_shared<const Profiles>(Profiles{0}));
+ auto& running=dev.textureLogic[{textureKey(0),true}];
+ syncTextureLogic(dev,running,texturePrograms.front(),0,true);
+ auto& packed=dev.logic.try_emplace(model.get(),model,"",nullptr,ms::LogicDriver::Source::Live,
+                                   publicLogic(dev,common)).first->second.driver;
+ assert(running.engine.publicScope==dev.publicLogic);
+ logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_ERROR_OUT_OF_DATE_KHR;};
+ logicOnQueuePresent(queue,nullptr);
+ assert(dev.publicLogic->frameNumber==0);
+ logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
+ logicOnQueuePresent(queue,nullptr);
+ assert(dev.publicLogic->frameNumber==1&&packed.value("$ticks")==1.f);
+ assert(running.engine.globals.at("$ticks").value==1.f);
+ assert(dev.publicLogic->globals.at("$\\shared\\post").value==1.f);
+ assert(dev.publicLogic->globals.at("$\\shared\\starts").value==1.f);
+ std::atomic_store(&tracker.activeRenderMods,std::make_shared<const Profiles>());
+ logicOnQueuePresent(queue,nullptr);
+ assert(dev.textureLogic.empty()&&packed.value("$ticks")==2.f);
+ assert(dev.publicLogic->frameNumber==2&&dev.publicLogic->globals.at("$\\shared\\starts").value==1.f);
+ const auto prior=dev.publicLogic;
+ const auto fresh=publicLogic(dev,std::make_shared<const PublicIni>(*common));
+ assert(prior!=fresh&&fresh->frameNumber==0&&packed.value("$\\shared\\ticks")==2.f);
+ logicQueuePresent=oldPresent;
+ tracker.routesReady=ready;
+ std::atomic_store(&tracker.activeRenderMods,oldTextures);
+ std::atomic_store(&tracker.activeSkins,oldModels);
+ tintState().queues.erase(queue);tintState().devices.erase(device);
+ texturePrograms.clear();sharedSkins.clear();
+ tracker.renderMods.pop_back();tracker.skinMods.pop_back();
+ std::cout<<"Vulkan public INI: PASS (one Present, both backends, preserved scope on MOD removal, new library generation)\n";
 }
 static void pcRouteTrial(){
  using namespace ms;
@@ -1380,6 +1467,7 @@ int main(){
  attachmentFallbackTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();
+ publicRuntimeTrial();
  pcRouteTrial();
  vertexLayoutTrial();
  tintTrial();

@@ -243,6 +243,90 @@ static void publicComponents(){
 
 // HackerDXGI.cpp RunFrameActions: [Present] pre, input, transitions, frame_number++, the game's Present, [Present]
 // post. A key's run list runs when the key is dispatched, before its values are applied; its post part after them.
+static void publicScope(){
+ auto common=std::make_shared<Engine>();
+ common->load({{"Libraries\\Common.ini",R"ini(
+namespace = Common
+[Constants]
+global $starts = 0
+global persist $frames = 0
+global $completed = 0
+$starts = $starts + 1
+[Present]
+$frames = $frames + 1
+post $completed = $frames
+[ResourceAlias]
+[ResourceAtlas]
+filename = atlas.dds
+[CommandListPublish]
+ResourceAlias = ref ResourceAtlas
+[CommandListPaint]
+ps-t0 = ref ResourceAlias
+)ini",true},{"Libraries\\Nested.ini",R"ini(
+namespace = Nested
+[CommandListNested]
+run = CommandList\Common\Publish
+)ini",true}},true);
+ common->start();
+ const std::string vars=R"ini(
+[Constants]
+global $private = 0
+[Present]
+$private = $\Common\frames
+)ini";
+ Engine first,second;
+ first.linkPublic(common);second.linkPublic(common);
+ first.load({{"",vars+R"ini(
+[ResourcePrivate]
+filename = local.dds
+[TextureOverridePublish]
+hash = aa
+run = CommandList\Nested\Nested
+[TextureOverridePrivate]
+hash = bb
+$\Common\frames = 123
+Resource\Common\Alias = ref ResourcePrivate
+[TextureOverrideRejected]
+hash = dd
+$\Common\frames = 999
+Resource\Common\Alias = null
+run = CommandList\Missing\Nope
+)ini"}},true);
+ second.load({{"",vars+R"ini(
+[TextureOverridePaint]
+hash = cc
+run = CommandList\Common\Paint
+)ini"}},true);
+ first.start();second.start();
+ CHECK_EQ(var(*common,"$\\common\\starts"),1.f);
+ CHECK(first.global("$\\common\\frames","")==second.global("$\\common\\frames",""));
+ CHECK(first.global("$private","")!=second.global("$private",""));
+ common->beginFrame(0.1);first.frame(0.1);second.frame(0.1);
+ CHECK_EQ(var(first,"$private"),1.f);CHECK_EQ(var(second,"$private"),1.f);
+ CHECK_EQ(var(*common,"$\\common\\completed"),0.f);
+ common->advanceFrame();common->finishFrame();
+ CHECK_EQ(var(*common,"$\\common\\completed"),1.f);
+ auto draw=[](Engine& engine,uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)}},{"ib"});
+  info.live=true;
+  return engine.draw(info);
+ };
+ CHECK(!draw(first,0xaa).unsupported);
+ const auto painted=draw(second,0xcc);
+ CHECK(!painted.unsupported&&painted.bindings.count("ps-t0"));
+ if(painted.bindings.count("ps-t0")){CHECK_EQ(painted.bindings.at("ps-t0").resource,"resource\\common\\atlas");}
+ common->persistDirty=false;
+ CHECK(draw(first,0xdd).unsupported);
+ CHECK(!common->persistDirty&&var(*common,"$\\common\\frames")==1.f);
+ CHECK(!draw(second,0xcc).unsupported);
+ CHECK(!draw(first,0xbb).unsupported);
+ CHECK(draw(second,0xcc).unsupported); // The GPU plan cannot resolve an asset from the other MOD.
+ CHECK(common->persistDirty&&var(*common,"$\\common\\frames")==123.f);
+ first.releasePublicReferences();
+ const auto released=draw(second,0xcc);
+ CHECK(!released.unsupported&&released.bindings.at("ps-t0").kind==Ref::Null);
+}
+
 static void timing(){
  Engine e=loaded({{"","[Constants]\nglobal $f = -1\nglobal $g = -1\nglobal $k = 0\nglobal $seen = -1\nglobal $seenpost = -1\nglobal $atdraw = -1\n"
   "[Present]\n$f = frame_number\npost $g = frame_number\n[KeyK]\nkey = VK_A\ntype = activate\n$k = 1\nrun = CommandListKeyRun\n"
@@ -446,7 +530,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

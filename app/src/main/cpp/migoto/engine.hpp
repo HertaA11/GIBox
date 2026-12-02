@@ -15,6 +15,7 @@
 #pragma once
 #include "expr.hpp"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cfloat>
 #include <cmath>
@@ -37,9 +38,10 @@ namespace migoto {
 // hash, or a mod [Resource] section (its lowercase namespaced name).
 struct Ref {
  enum Kind {None,Null,Game,Mod} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
+ uint64_t owner=0;
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
 
@@ -92,17 +94,20 @@ struct DrawResult {
 struct Event {enum Kind {Assign,Branch,Run,Bind,Draw,Skip,Abort,Match,Key,Unported} kind;std::string where,detail;float before=0,after=0;};
 
 class Engine;
+using ResourceBindings=std::map<std::string,Ref>;
 struct DrawUndo {
  Engine* engine=nullptr;
  bool persistDirty=false;
+ bool publicPersistDirty=false;
  std::map<Var*,float> vars;
  std::map<std::pair<int,char>,std::optional<float>> params;
- std::map<std::string,std::optional<Ref>> resources;
+ std::map<std::pair<ResourceBindings*,std::string>,std::optional<Ref>> resources;
  DrawUndo()=default;
  DrawUndo(const DrawUndo&)=delete;
  DrawUndo& operator=(const DrawUndo&)=delete;
  ~DrawUndo();
  void begin(Engine&);
+ void remember(ResourceBindings&,const std::string&);
  void commit(){engine=nullptr;}
 };
 struct RunState;
@@ -148,7 +153,10 @@ public:
  std::vector<KeySection> keys;
  std::map<std::pair<int,char>,float> params;
  std::map<std::string,Ref> contextBindings;                   // slots set outside a draw (Present, keys)
- std::map<std::string,Ref> customResources;                   // what `ResourceX = ref ps-t0` left in a [Resource]
+ ResourceBindings customResources;                           // what `ResourceX = ref ps-t0` left in a [Resource]
+ std::shared_ptr<Engine> publicScope;
+ uint64_t resourceOwner=0;
+ std::set<std::string> publicOverrides;                       // enabled public rules already routed by the adapter
  std::map<std::string,float> host;                            // host keyword values the adapter provides
  std::function<float()> uniform;                              // [0,1) for random(); upstream seeds from frame and clock
  double nowSeconds=0;float frameTime=0,fps=0;uint64_t frameNumber=0;bool persistDirty=false;
@@ -164,13 +172,51 @@ public:
  void warning(const std::string& where,const std::string& m){diag.add(Diagnostic::Warning,where,m);}
 
  // ---- lookups
- Var* global(const std::string& lowName,const std::string& ns){if(!ns.empty()){auto it=globals.find(namespacedVar(lowName,ns));if(it!=globals.end())return &it->second;}
+ Var* privateGlobal(const std::string& lowName,const std::string& ns){if(!ns.empty()){auto it=globals.find(namespacedVar(lowName,ns));if(it!=globals.end())return &it->second;}
   auto it=globals.find(lowName);return it==globals.end()?nullptr:&it->second;}
+ Var* global(const std::string& lowName,const std::string& ns){
+  if(auto* var=privateGlobal(lowName,ns)){return var;}
+  return publicScope?publicScope->privateGlobal(lowName,ns):nullptr;
+ }
+ void linkPublic(std::shared_ptr<Engine> shared){
+  static std::atomic<uint64_t> nextOwner{1};
+  publicScope=std::move(shared);
+  if(publicScope){
+   resourceOwner=nextOwner.fetch_add(1,std::memory_order_relaxed);
+   nowSeconds=publicScope->nowSeconds;frameTime=publicScope->frameTime;
+   fps=publicScope->fps;frameNumber=publicScope->frameNumber;
+  }
+ }
+ void releasePublicReferences(){
+  if(!publicScope)return;
+  auto& refs=publicScope->customResources;
+  for(auto it=refs.begin();it!=refs.end();){
+   if(it->second.owner==resourceOwner){it=refs.erase(it);}
+   else{++it;}
+  }
+ }
+ void dirty(Var* var){
+  if(!(var->flags&VarPersist))return;
+  if(publicScope&&publicScope->privateGlobal(var->name,"")==var){publicScope->persistDirty=true;}
+  else{persistDirty=true;}
+ }
  template<class Map>typename Map::mapped_type* bySection(Map& m,const std::string& name,const std::string& ns){std::string n;
   if(!ns.empty()&&namespacedSection(name,ns,n)){auto it=m.find(lower(n));if(it!=m.end())return &it->second;}
   auto it=m.find(lower(name));return it==m.end()?nullptr:&it->second;}
- ListSection* listSection(const std::string& name,const std::string& ns){auto* p=bySection(lists,name,ns);return p?p->get():nullptr;}
- std::string resourceKey(const std::string& name,const std::string& ns){auto* r=bySection(resources,name,ns);return r?lower(r->name):std::string();}
+ ListSection* listSection(const std::string& name,const std::string& ns){
+  if(auto* p=bySection(lists,name,ns)){return p->get();}
+  if(publicScope){if(auto* p=bySection(publicScope->lists,name,ns)){return p->get();}}
+  return nullptr;
+ }
+ std::string resourceKey(const std::string& name,const std::string& ns){
+  auto* r=bySection(resources,name,ns);
+  if(!r&&publicScope){r=bySection(publicScope->resources,name,ns);}
+  return r?lower(r->name):std::string();
+ }
+ ResourceBindings& resourceBindings(const std::string& key){
+  if(publicScope&&publicScope->resources.count(key)&&!resources.count(key)){return publicScope->customResources;}
+  return customResources;
+ }
  std::vector<const TextureOverride*> matches(uint32_t hash,const DrawInfo* d){std::vector<const TextureOverride*> out;auto it=overrides.find(hash);if(it==overrides.end())return out;
   for(auto& t:it->second){
    if(d&&d->live&&!t.vulkanMatch.empty()&&t.vulkanMatch!=d->vulkanMatch)continue;
@@ -183,20 +229,27 @@ public:
   return out;}
  std::vector<const TextureOverride*> boundMatches(const Ref& ref,const DrawInfo* d,const std::string& slot){
   auto out=ref.hashKnown?matches(ref.hash,d):std::vector<const TextureOverride*>{};
+  const auto ordered=[](const auto* a,const auto* b){return std::tie(a->priority,a->name)<std::tie(b->priority,b->name);};
+  if(ref.hashKnown&&publicScope&&!publicOverrides.empty()){
+   const auto local=out.size();
+   for(auto* rule:publicScope->matches(ref.hash,d)){if(publicOverrides.count(rule->name)){out.push_back(rule);}}
+   if(out.size()!=local){std::sort(out.begin(),out.end(),ordered);}
+  }
   if(!d||d->vulkanSlotMatches.empty())return out;
   const auto aliases=d->vulkanSlotMatches.find(slot);
   const auto prior=d->bindings.find(slot);
   if(aliases==d->vulkanSlotMatches.end()||prior==d->bindings.end()||!(prior->second==ref))return out;
-  for(const auto& [hash,name]:aliases->second){
-   const auto rules=overrides.find(hash);
-   if(rules==overrides.end())continue;
-   for(const auto& rule:rules->second){
-    if(rule.name!=name)continue;
-    // The Vulkan adapter already verified the selector and draw range for this slot.
-    if(std::find(out.begin(),out.end(),&rule)==out.end()){out.push_back(&rule);}
-   }
+  for(const auto& alias:aliases->second){
+   const auto append=[&](const auto& source){
+    if(auto rules=source.find(alias.first);rules!=source.end())for(const auto& rule:rules->second){
+     // The Vulkan adapter already verified the selector and draw range for this slot.
+     if(rule.name==alias.second&&std::find(out.begin(),out.end(),&rule)==out.end()){out.push_back(&rule);}
+    }
+   };
+   append(overrides);
+   if(publicScope&&publicOverrides.count(alias.second)){append(publicScope->overrides);}
   }
-  std::sort(out.begin(),out.end(),[](const auto* a,const auto* b){return std::tie(a->priority,a->name)<std::tie(b->priority,b->name);});
+  std::sort(out.begin(),out.end(),ordered);
   return out;
  }
 
@@ -229,6 +282,9 @@ public:
  // One presented frame. Draws of the frame come before it (draw()); input queued since the last frame is dispatched
  // after [Present] pre, like DispatchInputEvents in RunFrameActions.
  void frame(double seconds);
+ void beginFrame(double seconds);
+ void advanceFrame();
+ void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  void keyUp(const std::string& section){queue(section,Input::Up);}
@@ -251,6 +307,7 @@ public:
  void runList(CommandList& l,RunState& s,bool recursive=true){
   if(!l.unavailable.empty()){
    if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(l.unavailable);}
+   else{diag.add(Diagnostic::Notice,l.section,l.unavailable);}
    return;
   }
   if(s.recursion>maxRecursion){
@@ -275,7 +332,7 @@ public:
  void updateTransitions(){
   for(auto it=paramTransitions.begin();it!=paramTransitions.end();){params[it->first]=step(it->second,nowSeconds);if(it->second.time==-1)it=paramTransitions.erase(it);else ++it;}
   for(auto it=varTransitions.begin();it!=varTransitions.end();){float v=step(it->second,nowSeconds);
-   if(it->first->value!=v){note(Event::Assign,"transition",it->first->name,it->first->value,v);it->first->value=v;if(it->first->flags&VarPersist)persistDirty=true;}
+   if(it->first->value!=v){note(Event::Assign,"transition",it->first->name,it->first->value,v);it->first->value=v;dirty(it->first);}
    if(it->second.time==-1)it=varTransitions.erase(it);else ++it;}
   auto pending=pendingPost;pendingPost.clear();for(auto* l:pending){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(*l,s);}}
  float currentOrTarget(Var* v){auto it=varTransitions.find(v);return it!=varTransitions.end()&&it->second.time!=-1?it->second.target:v->value;}
@@ -301,17 +358,27 @@ private:
  float staticValue(const std::string& text,const std::string& ns,const std::string& where,bool& ok);
 };
 
-inline void DrawUndo::begin(Engine& owner){if(engine==&owner)return;engine=&owner;persistDirty=engine->persistDirty;}
+inline void DrawUndo::begin(Engine& owner){
+ if(engine==&owner)return;
+ engine=&owner;persistDirty=owner.persistDirty;
+ publicPersistDirty=owner.publicScope&&owner.publicScope->persistDirty;
+}
+inline void DrawUndo::remember(ResourceBindings& refs,const std::string& key){
+ const auto old=refs.find(key);
+ resources.try_emplace({&refs,key},old==refs.end()?std::nullopt:std::optional<Ref>(old->second));
+}
 inline DrawUndo::~DrawUndo(){
  if(!engine)return;
  for(const auto& [var,value]:vars){var->value=value;}
  for(const auto& [key,value]:params){
   if(value){engine->params.find(key)->second=*value;}else{engine->params.erase(key);}
  }
- for(auto& [key,value]:resources){
-  if(value){engine->customResources.find(key)->second=std::move(*value);}else{engine->customResources.erase(key);}
+ for(auto& [entry,value]:resources){
+  auto& [refs,key]=entry;
+  if(value){refs->insert_or_assign(key,std::move(*value));}else{refs->erase(key);}
  }
  engine->persistDirty=persistDirty;
+ if(engine->publicScope){engine->publicScope->persistDirty=publicPersistDirty;}
 }
 
 // ------------------------------------------------------------------ commands
@@ -324,7 +391,7 @@ struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=n
   if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
   float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
   if(s.undo){s.undo->vars.try_emplace(var,var->value);}
-  float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if((var->flags&VarPersist)&&v!=b)s.e.persistDirty=true;}};
+  float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if(v!=b){s.e.dirty(var);}}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
@@ -333,6 +400,13 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   if(together){bool saved=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=saved;}
   else s.e.runList(s.post?target->post:target->pre,s);}};
+inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
+ if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
+ const auto reason=line+"：公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定";
+ if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(reason);}
+ else{s.e.diag.add(Diagnostic::Notice,line,reason);}
+ return false;
+}
 // Packed-model clients declare which references a public material application consumes.
 struct MaterialCall:Command {
  std::map<std::string,std::string> fields;
@@ -340,15 +414,17 @@ struct MaterialCall:Command {
   if(!s.draw||!s.bindings)return;
   s.material.clear();
   for(const auto& [name,source]:fields){
-   const auto& refs=startsWith(source,"resource")?s.e.customResources:*s.bindings;
+   const auto& refs=startsWith(source,"resource")?s.e.resourceBindings(source):*s.bindings;
    const auto at=refs.find(source);
+   if(at!=refs.end()&&!resourceVisible(s,at->second,line))return;
    s.material[name]=at!=refs.end()&&at->second.kind==Ref::Mod?at->second:Ref{Ref::Null,0,{}};
   }
   // ORFix Clear also clears the GIMI named inputs, for all three entry paths.
   for(const auto& source:s.e.materialResources){
-   auto at=s.e.customResources.find(source);
-   if(at==s.e.customResources.end())continue;
-   if(s.undo)s.undo->resources.try_emplace(source,at->second);
+   auto& refs=s.e.resourceBindings(source);
+   auto at=refs.find(source);
+   if(at==refs.end())continue;
+   if(s.undo){s.undo->remember(refs,source);}
    at->second=Ref{Ref::Null,0,{}};
   }
  }
@@ -397,23 +473,28 @@ struct CustomShaderRun:Command {
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
+ bool vulkanCopies=false;
  bool copies()const{return copyOption||(dstResource&&!reference&&src!="null");}
  Ref resolve(RunState& s){if(src=="null")return Ref{Ref::Null,0,{}};
   if(slotName(src)||src=="this"){std::string slot=src=="this"?s.thisSlot:src;auto it=s.bindings->find(slot);return it==s.bindings->end()?Ref{}:it->second;}
-  auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;
+  const auto& refs=s.e.resourceBindings(src);
+  auto c=refs.find(src);if(c!=refs.end())return c->second;
+  if(&refs!=&s.e.customResources&&s.e.publicScope->resources.at(src).values.empty())return Ref{Ref::Null,0,{}};
   if(s.e.preparedCopies.count(src)||s.e.materialResources.count(src))return Ref{Ref::Null,0,{}};
   return Ref::mod(src);}
  void run(RunState& s)override{
   const auto& from=src=="this"?s.thisSlot:src;
   const auto& to=dst=="this"?s.thisSlot:dst;
-  if(s.result&&s.draw&&s.draw->live&&(outputSlot(from)||outputSlot(to))){
-   s.result->unsupported=true;
-   s.result->unsupportedCommands.push_back(where+" "+line+"：当前 Vulkan 绘制无法安全访问颜色或深度附件");
+  if((vulkanCopies||(s.draw&&s.draw->live))&&(outputSlot(from)||outputSlot(to))){
+   const auto reason=where+" "+line+"：当前 Vulkan 无法安全访问颜色或深度附件";
+   if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(reason);}
+   else{s.e.diag.add(Diagnostic::Notice,where,reason);}
    return;
   }
   Ref r=resolve(s);
+  if(!resourceVisible(s,r,where))return;
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
-  if(s.e.referenceOnly){
+  if(vulkanCopies){
    if(copies()&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
     if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
@@ -423,14 +504,19 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
       s.result->unsupported=true;
       s.result->unsupportedCommands.push_back(where+" "+line+"：源资源无法提前复制，需在 Vulkan 渲染通道外执行");
      }
+     else{s.e.diag.add(Diagnostic::Notice,where,line+"：源资源无法提前复制，当前没有 Vulkan 复制上下文");}
      return;
     }
    }
   }
   if(dstResource){
-   const auto old=s.e.customResources.find(to);
-   if(s.undo){s.undo->resources.try_emplace(to,old==s.e.customResources.end()?std::nullopt:std::optional<Ref>(old->second));}
-   s.e.customResources[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
+   auto& refs=s.e.resourceBindings(to);
+   if(&refs!=&s.e.customResources&&
+      (r.kind==Ref::Game||(r.kind==Ref::Mod&&s.e.resources.count(r.resource)))){
+    r.owner=s.e.resourceOwner;
+   }
+   if(s.undo){s.undo->remember(refs,to);}
+   refs[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
   }
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
@@ -552,9 +638,9 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(!referenceOnly){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
    else{c->target=listSection(val,ns);}
    add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
-  if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
-   if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
-    limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+  if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){
+   auto* local=bySection(lists,val,ns);
+   ListSection* t=local?local->get():nullptr;
    if(!t&&!materialCalls.empty()){
     auto material=materialCalls.find(val);
     if(material!=materialCalls.end()){
@@ -562,6 +648,9 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
      add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;
     }
    }
+   if(!t){t=listSection(val,ns);}
+   if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
+    limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
    if(!t){
     if(!referenceOnly)return false;
     auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
@@ -592,7 +681,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
  // Resource copy directive: dst = [options] src.
  {bool dstResource=istarts(key,"resource");if(dstResource||slotName(key)||key=="this"){
    static const std::set<std::string> options={"ref","reference","copy","copy_desc","unless_null","raw","stereo","mono","stereo2mono","set_viewport","no_view_cache","resolve_msaa"};
-   auto c=std::make_shared<Bind>();c->where=where;c->line=line.raw;c->ns=ns;
+   auto c=std::make_shared<Bind>();c->where=where;c->line=line.raw;c->ns=ns;c->vulkanCopies=referenceOnly;
    std::string rest=val;
    for(;;){
     size_t space=rest.find(' ');const auto option=rest.substr(0,space);
@@ -713,8 +802,10 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
    for(auto& l:s.lines)if(l.hasEquals&&!r.values.count(lower(l.key)))r.values[lower(l.key)]=l.val;
    resources[kv.first]=r;}
   else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
-   regexNamespaces.insert(lower(s.ns));
-   diag.add(Diagnostic::Notice,"["+s.name+"]","公共组件依赖 D3D ShaderRegex，当前没有等价 Vulkan 着色器修改");
+   const auto name=lower(s.name);
+   if(name.find(".pattern.replace")!=name.npos&&regexNamespaces.insert(lower(s.ns)).second){
+    diag.add(Diagnostic::Notice,s.ns,"公共组件依赖 D3D ShaderRegex，当前没有等价 Vulkan 着色器修改");
+   }
   }
   else if((!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex"))limitation("["+s.name+"]","着色器覆盖需要游戏的 D3D 着色器，Android 上不运行");
   else if(istarts(s.name,"Pool")||istarts(s.name,"Preset"))limitation("["+s.name+"]","未移植");}
@@ -781,9 +872,19 @@ inline void Engine::deactivate(Preset& p){
  if(p.run){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(p.run->post,s);}}
 
 inline void Engine::frame(double seconds){
+ beginFrame(seconds);
+ advanceFrame();
+ finishFrame();
+}
+inline void Engine::beginFrame(double seconds){
  frameTime=float(seconds-nowSeconds);nowSeconds=seconds;if(frameTime>0)fps=1.0f/frameTime;
+ if(publicScope&&publicScope->nowSeconds==seconds){
+  frameTime=publicScope->frameTime;fps=publicScope->fps;frameNumber=publicScope->frameNumber;
+ }
  auto present=lists.find("present");
- {RunState s(*this);s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->pre,s);}
+ RunState s(*this);s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->pre,s);
+}
+inline void Engine::advanceFrame(){
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
   if(k.type=="cycle"){
@@ -808,21 +909,26 @@ inline void Engine::frame(double seconds){
   else if(k.type=="hold")deactivate(p);}
  updateTransitions();
  frameNumber++;   // G->frame_no++ at the end of RunFrameActions, before the game's Present
- {RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);}}
+}
+inline void Engine::finishFrame(){
+ auto present=lists.find("present");
+ RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);
+}
 
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> attachmentUndo;
- if(!undo&&d.live&&hasAttachmentCommands){undo=&attachmentUndo.emplace();}
+ if(!undo&&d.live&&(hasAttachmentCommands||publicScope)){undo=&attachmentUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
    if(!istarts(name,"ShaderOverride"))continue;
-   if(auto at=lists.find(lower(name));at!=lists.end()){runList(s.post?at->second->post:at->second->pre,s);}
+   if(auto* list=listSection(name,"")){runList(s.post?list->post:list->pre,s);}
   }
  };
- auto* regex=d.shaderRegex?texFxDrawLists[d.shaderRegexOutline]:nullptr;
- const float outlineOverride=regex&&texFxOutlineOverride?texFxOutlineOverride->value:0;
+ const auto& effects=publicScope&&publicScope->texFxDrawLists[d.shaderRegexOutline]?*publicScope:*this;
+ auto* regex=d.shaderRegex?effects.texFxDrawLists[d.shaderRegexOutline]:nullptr;
+ const float outlineOverride=regex&&effects.texFxOutlineOverride?effects.texFxOutlineOverride->value:0;
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
  RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
@@ -840,8 +946,8 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
   if(regex){
    s.aborted=false;
    runList(regex->post,s);
-   if(texFxOutlineOverride){texFxOutlineOverride->value=outlineOverride;}
-   if(texFxDrawCleanup){runList(texFxDrawCleanup->post,s);}
+   if(effects.texFxOutlineOverride){effects.texFxOutlineOverride->value=outlineOverride;}
+   if(effects.texFxDrawCleanup){runList(effects.texFxDrawCleanup->post,s);}
   }
  }
  r.skip=skip;

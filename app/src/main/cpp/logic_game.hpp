@@ -83,10 +83,11 @@ public:
  // persisted: the persist variables saved for this model, by full name (persistent()); others are ignored, as upstream
  // ignores d3dx_user.ini lines for variables that are not persist.
  explicit LogicDriver(const LogicSpec& s,const std::map<std::string,float>& persisted={},Source source=Source::Replay,
-                      const std::vector<migoto::IniFile>& libraries={}):spec(s){
+                      const std::vector<migoto::IniFile>& libraries={},std::shared_ptr<migoto::Engine> publicScope={}):spec(s){
   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
   std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
   files.insert(files.end(),libraries.begin(),libraries.end());
+  engine.linkPublic(std::move(publicScope));
   engine.materialCalls=spec.materialCalls;engine.load(files);engine.start(persisted);
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
@@ -95,6 +96,7 @@ public:
    draws();
   }}
  void present(double seconds){engine.frame(seconds);stats.presents++;}
+ void releasePublicReferences(){engine.releasePublicReferences();}
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
  RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
   auto r=engine.draw(d,undo);
@@ -204,7 +206,7 @@ public:
   return out;}
  // An outside choice (the App's outfit selection, until keys reach the core): the variable as the main INI names it.
  // False when the logic has no such variable. The next tick's draws see it.
- bool set(const std::string& name,int value){std::string low=name;for(auto& c:low)if(c>='A'&&c<='Z')c=char(c-'A'+'a');migoto::Var* v=engine.global(low,spec.mainNs);if(!v)return false;
+ bool set(const std::string& name,int value){std::string low=name;for(auto& c:low)if(c>='A'&&c<='Z')c=char(c-'A'+'a');migoto::Var* v=engine.privateGlobal(low,spec.mainNs);if(!v)return false;
   if(v->value!=float(value)){v->value=float(value);if(v->flags&migoto::VarPersist)engine.persistDirty=true;}return true;}
  // A press of a [Key] the model lists (cycle or toggle): down and up, dispatched in the next Present after its pre list,
  // as upstream dispatches input; the key's condition, run lists, transitions and assignments are the core's. False
