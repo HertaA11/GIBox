@@ -55,6 +55,7 @@ struct DrawInfo {
  bool live=false;
  bool shaderParams=false;
  bool shaderRegex=false;
+ bool shaderRegexOutline=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
@@ -202,6 +203,9 @@ public:
  // ---- loading
  bool referenceOnly=false;
  bool hasAttachmentCommands=false;
+ std::array<ListSection*,2> texFxDrawLists{};
+ ListSection* texFxDrawCleanup=nullptr;
+ Var* texFxOutlineOverride=nullptr;
  std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
  std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
  void load(const std::vector<IniFile>& files,bool vulkanShaders=false);
@@ -297,7 +301,7 @@ private:
  float staticValue(const std::string& text,const std::string& ns,const std::string& where,bool& ok);
 };
 
-inline void DrawUndo::begin(Engine& owner){engine=&owner;persistDirty=engine->persistDirty;}
+inline void DrawUndo::begin(Engine& owner){if(engine==&owner)return;engine=&owner;persistDirty=engine->persistDirty;}
 inline DrawUndo::~DrawUndo(){
  if(!engine)return;
  for(const auto& [var,value]:vars){var->value=value;}
@@ -694,6 +698,15 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
  for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||
   (!vulkanShaders&&(istarts(s.name,"ShaderOverride")||customShaderSection(s.name)))||istarts(s.name,"ShaderRegex")||istarts(s.name,"Clear"))continue;
   auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;lists[kv.first]=std::move(ls);}
+ for(const auto& file:files)if(file.texFxLifecycle){
+  const auto projected=[&](const char* name)->ListSection*{
+   const auto* section=ini.find(name);
+   return section&&section->path==file.path?listSection(name,""):nullptr;
+  };
+  texFxDrawLists={projected("CommandList\\TexFx\\GIBoxMaterialDraw"),projected("CommandList\\TexFx\\GIBoxOutlineDraw")};
+  texFxDrawCleanup=projected("CommandList\\TexFx\\GIBoxEndDraw");
+  texFxOutlineOverride=global("$outline_mode_supercide","TexFx");
+ }
  for(auto& kv:ini.sections){const Section& s=kv.second;
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
    r.shortName=s.ns.empty()?s.name:std::string(p)+s.name.substr(std::string(p).size()+s.ns.size()+2);
@@ -808,14 +821,29 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
    if(auto at=lists.find(lower(name));at!=lists.end()){runList(s.post?at->second->post:at->second->pre,s);}
   }
  };
+ auto* regex=d.shaderRegex?texFxDrawLists[d.shaderRegexOutline]:nullptr;
+ const float outlineOverride=regex&&texFxOutlineOverride?texFxOutlineOverride->value:0;
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
  RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
- shaders(pre);for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
+ shaders(pre);
+ if(regex){runList(regex->pre,pre);}
+ for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
  r.preDraws=r.draws.size();const bool skip=r.skip;
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
- {RunState s(*this);s.material=std::move(pre.material);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;auto after=r.bindings;s.bindings=&after;for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");shaders(s);}
+ {
+  RunState s(*this);s.material=std::move(pre.material);s.post=true;s.draw=&d;s.result=&r;s.undo=undo;
+  auto after=r.bindings;s.bindings=&after;
+  for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
+  shaders(s);
+  if(regex){
+   s.aborted=false;
+   runList(regex->post,s);
+   if(texFxOutlineOverride){texFxOutlineOverride->value=outlineOverride;}
+   if(texFxDrawCleanup){runList(texFxDrawCleanup->post,s);}
+  }
+ }
  r.skip=skip;
  if(attachmentUndo&&!r.unsupported){attachmentUndo->commit();}
  return r;}

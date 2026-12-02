@@ -113,6 +113,151 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void texFxLifecycleTrial(){
+ const std::string root="third_party/gimi-libraries/Libraries/TexFx/";
+ ms::vkhook::LibraryPacks libraries{};
+ for(const auto* file:{"Config.ini","Main.ini","hic_sunt_dracones/DiffusePixelShaderRegex.ini",
+                       "hic_sunt_dracones/OutlinePixelShaderRegex.ini"}){
+  libraries[0].files.push_back({"texfx",{root+file,ms::text(root+file),true}});
+ }
+ const auto effects=ms::vkhook::texFxEffects(libraries);
+ assert(effects);
+ const std::string source=R"ini(
+[Constants]
+global persist $changed = 0
+[ResourceIB]
+[ResourceMask]
+[ResourceOutline]
+[ResourceAlias]
+[ResourceCallerIB]
+[TextureOverrideA]
+hash = 11223344
+handling = skip
+ResourceCallerIB = ref ib
+ib = ResourceIB
+$\TexFx\alpha = 1
+$\TexFx\glow = 0.5
+$\TexFx\bloom = 0.75
+$\TexFx\hue = 0.125
+$\TexFx\sat = -0.25
+$\TexFx\val = 0.375
+run = CommandList\TexFx\FO.E
+run = CommandList\TexFx\T
+ps-t69 = ResourceMask
+ps-t70 = ResourceOutline
+drawindexed = 3, 0, 0
+ps-t69 = null
+run = CommandList\TexFx\ForceOutline.Disable
+drawindexed = 3, 3, 0
+ib = ref ResourceCallerIB
+post ib = ResourceIB
+post drawindexed = 3, 6, 0
+[TextureOverrideB]
+hash = 11223345
+handling = skip
+ib = ResourceIB
+drawindexed = 3, 0, 0
+[TextureOverrideC]
+hash = 11223346
+handling = skip
+ib = ResourceIB
+run = CommandList\TexFx\FO.Enable
+ps-t69 = ResourceMask
+drawindexed = 3, 0, 0
+[TextureOverrideD]
+hash = 11223347
+handling = skip
+ib = ResourceIB
+run = CommandList\TexFx\ForceOutline.Enable
+ps-t70 = ResourceOutline
+drawindexed = 3, 0, 0
+run = CommandList\TexFx\FO.D
+drawindexed = 3, 3, 0
+run = CommandList\TexFx\FO.Disable
+drawindexed = 3, 6, 0
+[TextureOverrideRejected]
+hash = 11223348
+handling = skip
+ib = ResourceIB
+$changed = 1
+x68 = 5
+ResourceAlias = ref ResourceMask
+clear = o0
+drawindexed = 3, 0, 0
+)ini";
+ auto files=*effects;
+ files.insert(files.begin(),{"",source});
+ migoto::Engine engine;engine.load(files,true);engine.start();
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",source});
+ spec.resources={{"resourceib","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver skin(spec,{},ms::LogicDriver::Source::Live,*effects);
+
+ auto observed=[](uint32_t hash,bool outline){
+  migoto::DrawInfo d;d.live=true;d.shaderRegex=true;d.shaderRegexOutline=outline;
+  d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(hash);
+  return d;
+ };
+ auto draw=[&](uint32_t hash,bool outline){
+  const auto input=observed(hash,outline);
+  migoto::DrawUndo undo;
+  const auto raw=engine.draw(input,&undo);
+  assert(!raw.unsupported&&raw.skip);
+  const auto packed=skin.drawLive("Body",input);
+  assert(!packed.original&&packed.total==raw.draws.size()&&packed.pre==raw.preDraws);
+  assert(packed.effects.size()==raw.draws.size());
+  for(size_t i=0;i<raw.draws.size();i++){
+   assert(packed.effects[i].params==raw.draws[i].shaderRegex.params);
+   assert(packed.effects[i].textures==raw.draws[i].shaderRegex.textures);
+  }
+  undo.commit();
+  return packed;
+ };
+ for(bool outline:{false,true}){
+  const auto a=draw(0x11223344,outline);
+  assert(a.total==3&&a.pre==2);
+  const auto& first=a.effects.front();
+  const std::array<float,8> expected{42,0.5f,0.75f,1,0,0.125f,-0.25f,0.375f};
+  assert(first.params==expected&&first.hsvEnabled());
+  assert(first.textures[0]==migoto::Ref::mod("resourcemask")&&first.textures[1]==migoto::Ref::mod("resourceoutline"));
+  for(size_t i:{1u,2u}){
+   assert(a.effects[i].params[0]==34&&a.effects[i].params[3]==1);
+   assert(a.effects[i].textures[0].kind==migoto::Ref::None&&a.effects[i].textures[1]==first.textures[1]);
+  }
+  const auto b=draw(0x11223345,!outline);
+  assert(!b.effects.front()&&b.effects.front().params[3]==0&&!b.effects.front().hsvEnabled());
+  const auto c=draw(0x11223346,!outline);
+  assert(c.effects.front().params[0]==42&&c.effects.front().params[1]==1&&c.effects.front().params[2]==1);
+  assert(!c.effects.front().hsvEnabled());
+  const auto d=draw(0x11223347,outline);
+  assert(d.effects[0].params[0]==42&&d.effects[1].params[0]==34&&d.effects[2].params[0]==34);
+ }
+ const auto rejected=observed(0x11223348,true);
+ {
+  migoto::DrawUndo undo;
+  const auto before=engine.params;
+  const auto resources=engine.customResources;
+  assert(engine.draw(rejected,&undo).unsupported&&engine.persistDirty);
+  assert(engine.customResources.at("resourcealias")==migoto::Ref::mod("resourcemask"));
+  // A second planning entry must keep the original persistent state in the transaction.
+  engine.draw(rejected,&undo);
+  assert(before!=engine.params);
+  assert(engine.customResources.size()==resources.size()+1);
+ }
+ assert(!engine.persistDirty&&engine.globals.at("$changed").value==0&&!engine.customResources.count("resourcealias"));
+ assert(!engine.params.count({68,'x'}));
+ const auto fallback=skin.drawLive("Body",rejected);
+ assert(fallback.original&&fallback.total==0&&!fallback.unsupported.empty());
+ assert(!skin.persistChanged()&&skin.value("$changed")==0);
+ const auto good=observed(0x11223344,false);
+ {
+  migoto::DrawUndo undo;
+  assert(skin.drawLive("Body",good,&undo).total==3); // GPU planning can still reject the result.
+ }
+ assert(skin.value("$\\TexFx\\alpha")==0);
+ std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, per-draw snapshots, FO aliases and rollback)\n";
+}
 static void pcRouteTrial(){
  using namespace ms;
  pcdb::Mesh mesh;mesh.mesh="Body";mesh.avatar="avatar_test";mesh.vertices=100;mesh.subs={{0,120},{120,240}};
@@ -1215,6 +1360,7 @@ int main(){
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
+ texFxLifecycleTrial();
  pcRouteTrial();
  vertexLayoutTrial();
  tintTrial();

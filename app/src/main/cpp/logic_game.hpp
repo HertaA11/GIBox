@@ -75,9 +75,9 @@ class LogicDriver {
 public:
  enum class Source {Replay,Live};
  struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
-                  std::vector<std::string> unsupported;};
+                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;};
  using Bindings=std::map<std::string,migoto::Ref>;
- struct RelatedDraw {Bindings original;Bindings selected;};
+ struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
  // Refuses logic data it cannot match by (spec.unsupported); the runtime then keeps FrameLoop and logs why.
  // persisted: the persist variables saved for this model, by full name (persistent()); others are ignored, as upstream
@@ -96,9 +96,14 @@ public:
   }}
  void present(double seconds){engine.frame(seconds);stats.presents++;}
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
- RelatedDraw observe(const migoto::DrawInfo& d){
-  auto r=engine.draw(d);
-  if(!r.customShaders.empty()||r.unsupported)return {};
+ RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
+  auto r=engine.draw(d,undo);
+  if(!r.customShaders.empty()||r.unsupported){
+   auto problems=std::move(r.unsupportedCommands);
+   for(const auto& shader:r.customShaders){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}
+   if(problems.empty()){problems.push_back("蒙皮关联的 INI 命令无法执行");}
+   return {{},{},std::move(problems)};
+  }
   if(r.draws.empty())return {d.bindings,std::move(r.bindings)};
   // GIMI's Blend override issues one non-indexed draw for skinning. The converter takes the bindings at
   // that draw; Vulkan already computes the packed vertices with its own dispatch.
@@ -110,14 +115,26 @@ public:
  void useRelated(const std::string& name,const RelatedDraw& related){
   liveBindings[name]=related.original;
   current[name].bindings=related.selected;}
- LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d){
-  auto result=engine.draw(d);
+ LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
+  migoto::DrawUndo local;
+  auto result=engine.draw(d,undo?undo:&local);
   if(result.unsupported){
    LiveDraw fallback;
    fallback.unsupported=std::move(result.unsupportedCommands);
    return fallback;
   }
-  if(!result.customShaders.empty()||(!result.skip&&result.bindings!=d.bindings))return {};
+  auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
+  auto sameBindings=[&]{
+   auto same=[&](const Bindings& a,const Bindings& b){
+    return std::all_of(a.begin(),a.end(),[&](const auto& item){
+     if(effectSlot(item.first))return true;
+     const auto at=b.find(item.first);
+     return at!=b.end()&&at->second==item.second;
+    });
+   };
+   return same(result.bindings,d.bindings)&&same(d.bindings,result.bindings);
+  };
+  if(!result.customShaders.empty()||(!result.skip&&!sameBindings()))return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
@@ -131,17 +148,18 @@ public:
     if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
     const auto original=d.bindings.find(binding.first);
     if(original!=d.bindings.end()&&binding.second==original->second)continue;
+    if(effectSlot(binding.first))continue;
     if(result.skip&&!slots.count(binding.first)&&
-       ((d.shaderRegex&&(binding.first=="ps-t69"||binding.first=="ps-t70"))||unusedPixelBinding(binding.first,binding.second)
-        ||capturedPixelBinding(binding,draw.bindings,slots)))continue;
+       (unusedPixelBinding(binding.first,binding.second)||capturedPixelBinding(binding,draw.bindings,slots)))continue;
     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
    }
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
    if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
   }
-  liveBindings[part]=d.bindings;current[part]=std::move(result);
-  plan.signature=signature(part,true);
+  plan.callerEffect=std::move(result.shaderRegex);
+  plan.signature=signature(part,&result,&d.bindings);
+  if(!undo){local.commit();}
   return plan;}
  // The prebuilt choice (animation frame or outfit) the current selection matches; -1 when it matches none.
  int frame()const{return matched;}
@@ -161,8 +179,9 @@ public:
  // each with its kind, range and the identity of every field; "original|" first when the game's draw is not skipped.
  // A drawindexed of 0 indices, or one with ib = null, draws nothing and is not recorded (the converter's rules,
  // ModelConverter drawCalls).
- std::string signature(const std::string& part,bool live=false)const{auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||own==current.end())return "?";
-  const auto& r=own->second;std::vector<const migoto::IssuedDraw*> drawn;
+ std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
+  auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
+  const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
   for(auto& d:r.draws){if(!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
@@ -174,9 +193,10 @@ public:
     if(f.pass!=part){auto other=current.find(f.pass);b=nullptr;if(other!=current.end())b=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;}
     migoto::Ref ref;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=x->second;}
     if(live&&ref.kind==migoto::Ref::Game){
-     auto initial=liveBindings.find(f.pass);
-     if(initial!=liveBindings.end()){
-      auto slot=initial->second.find(f.slot);if(slot!=initial->second.end()&&slot->second==ref){ref={};}
+     const auto initial=liveBindings.find(f.pass);
+     const auto* bindings=f.pass==part?original:initial==liveBindings.end()?nullptr:&initial->second;
+     if(bindings){
+      const auto slot=bindings->find(f.slot);if(slot!=bindings->end()&&slot->second==ref){ref={};}
      }
     }
     out+=f.name+"="+identity(ref)+";";}
