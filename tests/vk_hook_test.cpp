@@ -363,6 +363,71 @@ $ticks = $\Shared\ticks
  tracker.renderMods.pop_back();tracker.skinMods.pop_back();
  std::cout<<"Vulkan public INI: PASS (one Present, both backends, preserved scope on MOD removal, new library generation)\n";
 }
+static void publicObservationTrial(){
+ using ms::vkcap::Profiles;
+ auto& tracker=ms::vkcap::tracker();
+ const auto device=fake<VkDevice>(9711);
+ const auto command=fake<VkCommandBuffer>(9712);
+ const auto graphics=fake<VkPipeline>(9713),compute=fake<VkPipeline>(9714);
+ constexpr std::array<uint32_t,4> module{0x07230203u,0x10000,0,1};
+ char hash[9]{};
+ std::snprintf(hash,sizeof hash,"%08x",ms::vkcap::crc32c(0,module.data(),sizeof(module)));
+ const std::string ps=std::string("hash = 00000000\nmatch_vulkan = ps:")+hash+"\n";
+ const std::string cs=std::string("hash = 00000000\nmatch_vulkan = cs:")+hash+"\n";
+ ms::vkhook::LibraryPacks libraries{};
+ libraries[1].stamp="observation";
+ libraries[1].files.push_back({"observations",{"Libraries\\Observe.ini",
+  "namespace = Observations\n[Constants]\nglobal $d = 0\nglobal $c = 0\nglobal $missing = 0\n"
+  "[ShaderOverrideRender]\n"+ps+"$d = vertex_count\npost $d = $d + 1\n"
+  "[ShaderOverrideUnavailable]\n"+ps+"$missing = 5\n$missing = cursor_x\n"
+  "[ShaderOverrideGpu]\n"+ps+"draw = 3, 0\n"
+  "[ShaderOverrideDispatch]\n"+cs+"$c = thread_group_count_x\npost $c = $c + 1\n",true}});
+ const auto program=publicIniProgram("fixture/observation-public-libraries",libraries);
+ assert(program->observedSections.size()==3);
+ auto& dev=tintState().devices[device];
+ tintState().commands.emplace(command,std::make_pair(device,TintCmd{}));
+ const uint64_t shader=9715,layout=9716;
+ tracker.shaderCreated(shader,module.data(),sizeof(module));
+ tracker.pipelineCreated(gpuHandle(graphics),layout,{{VK_SHADER_STAGE_FRAGMENT_BIT,shader}});
+ tracker.pipelineCreated(gpuHandle(compute),layout,{{VK_SHADER_STAGE_COMPUTE_BIT,shader}});
+ tracker.bindPipeline(gpuHandle(command),false,gpuHandle(graphics));
+ tracker.bindPipeline(gpuHandle(command),true,gpuHandle(compute));
+ const auto old=publicObservers;
+ const auto oldTextures=std::atomic_load(&tracker.activeRenderMods);
+ const auto oldDraw=gpuCmdDraw.load();
+ const auto oldDispatch=upCmdDispatch.load();
+ const bool oldRender=tracker.renderTextures,oldSkin=tracker.skinnedModel;
+ tracker.renderTextures=false;tracker.skinnedModel=false;
+ publicObservers=program;
+ std::atomic_store(&tracker.activeRenderMods,std::make_shared<const Profiles>(Profiles{0}));
+ gpuCmdDraw=+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){
+  const auto& engine=tintState().devices.at(fake<VkDevice>(9711)).publicLogic;
+  assert(engine&&engine->global("$d","Observations")->value==6.f&&engine->global("$missing","Observations")->value==0.f);
+ };
+ upCmdDispatch=+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t){
+  const auto& engine=tintState().devices.at(fake<VkDevice>(9711)).publicLogic;
+  assert(engine&&engine->global("$c","Observations")->value==4.f);
+ };
+ resourceOnCmdDraw(command,6,1,0,0);
+ skinOnCmdDispatch(command,4,1,1);
+ assert(dev.textureLogic.empty()&&dev.logic.empty());
+ assert(dev.publicLogic->global("$d","Observations")->value==7.f&&dev.publicLogic->global("$c","Observations")->value==5.f);
+ const auto warnings=tracker.takeTextureEvents();
+ assert(std::count_if(warnings.begin(),warnings.end(),[](const auto& event){
+  return event.first=="vulkan-public-observation"&&event.second.find("cursor_x")!=std::string::npos;
+ })==1);
+ tracker.bindPipeline(gpuHandle(command),false,0);
+ assert(!PublicPass(command,false).observed);
+ publicObservers=old;
+ gpuCmdDraw=oldDraw;upCmdDispatch=oldDispatch;
+ tracker.renderTextures=oldRender;tracker.skinnedModel=oldSkin;
+ std::atomic_store(&tracker.activeRenderMods,oldTextures);
+ tracker.pipelineDestroyed(gpuHandle(graphics));tracker.pipelineDestroyed(gpuHandle(compute));
+ tracker.shaderDestroyed(shader);
+ tracker.beginCommands(gpuHandle(command));
+ tintState().commands.erase(command);tintState().devices.erase(device);
+ std::cout<<"Vulkan public observation: PASS (draw and dispatch without a MOD match, pre/post, unknown host value rollback)\n";
+}
 static void pcRouteTrial(){
  using namespace ms;
  pcdb::Mesh mesh;mesh.mesh="Body";mesh.avatar="avatar_test";mesh.vertices=100;mesh.subs={{0,120},{120,240}};
@@ -1468,6 +1533,7 @@ int main(){
  texFxLifecycleTrial();
  defaultLibraryPackTrial();
  publicRuntimeTrial();
+ publicObservationTrial();
  pcRouteTrial();
  vertexLayoutTrial();
  tintTrial();

@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 #if (defined(__ANDROID__) && !defined(GIBOX_HOST_TEST)) || defined(GIBOX_VK_TINT_TEST)
@@ -175,12 +176,7 @@ void resourceOnCmdFillBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkDevic
  T().updated(gpuHandle(c),gpuHandle(b),o,n,nullptr);gpuCmdFillBuffer.load()(c,b,o,n,data);
 }
 bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw);
-void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance){
- std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
- if(T().inspectResources)T().observeResources(gpuHandle(c),false);
- if(T().renderTextures&&renderTextureDraw(c,{false,n,i,first,instance,0}))return;
- gpuCmdDraw.load()(c,n,i,first,instance);
-}
+void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance);
 template<class R>void resourceImageWrites(VkCommandBuffer c,VkImage dst,uint32_t n,const R* regions){
  if(regions&&T().gpuEnabled())for(uint32_t i=0;i<n;i++){
   const auto& r=regions[i].dstSubresource;T().imageChanged(gpuHandle(c),gpuHandle(dst),r.mipLevel,1,r.baseArrayLayer,r.layerCount);
@@ -383,8 +379,15 @@ struct IniGeometry {
 };
 using IniGeometryAsset=std::shared_ptr<const IniGeometry>;
 struct PublicIni {
+ struct Observer {
+  std::string section;
+  std::vector<ms::vkcap::ResourceMatch> terms;
+ };
  std::vector<migoto::IniFile> files;
  std::string persistFile;
+ std::array<std::unordered_map<uint32_t,std::vector<Observer>>,6> observers;
+ std::array<uint32_t,2> observerStages{};
+ std::set<std::string> observedSections;
  mutable std::shared_ptr<migoto::Engine> prepared;
 };
 struct TextureProgram {
@@ -748,6 +751,7 @@ struct TintDevice {
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<migoto::Engine> publicLogic;
  size_t publicDiagnostics=0;
+ std::set<std::string> observationWarnings;
  std::map<std::shared_ptr<const ms::AnimationSpec>,ms::FrameLoop> animationClocks;
  uint64_t renderFrame=0;
  double nextLogicStatus=0;
@@ -774,6 +778,7 @@ std::map<std::pair<uint32_t,uint32_t>,ms::vkcap::Profiles> pcSkinProfiles;
 ms::vkcap::Profiles explicitSkinProfiles;
 std::vector<SkinImage> sharedImages;
 std::vector<TextureProgram> texturePrograms;
+std::shared_ptr<const PublicIni> publicObservers;
 uint64_t textureKey(unsigned profile){return T().hotReload?texturePrograms.at(profile).resourceVersion:profile;}
 using ms::vkcap::Profiles;
 using ms::vkcap::RenderPerf;
@@ -2906,8 +2911,78 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   const auto saved=T().savedLogic(program->persistFile,"");
   replacement->start(saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
+  device.observationWarnings.clear();
  }
  return device.publicLogic;
+}
+struct PublicPass {
+ VkCommandBuffer command{};
+ std::shared_ptr<const PublicIni> program;
+ std::optional<migoto::DrawInfo> observed;
+ bool begun=false;
+ PublicPass(VkCommandBuffer cmd,bool compute) noexcept{
+  if(!publicObservers)return;
+  const auto stages=publicObservers->observerStages[compute];
+  if(!stages)return;
+  if(std::atomic_load(&T().activeRenderMods)->empty()&&std::atomic_load(&T().activeSkins)->empty())return;
+  try{
+   command=cmd;
+   const auto hashes=T().observationShaders(gpuHandle(command),compute,stages);
+   for(unsigned stage=compute?5:0;stage<(compute?6u:5u);++stage){
+    const auto& hash=hashes[stage];
+    if(!hash)continue;
+    const auto& routes=publicObservers->observers[stage];
+    const auto found=routes.find(*hash);
+    if(found==routes.end())continue;
+    for(const auto& route:found->second){
+     if(route.terms.size()>1&&!T().observationMatches(gpuHandle(command),compute,route.terms))continue;
+     if(!observed){observed.emplace();program=publicObservers;}
+     observed->shaderLists.push_back(route.section);
+    }
+   }
+   if(observed){std::sort(observed->shaderLists.begin(),observed->shaderLists.end());}
+  }catch(...){observed.reset();}
+ }
+ void run(bool post,std::initializer_list<std::pair<const char*,float>> facts={}) noexcept{
+  tintObserve([&](auto& state){
+   const auto found=state.commands.find(command);
+   if(found==state.commands.end())return;
+   if(!post){
+    observed->live=true;
+    for(const auto& [name,value]:facts){observed->call.emplace(name,value);}
+   }
+   auto& device=state.devices.at(found->second.first);
+   auto engine=publicLogic(device,program);
+   for(auto rule=observed->shaderLists.begin();rule!=observed->shaderLists.end();){
+    const auto reason=engine->observe(*rule,*observed,post);
+    if(reason.empty()){++rule;continue;}
+    auto& warnings=device.observationWarnings;
+    const auto message=*rule+"："+reason;
+    if(warnings.size()<32&&warnings.insert(message).second){T().noteTextureEvent("vulkan-public-observation",message);}
+    rule=observed->shaderLists.erase(rule);
+   }
+   begun=!observed->shaderLists.empty();
+  });
+ }
+ void draw(const ms::vkcap::RenderDraw& draw) noexcept{
+  if(!observed)return;
+  run(false,{{draw.indexed?"index_count":"vertex_count",float(draw.count)},
+             {draw.indexed?"first_index":"first_vertex",float(draw.first)},
+             {"instance_count",float(draw.instances)},{"first_instance",float(draw.firstInstance)}});
+ }
+ void dispatch(uint32_t x,uint32_t y,uint32_t z) noexcept{
+  if(!observed)return;
+  run(false,{{"thread_group_count_x",float(x)},{"thread_group_count_y",float(y)},{"thread_group_count_z",float(z)}});
+ }
+ ~PublicPass(){if(begun){run(true);}}
+};
+void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance){
+ std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ if(T().inspectResources)T().observeResources(gpuHandle(c),false);
+ const ms::vkcap::RenderDraw draw{false,n,i,first,instance,0};
+ PublicPass observation(c,false);observation.draw(draw);
+ if(T().renderTextures&&renderTextureDraw(c,draw))return;
+ gpuCmdDraw.load()(c,n,i,first,instance);
 }
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
  const auto result=logicQueuePresent.load()(queue,info);
@@ -3186,6 +3261,7 @@ void skinOnCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){
  bool issued=false;
  auto original=[&]{if(!issued){dispatch(cmd,x,y,z);issued=true;}};
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ PublicPass observation(cmd,true);observation.dispatch(x,y,z);
  if(T().inspectResources)T().observeResources(gpuHandle(cmd),true);
  if(!T().skinnedModel){original();return;}
  if(T().allSkins)T().computeDispatches.fetch_add(1,std::memory_order_relaxed);
@@ -4924,6 +5000,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  auto draw=cmdDrawIndexed.load();
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
+ PublicPass observation(command,false);observation.draw(render);
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
  if(texture&&texture->passthrough){draw(c,count,instances,first,baseVertex,firstInstance);return;}
  if(texture&&(texture->skip||!texture->vertices.empty()||texture->index)){executeTextureDraw(command,render,*texture);return;}
@@ -5339,6 +5416,34 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  if(program->files.empty())return {};
  program->prepared=std::make_shared<migoto::Engine>();
  program->prepared->load(program->files,true);
+ for(const auto& [key,section]:program->prepared->ini.sections){
+  if(!migoto::istarts(key,"ShaderOverride"))continue;
+  std::string selector;
+  bool specialized=false;
+  for(const auto& line:section.lines){
+   const auto name=migoto::lower(line.key);
+   if(name=="match_vulkan"){selector=migoto::lower(line.val);}
+   else if(name=="filter_index"||migoto::startsWith(name,"match_")){specialized=true;}
+  }
+  if(selector.empty()||specialized)continue;
+  auto terms=vkcap::resourceMatches(selector);
+  const auto* commands=program->prepared->listSection(key,"");
+  if(!terms||!commands||!migoto::observationCommands(*commands))continue;
+  const auto shader=std::find_if(terms->begin(),terms->end(),[](const auto& term){
+   return term.slot.kind==ResourceKind::Shader;
+  });
+  if(shader==terms->end())continue;
+  const bool compute=shader->slot.binding==VK_SHADER_STAGE_COMPUTE_BIT;
+  if(std::any_of(terms->begin(),terms->end(),[&](const auto& term){
+   if(term.slot.kind==ResourceKind::Shader){return (term.slot.binding==VK_SHADER_STAGE_COMPUTE_BIT)!=compute;}
+   return compute&&(term.slot.kind==ResourceKind::Index||term.slot.kind==ResourceKind::Vertex);
+  }))continue;
+  unsigned stage=0;
+  while((1u<<stage)!=shader->slot.binding)++stage;
+  program->observerStages[compute]|=shader->slot.binding;
+  program->observers[stage][shader->hash].push_back({section.name,std::move(*terms)});
+  program->observedSections.insert(key);
+ }
  try{T().rememberLogic(program->persistFile,{"",ms::readLogicPersist(program->persistFile,"")},false);}catch(const std::exception&){}
  cachedKey=key;cached=program;
  return cached;
@@ -5528,6 +5633,7 @@ struct TextureImport {
     if(!section.lines.empty()&&section.lines.front().file.empty()){original.mainNs=section.lines.front().ns;}
     const bool texture=migoto::istarts(section.name,"TextureOverride"),shader=migoto::istarts(section.name,"ShaderOverride");
     if(!texture&&!shader)continue;
+    if(shader&&original.publicIni&&componentPaths.count(section.path)&&original.publicIni->observedSections.count(source.first))continue;
     std::string hash,match,filter;
     for(const auto& line:section.lines){
      const auto key=migoto::lower(line.key);
@@ -6669,6 +6775,15 @@ std::vector<std::string> publishVulkanRegistry(bool enabled,bool unity,const std
  }
  texturePrograms.swap(next->textures);textureIBPrograms.swap(next->textureIB);
  indexTextureHashes();
+ publicObservers.reset();
+ for(const auto& skin:sharedSkins){
+  if(skin.publicIni&&!skin.publicIni->observedSections.empty()){publicObservers=skin.publicIni;break;}
+ }
+ if(!publicObservers)for(const auto& texture:texturePrograms){
+  if(texture.original&&texture.original->publicIni&&!texture.original->publicIni->observedSections.empty()){
+   publicObservers=texture.original->publicIni;break;
+  }
+ }
  ++T().registryVersion;
  T().setSkinReplacement(enabled,!unity,selected);T().setRenderReplacement(enabled,selected,fit);
  if(resetAnimation){

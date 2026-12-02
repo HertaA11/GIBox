@@ -548,10 +548,10 @@ private:
   if(pendingOverflow.count(command))return {};
   if(slot.kind==ResourceKind::Index){auto i=drawBindings.find(command);if(compute||i==drawBindings.end())return {};
    auto b=buffers.find(i->second.buffer);if(b==buffers.end()||b->second.generation!=i->second.generation)return {};
-   return bufferResource(command,{slot.kind,i->second.buffer,i->second.offset});}
+   return bufferResource(command,{slot.kind,i->second.buffer,i->second.offset},false,useMapped);}
   auto cmd=commands.find(command);if(cmd==commands.end())return {};
   const auto& record=cmd->second;
-  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding]):std::nullopt;
+  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding],false,useMapped):std::nullopt;
   const auto& bound=compute?record.compute:record.graphics;
   auto p=pipelines.find(bound.pipeline);if(p==pipelines.end())return {};
   if(slot.kind==ResourceKind::Shader){const auto stage=p->second.stages.find(slot.binding);
@@ -674,6 +674,21 @@ public:
  }
  std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot);
+ }
+ std::array<std::optional<uint32_t>,6> observationShaders(uintptr_t command,bool compute,uint32_t mask){
+  std::lock_guard<std::mutex> lock(m);
+  std::array<std::optional<uint32_t>,6> hashes{};
+  for(unsigned index=0;index<hashes.size();++index){
+   const uint32_t stage=1u<<index;
+   if(mask&stage){hashes[index]=resourceHash(command,compute,{ResourceKind::Shader,0,stage},false);}
+  }
+  return hashes;
+ }
+ bool observationMatches(uintptr_t command,bool compute,const std::vector<ResourceMatch>& terms){
+  std::lock_guard<std::mutex> lock(m);
+  return std::all_of(terms.begin(),terms.end(),[&](const auto& term){
+   return resourceHash(command,compute,term.slot,false)==term.hash;
+  });
  }
  std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);

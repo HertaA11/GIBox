@@ -134,6 +134,7 @@ struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
+ bool observing=false;
  std::map<std::string,Ref> material;
  std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
@@ -286,6 +287,7 @@ public:
  void advanceFrame();
  void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
+ std::string observe(const std::string& name,const DrawInfo& info,bool post);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  void keyUp(const std::string& section){queue(section,Input::Up);}
  void keyBack(const std::string& section){queue(section,Input::Back);}
@@ -527,6 +529,38 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
+// Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
+inline bool observationCommands(const ListSection& section){
+ std::set<const CommandList*> visiting;
+ std::set<const CommandList*> accepted;
+ const auto allowed=[&](const auto& self,const CommandList& list)->bool{
+  if(accepted.count(&list))return true;
+  if(!list.unavailable.empty()||visiting.size()>=Engine::maxRecursion||!visiting.insert(&list).second)return false;
+  for(const auto& command:list.commands)switch(command->kind()){
+   case Kind::Assign:
+    if(static_cast<const Assign&>(*command).param)return false;
+    break;
+   case Kind::If:{
+    const auto& branch=static_cast<const If&>(*command);
+    if(!self(self,branch.truePre)||!self(self,branch.falsePre)||
+       !self(self,branch.truePost)||!self(self,branch.falsePost))return false;
+    break;
+   }
+   case Kind::Run:{
+    const auto& run=static_cast<const RunList&>(*command);
+    if(!self(self,run.target->pre)||!self(self,run.target->post))return false;
+    break;
+   }
+   default:return false;
+  }
+  visiting.erase(&list);
+  accepted.insert(&list);
+  return true;
+ };
+ return (!section.pre.commands.empty()||!section.post.commands.empty())&&
+        allowed(allowed,section.pre)&&allowed(allowed,section.post);
+}
+
 // ------------------------------------------------------------------ context
 inline RunState::RunState(Engine& engine):e(engine){}
 inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
@@ -535,9 +569,15 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
   if(result){
    result->unsupported=true;
    if(n=="vs"||n=="ps"){result->unsupportedCommands.push_back(n+" 缺少经 Vulkan Shader hash 验证的 filter_index");}
+   else if(observing){result->unsupportedCommands.push_back(n+" 未在当前 Vulkan 观测中提供");}
   }
   e.limitation(n,"适配层未提供绘制调用的 "+n+"，按 0 读取");return 0;}
- auto it=e.host.find(n);if(it!=e.host.end())return it->second;e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
+ auto it=e.host.find(n);if(it!=e.host.end())return it->second;
+ if(observing&&result){
+  result->unsupported=true;
+  result->unsupportedCommands.push_back(n+" 缺少可验证的 Vulkan 宿主值");
+ }
+ e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
 inline float RunState::slotFilter(const std::string& slot){auto it=bindings->find(slot);if(it==bindings->end()||it->second.kind==Ref::None){
  if(draw&&draw->live&&result){result->unsupported=true;}return -0.0f;}
  if(it->second.kind==Ref::Null)return -0.0f;
@@ -913,6 +953,22 @@ inline void Engine::advanceFrame(){
 inline void Engine::finishFrame(){
  auto present=lists.find("present");
  RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);
+}
+
+inline std::string Engine::observe(const std::string& name,const DrawInfo& info,bool post){
+ auto* list=listSection(name,"");
+ if(!list)return "找不到公共命令列表";
+ DrawResult result;auto bindings=info.bindings;
+ DrawUndo undo;undo.begin(*this);
+ RunState state(*this);
+ state.post=post;state.draw=&info;state.result=&result;state.bindings=&bindings;state.undo=&undo;state.observing=true;
+ runList(post?list->post:list->pre,state);
+ if(!result.unsupportedCommands.empty())return result.unsupportedCommands.front();
+ if(result.unsupported)return "当前 Vulkan 观测未提供命令需要的资源或状态";
+ if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||
+    !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
+ undo.commit();
+ return {};
 }
 
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
