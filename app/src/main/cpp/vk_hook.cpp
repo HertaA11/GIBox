@@ -5143,7 +5143,7 @@ IniLibraries readIniLibraries(const std::string& dir,const std::string& stamp){
  try{
   const auto input=text(dir+"/texture.json");
   out.manifest=JsonParser(input).parse();
-  require(juint(out.manifest,"gpuComponent",1,1)==1,"公共组件格式无效");
+  const auto componentVersion=juint(out.manifest,"gpuComponent",1,2);
   out.parsed=texdiag::parseMod(input,dir);
   out.storage=std::make_shared<SkinImageFile>(SkinImageFile{dir,out.parsed.generation,0,"texture.json"});
   size_t bytes=0;
@@ -5151,7 +5151,8 @@ IniLibraries readIniLibraries(const std::string& dir,const std::string& stamp){
   for(const auto& entry:jarr(out.manifest,"gpuIncludes",0,32)){
    const auto filename="source-"+std::to_string(out.files.size())+".ini";
    require(jstr(entry,"file",32)==filename,"公共组件 INI 文件名无效");
-   const auto path="Libraries\\"+jstr(entry,"path",512);
+   const auto relative=jstr(entry,"path",512);
+   const auto path=componentVersion==1?"Libraries\\"+relative:relative;
    require(paths.insert(migoto::lower(path)).second,"公共组件 INI 路径重复");
    auto contents=text(dir+"/"+filename);bytes+=contents.size();
    require(bytes<=2u<<20,"公共组件 INI 超出大小上限");

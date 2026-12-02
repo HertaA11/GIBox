@@ -3,6 +3,7 @@
 // both entries are ready before either stub is written.
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -257,6 +258,23 @@ drawindexed = 3, 0, 0
  }
  assert(skin.value("$\\TexFx\\alpha")==0);
  std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, per-draw snapshots, FO aliases and rollback)\n";
+}
+static void defaultLibraryPackTrial(){
+ const char* path=std::getenv("GIBOX_TEST_LIBRARY_PACK");
+ if(!path)return;
+ ms::vkhook::LibraryPacks libraries{};
+ libraries[0]=ms::vkhook::readIniLibraries(path,"host-test");
+ const auto& pack=libraries[0];
+ assert(pack.errors.empty()&&pack.storage);
+ assert(pack.namespaces.count("texfx")&&pack.namespaces.count("global\\orfix"));
+ assert(ms::vkhook::texFxEffects(libraries));
+ if(pack.manifest.at("gpuComponent").number==2){
+  assert(pack.namespaces.count("gimiv8")&&pack.namespaces.count("global\\tracking"));
+  assert(pack.namespaces.count("global\\region")&&pack.namespaces.count("global\\healthbar"));
+  assert(pack.shaders.count({"customshader\\gimiv8\\rendertext","vs"}));
+  assert(pack.manifest.at("gpuPublicAssets").type==ms::Json::Array);
+ }
+ std::cout<<"Vulkan locked library package: PASS (namespace paths and compiled modules)\n";
 }
 static void pcRouteTrial(){
  using namespace ms;
@@ -1361,6 +1379,7 @@ int main(){
  livePixelBindingTrial();
  attachmentFallbackTrial();
  texFxLifecycleTrial();
+ defaultLibraryPackTrial();
  pcRouteTrial();
  vertexLayoutTrial();
  tintTrial();

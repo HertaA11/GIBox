@@ -2,9 +2,12 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import zlib
@@ -61,43 +64,137 @@ def active_inis(root, entrypoints, locked):
     return list(selected.values())
 
 
-def shaders(root, inis):
-    seen = set()
+def sections(root, inis):
     for ini in inis:
         namespace = ini.relative_to(root).as_posix().replace("/", "\\").lower()
-        section = ""
+        name, fields = "", {}
         for line in ini_lines(ini):
             if line.startswith("["):
-                section = line[1:].partition("]")[0].strip().lower()
+                if name:
+                    yield ini, namespace, name, fields
+                name, fields = line[1:].partition("]")[0].strip().lower(), {}
                 continue
             key, equals, value = line.partition("=")
             if not equals:
                 continue
-            key, value = key.strip().lower(), value.strip().strip('"')
-            if not section and key == "namespace":
+            key, value = key.strip().lower(), value.strip()
+            if name:
+                fields.setdefault(key, value)
+            elif key == "namespace":
                 namespace = value.lower()
-            if section.startswith("resource") and key == "filename":
-                raise ValueError(f"{ini.name} {section} needs offline texture or buffer packaging")
-            prefix = next((p for p in ("customshader", "builtincustomshader") if section.startswith(p)), "")
-            if not prefix or key not in {"vs", "ps"} or value.lower() == "null":
+        if name:
+            yield ini, namespace, name, fields
+
+
+def qualified(prefix, namespace, section):
+    return f"{prefix}\\{namespace}\\{section[len(prefix):]}" if namespace else section
+
+
+def dependency(root, parent, value, locked):
+    name = value.strip('"').replace("\\", "/")
+    for base in (parent, root):
+        path = (base / name).resolve()
+        if path.is_relative_to(root) and path.relative_to(root).as_posix() in locked:
+            return path
+    raise ValueError(f"Missing locked dependency {value} from {parent.relative_to(root)}")
+
+
+def shader_dependencies(root, source, locked, visited):
+    if source in visited:
+        return
+    visited.add(source)
+    for name in re.findall(r'^\s*#\s*include\s*["<]([^">]+)[">]', source.read_text(encoding="utf-8-sig"), re.M):
+        shader_dependencies(root, dependency(root, source.parent, name, locked), locked, visited)
+
+
+def shaders(root, entries, locked):
+    seen = set()
+    for ini, namespace, section, fields in entries:
+        prefix = next((p for p in ("customshader", "builtincustomshader") if section.startswith(p)), "")
+        if not prefix:
+            continue
+        name = qualified(prefix, namespace, section)
+        for stage in ("vs", "ps", "cs", "gs", "hs", "ds"):
+            value = fields.get(stage, "null")
+            if value.lower() == "null" or (name, stage) in seen:
                 continue
-            name = f"{prefix}\\{namespace}\\{section[len(prefix):]}"
-            if (name, key) in seen:
+            seen.add((name, stage))
+            source = dependency(root, ini.parent, value, locked)
+            if source.suffix.lower() != ".hlsl":
+                raise ValueError(f"Unsupported shader source {source.name} for {name} {stage}")
+            includes = set()
+            shader_dependencies(root, source, locked, includes)
+            includes.remove(source)
+            yield name, stage, source, sorted(p.relative_to(root).as_posix() for p in includes)
+
+
+def inline_data(fields):
+    data = fields["data"]
+    fmt = fields.get("format", "").lower().removeprefix("dxgi_format_")
+    if data.startswith('"') and data.endswith('"'):
+        if fmt not in ("", "r8_uint", "r8_sint"):
+            raise ValueError(f"Text data cannot use {fmt}")
+        return fmt or "r8_uint", data[1:-1].encode("utf-8")
+    types = {"r32_float": ("f", float), "r32_uint": ("I", int), "r32_sint": ("i", int),
+             "r16_uint": ("H", int), "r8_uint": ("B", int), "r8_sint": ("b", int)}
+    values = data.split()
+    if values and values[0].lower().removeprefix("dxgi_format_") in types:
+        fmt = values.pop(0).lower().removeprefix("dxgi_format_")
+    if fmt not in types or not values:
+        raise ValueError(f"Unsupported inline resource format {fmt}")
+    code, parse = types[fmt]
+    numbers = [parse(v) for v in values]
+    if any(not math.isfinite(v) for v in numbers):
+        raise ValueError("Inline data must be finite")
+    return fmt, struct.pack("<" + code * len(numbers), *numbers)
+
+
+def public_assets(root, pack, entries, locked, inis):
+    assets, missing = [], []
+    commands = "\n".join(line.lower() for ini in inis for line in ini_lines(ini) if not line.startswith("["))
+    for ini, namespace, section, fields in entries:
+        if not section.startswith("resource"):
+            continue
+        name = qualified("resource", namespace, section)
+        if "data" in fields and "filename" in fields:
+            raise ValueError(f"{name} declares both inline data and a file")
+        if "data" in fields:
+            fmt, data = inline_data(fields)
+            file = f"public-buffers/{len(assets)}.bin"
+            target = pack / file
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(data)
+            assets.append({"resource": name, "file": file, "kind": "buffer", "format": fmt, "bytes": len(data),
+                           "definition": ini.relative_to(root).as_posix(), "inline": True})
+        elif "filename" in fields:
+            try:
+                source = dependency(root, ini.parent, fields["filename"], locked)
+            except ValueError:
+                aliases = (name, section, "\\" + section[len("resource"):])
+                if any(re.search(r"(?<![\w])" + re.escape(alias) + r"(?![\w])", commands) for alias in aliases):
+                    raise
+                missing.append({"resource": name, "reason": "unreferenced example file absent in upstream"})
                 continue
-            seen.add((name, key))
-            yield name, key, (ini.parent / value.replace("\\", "/")).resolve()
+            rel = source.relative_to(root).as_posix()
+            kind = "texture" if source.suffix.lower() in {".dds", ".png", ".jpg", ".bmp"} else "buffer"
+            assets.append({"resource": name, "file": "sources/" + rel, "kind": kind,
+                           "format": fields.get("format", "").lower(), "bytes": source.stat().st_size,
+                           "definition": ini.relative_to(root).as_posix()})
+    return assets, missing
 
 
 def package(output):
     lock_path = ROOT / "upstream.json"
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
     locked = lock["files"]
+    notices = {item["path"]: item["sha256"] for item in lock.get("notices", [])}
     if lock["format"] != 1:
         raise ValueError("Unknown GIMI source snapshot format")
-    for path, expected in locked.items():
+    for path, expected in (locked | notices).items():
         if digest((ROOT / path).read_bytes()) != expected:
             raise ValueError(f"Upstream source checksum changed for {path}")
     inis = active_inis(ROOT, lock["entrypoints"], locked)
+    entries = list(sections(ROOT, inis))
     compiler = tool("GIBOX_GLSLANG", "glslang", "glslangValidator")
     validator = tool("GIBOX_SPIRV_VAL", "spirv-val")
     output.mkdir(parents=True, exist_ok=True)
@@ -105,7 +202,7 @@ def package(output):
         pack = Path(scratch) / "gimi-libraries"
         pack.mkdir()
         shutil.copyfile(lock_path, pack / "upstream.json")
-        for name in locked:
+        for name in locked | notices:
             dest = pack / "sources" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)
@@ -113,21 +210,24 @@ def package(output):
         includes = []
         for i, ini in enumerate(inis):
             name = f"source-{i}.ini"
-            path = ini.relative_to(ROOT / "Libraries").as_posix().replace("/", "\\")
+            path = ini.relative_to(ROOT).as_posix().replace("/", "\\")
             shutil.copyfile(ini, pack / name)
             includes.append({"file": name, "path": path})
 
-        modules = []
-        for section, stage, source in shaders(ROOT, inis):
-            if source.relative_to(ROOT).as_posix() not in locked or source.suffix.lower() != ".hlsl":
-                raise ValueError(f"Missing locked HLSL source for {section} {stage}")
+        modules, shader_sources = [], []
+        for section, stage, source, deps in shaders(ROOT, entries, locked):
+            shader_sources.append({"section": section, "stage": stage,
+                                   "source": source.relative_to(ROOT).as_posix(), "includes": deps,
+                                   "status": "spirv" if stage in {"vs", "ps"} else "source-only"})
+            if stage not in {"vs", "ps"}:
+                continue
             name = f"shaders/{len(modules)}.spv"
             dest = pack / name
             dest.parent.mkdir(exist_ok=True)
             gl_stage, macro = ("vert", "VERTEX_SHADER") if stage == "vs" else ("frag", "PIXEL_SHADER")
             subprocess.run([compiler, "-D", "-V", "--target-env", "vulkan1.1", "-e", "main",
                             "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1",
-                            f"-I{ROOT / 'Libraries'}", "-S", gl_stage, "-o", str(dest), str(source)], check=True)
+                            f"-I{source.parent}", f"-I{ROOT}", "-S", gl_stage, "-o", str(dest), str(source)], check=True)
             subprocess.run([validator, "--target-env", "vulkan1.1", str(dest)], check=True)
             code = dest.read_bytes()
             if not 20 <= len(code) <= (4 << 20) or len(code) % 4 or code[:4] != b"\x03\x02\x23\x07":
@@ -136,18 +236,22 @@ def package(output):
                             "crc32": zlib.crc32(code)})
         if not modules:
             raise ValueError("The default public library has no compiled shaders")
+        assets, unavailable = public_assets(ROOT, pack, entries, locked, inis)
 
         # The game loads the same component format it uses for the external Libraries directory.
-        identity = hashlib.sha256(lock_path.read_bytes())
-        for module in modules:
-            identity.update((pack / module["file"]).read_bytes())
+        identity = hashlib.sha256(b"gibox-public-components-v2\0")
+        for entry in sorted(path for path in pack.rglob("*") if path.is_file()):
+            identity.update(entry.relative_to(pack).as_posix().encode() + b"\0")
+            identity.update(bytes.fromhex(digest(entry.read_bytes())))
         generation = identity.hexdigest()
         document(pack / "texture.json", {
             "format": "gibox-texture-mod", "version": 3, "name": "gimi-libraries", "generation": generation,
             "character": {"id": 10000000}, "variants": {"vars": [], "default": {}}, "textures": [],
             "diag": {"format": "gibox-texture-diag", "version": 1, "name": "gimi-libraries", "ini": "Libraries.ini",
                      "character": 10000000, "rules": [], "resources": [], "variables": []},
-            "gpuComponent": 1, "gpuIncludes": includes, "gpuShaderVersion": 1, "gpuShaders": modules,
+            "gpuComponent": 2, "gpuIncludes": includes, "gpuShaderVersion": 1, "gpuShaders": modules,
+            "gpuShaderSources": shader_sources,
+            "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],
         })
         entries = {}
@@ -167,5 +271,5 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     try:
         package(parser.parse_args().output.resolve())
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"GIMI library packaging failed: {error}\n")
