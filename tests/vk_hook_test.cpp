@@ -958,6 +958,13 @@ static void ordinaryTextureTrial(){
   "draw = 7, 0\npre clear = o0 0.25\ndraw = 5, 7\npost clear = o0 0.75\n"
   "[TextureOverrideClearRejected]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 31\n"
   "handling = skip\n$rejected = 1\ndraw = 6, 0\npre clear = o0 0.25\ndraw = 32, 0\n"
+  "[ResourceAttachment]\n"
+  "[TextureOverrideSaveAttachment]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 32\n"
+  "pre ResourceAttachment = ref o0\npre ResourceAttachment = ref o1 unless_null\n"
+  "[TextureOverrideClearAttachment]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 33\n"
+  "pre $rejected = 1\nif ResourceAttachment !== null\nclear = ResourceAttachment 0.25\nendif\n"
+  "[TextureOverrideResetAttachment]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 34\n"
+  "pre ResourceAttachment = ref o1\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
@@ -1076,6 +1083,28 @@ static void ordinaryTextureTrial(){
  calls.clear();resourceOnCmdDraw(command,30,1,0,0);
  assert((calls==std::vector<uintptr_t>{30}));
  commandState.conditionalRendering=false;
+ auto& clearLogic=dev.textureLogic.at({0,true}).engine;
+ auto* changed=clearLogic.global("$rejected","");
+ calls.clear();resourceOnCmdDraw(command,32,1,0,0);resourceOnCmdDraw(command,33,1,0,0);
+ assert((calls==std::vector<uintptr_t>{32,6001,33})&&changed->value==1);
+ assert(clearLogic.customResources.at("resourceattachment")==migoto::Ref::attached({gpuHandle(clearView),2}));
+ calls.clear();resourceOnCmdDraw(command,34,1,0,0);resourceOnCmdDraw(command,33,1,0,0);
+ assert((calls==std::vector<uintptr_t>{34,33}));
+ assert(clearLogic.customResources.at("resourceattachment").kind==migoto::Ref::Null);
+ calls.clear();resourceOnCmdDraw(command,32,1,0,0);
+ changed->value=0;
+ // A still-live view on a different framebuffer attachment is not the current o0.
+ const auto otherView=fake<VkImageView>(543);
+ targetCatalog.views.emplace(otherView,attachments::View{clearImage,colorFormat,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},5,1});
+ auto& currentView=targetCatalog.framebuffers.at(clearFramebuffer).views[0];
+ currentView={otherView,5};
+ resourceOnCmdDraw(command,33,1,0,0);
+ assert((calls==std::vector<uintptr_t>{32,33})&&changed->value==0);
+ // Reuse the handle with a new view generation and reject the stale alias.
+ targetCatalog.views.at(clearView).generation=6;
+ currentView={clearView,6};
+ calls.clear();resourceOnCmdDraw(command,33,1,0,0);
+ assert((calls==std::vector<uintptr_t>{33})&&changed->value==0);
  commandState.targets={};
  dev.unprotectedPools.erase(commandState.pool);
  gpuCmdClearAttachments=oldClear;

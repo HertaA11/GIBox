@@ -46,6 +46,7 @@ inline std::string rehearseJson(const std::string& request){
 // {"ok": false, "reason"}; a ref is "mod:<resource key>", "game:<hash>", "null" or "-".
 inline std::string drawsJson(const std::string& request){
  auto ref=[](const migoto::Ref& r)->std::string{switch(r.kind){case migoto::Ref::None:return "-";case migoto::Ref::Null:return "null";
+   case migoto::Ref::Attachment:throw std::runtime_error("转换回放无法序列化实时 Vulkan 附件");
    case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}case migoto::Ref::Mod:return "mod:"+r.resource;}return "-";};
  auto slots=[&](const std::map<std::string,migoto::Ref>& m){std::string o="{";bool first=true;for(auto& kv:m){o+=(first?"":",")+quote(kv.first)+":"+quote(ref(kv.second));first=false;}return o+"}";};
  try{Json j=JsonParser(request).parse();require(j.type==Json::Object,"绘制请求：不是对象");const auto& main=j.at("main");require(main.type==Json::String&&!main.string.empty(),"绘制请求：main 无效");

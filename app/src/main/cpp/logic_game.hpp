@@ -306,6 +306,7 @@ private:
  // What the converter calls a ref: a [Resource] by its identity (file and layout; aliases of one file are one), a game
  // resource by its hash, "null", or "-" when nothing is bound.
  std::string identity(const migoto::Ref& r)const{switch(r.kind){case migoto::Ref::None:return "-";case migoto::Ref::Null:return "null";
+   case migoto::Ref::Attachment:return migoto::describe(engine,r);
    case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
    case migoto::Ref::Mod:{auto it=spec.resources.find(r.resource);return it==spec.resources.end()?"unknown:"+r.resource:it->second;}}
   return "?";}

@@ -474,6 +474,26 @@ static void officialResourceCommands(){
  CHECK_EQ(resize.global("$pixels","TexFx")->value,1920.f*1080.f);
  CHECK(resize.customResources.at(fake).kind==Ref::Null);
 
+ const std::string clearTest="[ShaderOverrideClearProbe]\npre run = CommandList\\TexFx\\ClearFakes\n";
+ Engine clear;
+ clear.load({{"TexFx/Main.ini",ms::text(texfx+"Main.ini"),true},
+             {"TexFx/Config.ini",ms::text(texfx+"Config.ini"),true},
+             {"TexFx/TransparencyDriver.ini",ms::text(texfx+"hic_sunt_dracones/TransparencyDriver.ini"),true},
+             {"",clearTest}},true);
+ clear.start();
+ target.shaderLists={"ShaderOverrideClearProbe"};
+ target.attachmentClears=true;
+ const auto empty=clear.draw(target);
+ CHECK(!empty.unsupported&&empty.clears.empty());
+ const AttachmentRef view{7,5};
+ clear.customResources[fake]=Ref::attached(view);
+ target.attachmentAlive=[&](auto actual){return actual==view;};
+ const auto attached=clear.draw(target);
+ CHECK(!attached.unsupported&&attached.clears.size()==1);
+ if(!attached.clears.empty()){CHECK(attached.clears.front().view==view);}
+ target.attachmentAlive=[](auto){return false;};
+ CHECK(clear.draw(target).unsupported);
+
  Engine health;
  health.load({{"Libraries\\HealthBar.ini",ms::text(root+"Libraries/HealthBar.ini"),true}},true);
  health.start();

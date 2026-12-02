@@ -3012,6 +3012,23 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
 }
 void describeRenderTarget(migoto::DrawInfo& draw,const TintDevice& device,const TintCmd& command){
  draw.attachmentClears=bool(command.targets.pass);
+ if(draw.attachmentClears){
+  draw.attachmentAt=[&catalog=device.targets,&recording=command.targets](const std::string& slot){
+   std::optional<unsigned> color;
+   if(slot!="od"&&slot!="oD"){
+    const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
+    if(index>=8)return migoto::Ref{};
+    color=unsigned(index);
+   }
+   bool empty=false;
+   const auto target=catalog.target(recording,color,&empty);
+   if(target)return migoto::Ref::attached({gpuHandle(target->view),target->viewGeneration});
+   return migoto::Ref{empty?migoto::Ref::Null:migoto::Ref::None,0,{}};
+  };
+ }
+ draw.attachmentAlive=[&catalog=device.targets](migoto::AttachmentRef ref){
+  return catalog.alive(reinterpret_cast<VkImageView>(uintptr_t(ref.view)),ref.generation);
+ };
  draw.renderTargetSize=[&catalog=device.targets,&recording=command.targets]() -> std::optional<std::array<uint32_t,2>>{
   const auto current=catalog.target(recording,0);
   if(!current)return {};
@@ -3859,7 +3876,19 @@ std::string prepareAttachmentClears(const TintDevice& device,const TintCmd& bind
   if(op.beforeDraw<start||op.beforeDraw>end||(!pending.empty()&&pending.back().beforeDraw>op.beforeDraw-start)){
    return op.where+"：清理与绘制的命令顺序无效";
   }
-  const auto resolved=device.targets.clear(bind.targets,op.colorSlot,op.value,op.stencil,op.depthOnly,op.stencilOnly);
+  auto slot=op.colorSlot;
+  if(op.view){
+   bool attached=false;
+   for(unsigned i=0;i<=8&&!attached;++i){
+    const auto candidate=i<8?std::optional<unsigned>(i):std::nullopt;
+    const auto view=device.targets.target(bind.targets,candidate);
+    if(view&&gpuHandle(view->view)==op.view.view&&view->viewGeneration==op.view.generation){
+     slot=candidate;attached=true;
+    }
+   }
+   if(!attached)return op.where+"：引用的视图当前未绑定为附件，无法在此渲染通道内清理";
+  }
+  const auto resolved=device.targets.clear(bind.targets,slot,op.value,op.stencil,op.depthOnly,op.stencilOnly);
   if(!resolved){return op.where+"：附件、布局、格式或渲染范围不满足整视图清理条件";}
   pending.push_back({op.beforeDraw-start,*resolved});
  }

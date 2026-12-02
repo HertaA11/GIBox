@@ -146,6 +146,7 @@ inline bool slotName(const std::string& s){
 // The variable lookup of the place an expression is in: locals of the enclosing scopes, then the namespaced global,
 // then the global (upstream parse_variable). Null: unknown.
 using Resolver=std::function<Var*(const std::string&)>;
+using ResourceResolver=std::function<std::string(const std::string&)>;
 
 struct Expression {
  std::shared_ptr<Node> root;std::string text;
@@ -154,7 +155,7 @@ struct Expression {
 
 // text: lowercase, as ParseCommandList hands it over. inList: false for [Key] / [Preset] / include conditions, which
 // accept fewer operand kinds.
-inline Expression parseExpression(const std::string& text,const Resolver& resolve,bool inList){
+inline Expression parseExpression(const std::string& text,const Resolver& resolve,bool inList,const ResourceResolver& resource={}){
  // A token, an operand, a parenthesised group, or an operator built by a pass. Operators keep their operands as
  // items, so a group under a unary operator still gets the later passes (upstream transform_operators_recursive).
  struct Item {enum Type {Token,Leaf,Group,Oper} type=Token;std::string token;size_t pos=0;std::unique_ptr<Node> leaf;std::vector<Item> group;Op op=Op::Add;
@@ -177,7 +178,14 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
   }else{
    while(len<rest.size()&&identifierChar(rest[len]))len++;
    std::string word=rest.substr(0,len);size_t slotLen=len;while(slotLen<rest.size()&&(identifierChar(rest[slotLen])||rest[slotLen]=='-'))slotLen++;
-   if(!word.empty()&&slotName(word)){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
+   if(resource&&startsWith(word,"resource")){
+    while(len<rest.size()&&(identifierChar(rest[len])||rest[len]=='\\'||rest[len]=='.'))++len;
+    const auto name=rest.substr(0,len);
+    allowed(false,pos,"资源操作数");
+    node->slot=resource(name);node->kind=Node::Slot;
+    if(node->slot.empty())throw SyntaxError("找不到资源或不支持该资源查询："+name,pos);
+   }
+   else if(!word.empty()&&slotName(word)){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
    else if(slotName(rest.substr(0,slotLen))){node->kind=Node::Slot;node->slot=rest.substr(0,slotLen);len=slotLen;allowed(false,pos,"贴图过滤");}
    else if(!word.empty()&&iniParam(word,node->index,node->comp))node->kind=Node::Param;
    else if(word=="null"){node->value=-0.0f;}

@@ -170,7 +170,14 @@ struct Catalog {
   return {info.renderPass,info.framebuffer,info.renderArea,pass->second.generation,frame->second.generation,0,
           contents==VK_SUBPASS_CONTENTS_INLINE};
  }
- std::optional<Target> target(const Recording& recording,std::optional<unsigned> color)const{
+ bool alive(VkImageView handle,uint64_t generation)const{
+  const auto view=views.find(handle);
+  if(view==views.end()||view->second.generation!=generation)return false;
+  const auto image=images.find(view->second.image);
+  return image!=images.end()&&image->second.generation==view->second.imageGeneration;
+ }
+ std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr)const{
+  if(empty){*empty=false;}
   if(!recording.inlineCommands)return {};
   const auto pass=passes.find(recording.pass);
   const auto frame=framebuffers.find(recording.framebuffer);
@@ -179,6 +186,7 @@ struct Catalog {
      (color&&*color>=8))return {};
   const auto& sub=pass->second.subpasses[recording.subpass];
   const auto& ref=color?sub.color[*color]:sub.depth;
+  if(ref.attachment==VK_ATTACHMENT_UNUSED){if(empty){*empty=true;}return {};}
   if(ref.attachment>=frame->second.views.size()||ref.attachment>=pass->second.attachments.size())return {};
   const auto [handle,generation]=frame->second.views[ref.attachment];
   const auto view=views.find(handle);

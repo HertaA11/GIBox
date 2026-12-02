@@ -36,14 +36,20 @@
 
 namespace migoto {
 
-// What a slot or a [Resource] holds, as far as the logic can know: nothing set, null, a game resource known by its
-// hash, or a mod [Resource] section (its lowercase namespaced name).
+struct AttachmentRef {
+ uint64_t view=0,generation=0;
+ explicit operator bool()const{return view&&generation;}
+ bool operator==(const AttachmentRef& other)const{return view==other.view&&generation==other.generation;}
+};
+// Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
 struct Ref {
- enum Kind {None,Null,Game,Mod} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
+ enum Kind {None,Null,Game,Mod,Attachment} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
  uint64_t owner=0;
+ AttachmentRef attachment{};
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner;}
+ static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
 
@@ -72,6 +78,8 @@ struct DrawInfo {
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
+ std::function<Ref(const std::string&)> attachmentAt{};
+ std::function<bool(AttachmentRef)> attachmentAlive{};
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
@@ -91,6 +99,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
 };
 struct AttachmentClear {
  std::optional<unsigned> colorSlot;
+ AttachmentRef view{};
  std::array<float,4> value{};
  uint8_t stencil=0;
  bool depthOnly=false,stencilOnly=false,afterCaller=false;
@@ -295,7 +304,7 @@ public:
 
  // ---- loading
  bool referenceOnly=false;
- bool hasAttachmentCommands=false;
+ bool hasRuntimeResources=false;
  bool hasStoreCommands=false;
  std::array<ListSection*,2> texFxDrawLists{};
  ListSection* texFxDrawCleanup=nullptr;
@@ -391,7 +400,12 @@ private:
  Resolver resolver(const std::string& ns,Scope* scope){return [this,ns,scope](const std::string& name)->Var*{std::string low=lower(name);
   if(scope)for(auto& level:scope->levels){auto it=level.find(low);if(it!=level.end())return it->second;}
   return global(low,ns);};}
- Expression expression(const std::string& text,const std::string& ns,Scope* scope,bool inList){return parseExpression(lower(text),resolver(ns,scope),inList);}
+ Expression expression(const std::string& text,const std::string& ns,Scope* scope,bool inList){
+  return parseExpression(lower(text),resolver(ns,scope),inList,[&](const auto& name){
+   hasRuntimeResources=true;
+   return resourceKey(name,ns);
+  });
+ }
  void parseConstantsGlobals(std::vector<Line>& rest);
  void parseList(ListSection& ls,const std::vector<Line>& lines,const std::set<std::string>& whitelist);
  bool parseLine(ListSection& ls,Scope& scope,const Line& line,const std::string& key,const std::string& val,const std::string& raw,CommandList* explicitList,CommandList& target);
@@ -442,11 +456,18 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   if(together){bool saved=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=saved;}
   else s.e.runList(s.post?target->post:target->pre,s);}};
-inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
- if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
- const auto reason=line+"：公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定";
+inline void resourceUnsupported(RunState& s,const std::string& line,const char* why){
+ const auto reason=line+"："+why;
  if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(reason);}
  else{s.e.diag.add(Diagnostic::Notice,line,reason);}
+}
+inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
+ if(ref.kind==Ref::Attachment&&(!s.draw||!s.draw->attachmentAlive||!s.draw->attachmentAlive(ref.attachment))){
+  resourceUnsupported(s,line,"无法确认 Vulkan 附件引用仍有效");
+  return false;
+ }
+ if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
+ resourceUnsupported(s,line,"公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定");
  return false;
 }
 // Packed-model clients declare which references a public material application consumes.
@@ -459,6 +480,10 @@ struct MaterialCall:Command {
    const auto& refs=startsWith(source,"resource")?s.e.resourceBindings(source):*s.bindings;
    const auto at=refs.find(source);
    if(at!=refs.end()&&!resourceVisible(s,at->second,line))return;
+   if(at!=refs.end()&&at->second.kind==Ref::Attachment){
+    resourceUnsupported(s,line,"当前材质通道不能采样活动 Vulkan 附件");
+    return;
+   }
    s.material[name]=at!=refs.end()&&at->second.kind==Ref::Mod?at->second:Ref{Ref::Null,0,{}};
   }
   // ORFix Clear also clears the GIMI named inputs, for all three entry paths.
@@ -516,8 +541,11 @@ struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::s
 inline Ref resolveResource(RunState& s,const std::string& source){
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
-  const auto it=s.bindings->find(source=="this"?s.thisSlot:source);
-  return it==s.bindings->end()?Ref{}:it->second;
+  const auto& slot=source=="this"?s.thisSlot:source;
+  const auto it=s.bindings->find(slot);
+  if(it!=s.bindings->end())return it->second;
+  if(s.draw&&s.draw->attachmentAt&&outputSlot(slot))return s.draw->attachmentAt(slot);
+  return {};
  }
  const auto& refs=s.e.resourceBindings(source);
  const auto bound=refs.find(source);
@@ -526,6 +554,11 @@ inline Ref resolveResource(RunState& s,const std::string& source){
  if(s.e.preparedCopies.count(source)||s.e.materialResources.count(source))return Ref{Ref::Null,0,{}};
  return Ref::mod(source);
 }
+inline bool emptyResource(const Engine& engine,const Ref& ref){
+ if(ref.kind==Ref::Null)return true;
+ const auto* definition=ref.kind==Ref::Mod?engine.resourceDefinition(ref.resource):nullptr;
+ return definition&&definition->values.empty();
+}
 struct Store:Command {
  Kind kind()const override{return Kind::Store;}
  Var* var=nullptr;
@@ -533,11 +566,8 @@ struct Store:Command {
  Expression index;
  void run(RunState& s)override{
   const auto ref=resolveResource(s,source);
-  if(ref.kind==Ref::Null||!resourceVisible(s,ref,where))return;
-  if(ref.kind==Ref::Mod){
-   const auto* definition=s.e.resourceDefinition(ref.resource);
-   if(definition&&definition->values.empty())return;
-  }
+  if(emptyResource(s.e,ref)||!resourceVisible(s,ref,where))return;
+  if(ref.kind==Ref::Attachment){resourceUnsupported(s,where+" "+line,"store 的源必须是 Buffer");return;}
   const double element=std::trunc(index(s));
   // XXMI's offset counts float-sized values across the Buffer, including structured Buffers.
   const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
@@ -561,11 +591,14 @@ struct ClearAttachment:Command {
  std::string target;
  void run(RunState& s)override{
   const auto& slot=target=="this"?s.thisSlot:target;
-  if(slot=="null")return;
-  const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&outputSlot(slot);
+  const auto ref=resolveResource(s,slot);
+  if(emptyResource(s.e,ref))return;
+  if(!resourceVisible(s,ref,request.where+" "+line))return;
+  const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment);
   if(supported&&s.result->clears.size()<128){
    auto op=request;
-   if(slot!="od"&&slot!="oD"){
+   if(!outputSlot(slot)){op.view=ref.attachment;}
+   else if(slot!="od"&&slot!="oD"){
     const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
     if(index<8){op.colorSlot=unsigned(index);}
     else{unsupported(s,"颜色附件槽位超出支持范围");return;}
@@ -592,15 +625,22 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
  void run(RunState& s)override{
   const auto& from=src=="this"?s.thisSlot:src;
   const auto& to=dst=="this"?s.thisSlot:dst;
-  if((vulkanCopies||(s.draw&&s.draw->live))&&(outputSlot(from)||outputSlot(to))){
-   const auto reason=where+" "+line+"：当前 Vulkan 无法安全访问颜色或深度附件";
-   if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(reason);}
-   else{s.e.diag.add(Diagnostic::Notice,where,reason);}
+  const bool live=vulkanCopies||(s.draw&&s.draw->live);
+  Ref r=resolveResource(s,src);
+  if(live&&outputSlot(from)&&r.kind!=Ref::Attachment&&r.kind!=Ref::Null){
+   resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
    return;
   }
-  Ref r=resolveResource(s,src);
   if(!resourceVisible(s,r,where))return;
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
+  if(live&&outputSlot(to)){
+   resourceUnsupported(s,where+" "+line,"当前 Vulkan 绘制不能改绑颜色或深度附件");
+   return;
+  }
+  if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
+   resourceUnsupported(s,where+" "+line,"当前 Vulkan 附件只支持引用和活动视图清理，复制与换绑需要渲染通道同步");
+   return;
+  }
   if(vulkanCopies){
    if(copies()&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
@@ -692,11 +732,25 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
   result->unsupportedCommands.push_back(n+" 缺少可验证的 Vulkan 宿主值");
  }
  e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
-inline float RunState::slotFilter(const std::string& slot){auto it=bindings->find(slot);if(it==bindings->end()||it->second.kind==Ref::None){
- if(draw&&draw->live&&result){result->unsupported=true;}return -0.0f;}
- if(it->second.kind==Ref::Null)return -0.0f;
- if(it->second.kind==Ref::Mod){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");return 0;}
- auto m=e.boundMatches(it->second,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;}
+inline float RunState::slotFilter(const std::string& slot){
+ const bool named=istarts(slot,"resource");
+ Ref resolved;
+ const auto bound=bindings->find(slot);
+ if(bound==bindings->end()&&(named||outputSlot(slot))){resolved=resolveResource(*this,slot);}
+ const auto& ref=bound==bindings->end()?resolved:bound->second;
+ if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
+ if(ref.kind==Ref::None){
+  if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
+  return -0.0f;
+ }
+ if((named||ref.kind==Ref::Attachment)&&!resourceVisible(*this,ref,slot))return -0.0f;
+ if(ref.kind==Ref::Attachment)return 0;
+ if(ref.kind==Ref::Mod){
+  if(!named){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}
+  return 0;
+ }
+ auto m=e.boundMatches(ref,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;
+}
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
 inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.uniform?e.uniform():0.5f;
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
@@ -863,10 +917,14 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    ++count;
   }
   if(command->target.empty())return false;
+  if(istarts(command->target,"resource")){
+   command->target=resourceKey(command->target,ns);
+   if(command->target.empty())return false;
+  }
   op.depthOnly=depth&&!stencil;op.stencilOnly=stencil&&!depth;
   op.stencil=uint8_t(integers[op.stencilOnly?0:1]);
   for(size_t i=std::max(size_t(1),count);i<op.value.size();++i){op.value[i]=op.value[i-1];}
-  hasAttachmentCommands=true;
+  hasRuntimeResources=true;
   add(command,explicitList,&ls.pre,ls.pre,ls.post);
   return true;
  }
@@ -917,7 +975,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
-   if(outputSlot(c->dst)||outputSlot(c->src)){hasAttachmentCommands=true;}
+   if(outputSlot(c->dst)||outputSlot(c->src)){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource){
     const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
@@ -1142,8 +1200,8 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
 
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
- std::optional<DrawUndo> attachmentUndo;
- if(!undo&&d.live&&(hasAttachmentCommands||hasStoreCommands||publicScope)){undo=&attachmentUndo.emplace();}
+ std::optional<DrawUndo> localUndo;
+ if(!undo&&d.live&&(hasRuntimeResources||hasStoreCommands||publicScope)){undo=&localUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
@@ -1176,7 +1234,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
   }
  }
  r.skip=skip;
- if(attachmentUndo&&!r.unsupported){attachmentUndo->commit();}
+ if(localUndo&&!r.unsupported){localUndo->commit();}
  return r;}
 
 }  // namespace migoto
