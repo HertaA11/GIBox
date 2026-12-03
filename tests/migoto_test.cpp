@@ -444,9 +444,11 @@ static void bufferOperations(){
  const std::string ini=R"ini(
 [Constants]
 global persist $seen = 0
+global $value = -1
 [ResourceSource]
 [ResourceDescription]
 [ResourceSaved]
+[ResourceEmpty]
 [ResourceOriginalIB]
 [ResourceMesh]
 [TextureOverrideBuffers]
@@ -456,11 +458,21 @@ ResourceSource = ref ps-cb0
 ResourceDescription = copy_desc ResourceSource
 ResourceDescription = copy_desc ps-cb1 unless_null
 ResourceSaved = copy ResourceSource
+ResourceSaved = copy ResourceEmpty unless_null
+store = $value, ResourceSaved, 1
 ResourceOriginalIB = ref ib
 ib = ResourceMesh
 drawindexed = ResourceSaved->size, 0, 0
 ib = ref ResourceOriginalIB
+post store = $value, ResourceSaved, 1
 post ResourceSaved = copy ResourceDescription
+[TextureOverrideCopyChain]
+hash = 22334455
+ResourceDescription = copy ps-cb0
+ResourceSaved = copy ResourceDescription
+ResourceDescription = copy ps-cb2
+store = $seen, ResourceSaved, 1
+post store = $value, ResourceDescription, 1
 )ini";
  Engine raw;
  raw.load({{"",ini}},true);
@@ -468,6 +480,15 @@ post ResourceSaved = copy ResourceDescription
  auto draw=drawOf({{"ib",Ref::game(0x11223344)},{"ps-cb0",Ref::game(0x9876)},{"ps-cb1",Ref{Ref::Null,0,{}}}},{"ib"});
  draw.live=true;
  draw.bindings.at("ps-cb0").buffer={1,20,4,12};
+ draw.bindings["ps-cb2"]=Ref::game(0x5432);
+ draw.bindings.at("ps-cb2").buffer={4,22,0,12};
+ bool knownSecond=true;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  if(offset!=4)return {};
+  if(ref.buffer.handle==1)return 15.f;
+  if(ref.buffer.handle==4&&knownSecond)return 20.f;
+  return {};
+ };
  std::vector<std::string> requests;
  const auto lease=std::make_shared<int>(1);
  draw.allocateBuffer=[&](uint64_t scope,const std::string& name,const Ref& source){
@@ -483,6 +504,7 @@ post ResourceSaved = copy ResourceDescription
  draw.checkBufferCopy=[&](const Ref& ref)->const char*{return rejectPost&&ref.kind==Ref::Buffer?"无传输源":nullptr;};
  const auto selected=raw.draw(draw);
  CHECK(!selected.unsupported&&selected.draws.size()==1&&selected.copies.size()==2);
+ CHECK(var(raw,"$value")==15);
  CHECK(requests==std::vector<std::string>({"resourcedescription","resourcesaved","resourcesaved"}));
  if(selected.copies.size()==2&&selected.draws.size()==1){
   const auto& first=selected.copies.front();const auto& second=selected.copies.back();
@@ -496,12 +518,21 @@ post ResourceSaved = copy ResourceDescription
  ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
  const auto plan=packed.drawLive("Body",draw);
  CHECK(plan.unsupported.empty()&&plan.total==1&&plan.copies.size()==2);
+ CHECK(packed.value("$value")==15);
  rejectPost=true;
  raw.globals.at("$seen").value=0;
  raw.persistDirty=false;
  raw.customResources.clear();
  const auto failed=raw.draw(draw);
  CHECK(failed.unsupported&&raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0);
+ rejectPost=false;
+ draw.bindings["ib"]=Ref::game(0x22334455);
+ const auto chained=raw.draw(draw);
+ CHECK(!chained.unsupported&&chained.copies.size()==3&&var(raw,"$seen")==15&&var(raw,"$value")==20);
+ raw.globals.at("$seen").value=3;
+ knownSecond=false;
+ const auto unknown=raw.draw(draw);
+ CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
 }
 
 static void attachmentDescriptions(){

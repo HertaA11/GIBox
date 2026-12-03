@@ -207,7 +207,15 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
  std::map<unsigned,Ref> outputs;
+ std::map<std::pair<uint64_t,uint64_t>,Ref> copiedBufferSources;
  std::vector<std::string> shaderStack;
+ const Ref& bufferCopySource(const Ref& ref)const{
+  if(ref.kind==Ref::Buffer){
+   const auto source=copiedBufferSources.find({ref.buffer.handle,ref.buffer.generation});
+   if(source!=copiedBufferSources.end())return source->second;
+  }
+  return ref;
+ }
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
  float resourceProperty(const std::string& slot,ResourceProperty member)override;
@@ -648,8 +656,10 @@ struct Store:Command {
   // XXMI's offset counts float-sized values across the Buffer, including structured Buffers.
   const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
   std::optional<float> value;
-  if(ref.kind==Ref::Mod){value=s.e.readPackedBuffer(ref.resource,offset);}
-  if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(ref,offset);}
+  const auto& source=s.bufferCopySource(ref);
+  if(ref.buffer&&(offset>ref.buffer.size||sizeof(float)>ref.buffer.size-offset)){value=0.f;}
+  if(!value&&source.kind==Ref::Mod){value=s.e.readPackedBuffer(source.resource,offset);}
+  if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(source,offset);}
   if(!value){
    const auto reason=line+"：源 Buffer 缺少当前内容的 CPU 快照，不能同步读取";
    if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+reason);}
@@ -711,7 +721,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    resourceUnsupported(s,where,from=="fakeswapchain"?"Vulkan 后端没有上游的 FakeSwapChain":"当前 Vulkan 绘制未确认交换链图像");
    return;
   }
-  if((description||(live&&outputSlot(to)))&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
+  if((description||(live&&(outputSlot(to)||(dstResource&&copies()))))&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
   if(live&&outputSlot(from)&&r.kind!=Ref::Attachment&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
    return;
@@ -749,6 +759,10 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
+     const auto& target=allocation.ref.buffer;
+     // Keep the source at this copy, even if an INI command later overwrites its temporary Buffer.
+     auto source=s.bufferCopySource(found.ref);
+     s.copiedBufferSources.insert_or_assign({target.handle,target.generation},std::move(source));
      s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
                                  s.result->nextAttachmentOrder(),where});
     }
@@ -1408,7 +1422,8 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
-  RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
+  RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
+  s.copiedBufferSources=std::move(pre.copiedBufferSources);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
   auto after=r.bindings;s.bindings=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);
