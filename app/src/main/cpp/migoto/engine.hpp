@@ -84,7 +84,7 @@ struct DrawInfo {
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
  std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef)> allocateAttachment{};
- std::function<const char*(AttachmentRef)> checkAttachmentCopy{};
+ std::function<const char*(const Ref&)> checkAttachmentCopy{};
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
@@ -118,6 +118,13 @@ struct AttachmentCopy {
  size_t beforeDraw=0,order=0;
  std::string where;
 };
+struct AttachmentBinding {
+ unsigned slot; // 0–7 color, 8 depth/stencil
+ Ref source;
+ bool afterCaller=false;
+ size_t beforeDraw=0,order=0;
+ std::string where;
+};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -131,6 +138,8 @@ struct DrawResult {
  ShaderRegexInputs shaderRegex{};
  std::vector<AttachmentClear> clears{};
  std::vector<AttachmentCopy> copies{};
+ std::vector<AttachmentBinding> outputs{};
+ size_t nextAttachmentOrder()const{return clears.size()+copies.size()+outputs.size();}
 };
 
 // Everything that happened, in order; tests compare these against upstream's semantics.
@@ -181,6 +190,7 @@ struct RunState:Context {
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
+ std::map<unsigned,Ref> outputs;
  std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
@@ -558,10 +568,32 @@ struct CustomShaderRun:Command {
  }
 };
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
+inline std::optional<unsigned> outputIndex(const std::string& slot){
+ if(slot=="od"||slot=="oD")return 8;
+ if(!outputSlot(slot))return {};
+ const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
+ return index<8?std::optional<unsigned>(unsigned(index)):std::nullopt;
+}
+inline void bindOutput(RunState& s,unsigned slot,const Ref& ref,const std::string& where){
+ if(!s.draw||!s.result||!s.draw->attachmentAt){resourceUnsupported(s,where,"需要可跟踪的 Vulkan 附件绑定");return;}
+ if(s.result->outputs.size()>=128){resourceUnsupported(s,where,"单次绘制的附件换绑次数超出上限");return;}
+ s.result->outputs.push_back({slot,ref,s.afterCaller,s.result->draws.size(),s.result->nextAttachmentOrder(),where});
+ s.outputs.insert_or_assign(slot,ref);
+}
+struct UnbindOutputs:Command {
+ std::string where;
+ void run(RunState& s)override{
+  if(!s.draw||!s.result||!s.draw->attachmentAt){resourceUnsupported(s,where,"需要可跟踪的 Vulkan 附件绑定");return;}
+  for(unsigned slot=0;slot<=8;++slot){bindOutput(s,slot,Ref{Ref::Null,0,{}},where);}
+ }
+};
 inline Ref resolveResource(RunState& s,const std::string& source){
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
   const auto& slot=source=="this"?s.thisSlot:source;
+  if(const auto index=outputIndex(slot)){
+   if(const auto saved=s.outputs.find(*index);saved!=s.outputs.end())return saved->second;
+  }
   const auto it=s.bindings->find(slot);
   if(it!=s.bindings->end())return it->second;
   if(s.draw&&s.draw->attachmentAt&&outputSlot(slot))return s.draw->attachmentAt(slot);
@@ -617,14 +649,14 @@ struct ClearAttachment:Command {
   const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment);
   if(supported&&s.result->clears.size()<128){
    auto op=request;
-   if(!outputSlot(slot)){op.view=ref.attachment;op.imageLease=ref.attachmentLease;}
-   else if(slot!="od"&&slot!="oD"){
-    const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
-    if(index<8){op.colorSlot=unsigned(index);}
-    else{unsupported(s,"颜色附件槽位超出支持范围");return;}
+   if(ref.kind==Ref::Attachment){op.view=ref.attachment;op.imageLease=ref.attachmentLease;}
+   if(outputSlot(slot)){
+    const auto index=outputIndex(slot);
+    if(!index){unsupported(s,"颜色附件槽位超出支持范围");return;}
+    if(*index<8){op.colorSlot=*index;}
    }
    op.beforeDraw=s.result->draws.size();
-   op.order=s.result->clears.size()+s.result->copies.size();
+   op.order=s.result->nextAttachmentOrder();
    op.afterCaller=s.afterCaller;
    s.result->clears.push_back(std::move(op));
    return;
@@ -649,7 +681,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=options=="copy_desc"||options=="copy_desc unless_null"||options=="unless_null copy_desc";
   Ref r=resolveResource(s,src);
-  if(description&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
+  if((description||(live&&outputSlot(to)))&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
   if(live&&outputSlot(from)&&r.kind!=Ref::Attachment&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
    return;
@@ -657,7 +689,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(!resourceVisible(s,r,where))return;
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(live&&outputSlot(to)){
-   resourceUnsupported(s,where+" "+line,"当前 Vulkan 绘制不能改绑颜色或深度附件");
+   const auto slot=outputIndex(to);
+   if(!slot||copies()||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
+    resourceUnsupported(s,where,"Vulkan 输出槽位需要有效的附件引用或 null");return;
+   }
+   bindOutput(s,*slot,r,where);
    return;
   }
   const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&copies()&&!transform;
@@ -665,7 +701,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(!s.result||!s.draw||!s.draw->checkAttachmentCopy){
     resourceUnsupported(s,where,"copy 需要已跟踪的 Vulkan 渲染通道");return;
    }
-   if(const char* error=s.draw->checkAttachmentCopy(r.attachment)){resourceUnsupported(s,where,error);return;}
+   if(const char* error=s.draw->checkAttachmentCopy(r)){resourceUnsupported(s,where,error);return;}
    if(s.result->copies.size()>=128){resourceUnsupported(s,where,"单次绘制的附件复制次数超出上限");return;}
   }
   if(live&&((description&&r.kind!=Ref::Null)||attachmentCopy)){
@@ -680,7 +716,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
     s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
-                                s.result->clears.size()+s.result->copies.size(),where});
+                                s.result->nextAttachmentOrder(),where});
    }
    r=std::move(allocation.ref);
   }else if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
@@ -764,8 +800,14 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
   }
   e.limitation(n,"适配层未提供绘制调用的 "+n+"，按 0 读取");return 0;}
  if(draw&&draw->renderTargetSize&&(n=="rt_width"||n=="rt_height")){
-  if(!targetSizeRead){targetSizeRead=true;targetSize=draw->renderTargetSize();}
-  if(targetSize)return float((*targetSize)[n=="rt_height"]);
+  if(const auto it=outputs.find(0);it!=outputs.end()){
+   if(it->second.kind==Ref::Attachment&&draw->describeAttachment){
+    if(const auto size=draw->describeAttachment(it->second.attachment))return float(n=="rt_height"?size->height:size->width);
+   }
+  }else{
+   if(!targetSizeRead){targetSizeRead=true;targetSize=draw->renderTargetSize();}
+   if(targetSize)return float((*targetSize)[n=="rt_height"]);
+  }
   if(result){
    result->unsupported=true;
    result->unsupportedCommands.push_back(n+"：当前 Vulkan 颜色附件 o0 的尺寸不可用");
@@ -782,8 +824,9 @@ inline float RunState::slotFilter(const std::string& slot){
  const bool named=istarts(slot,"resource");
  Ref resolved;
  const auto bound=bindings->find(slot);
- if(bound==bindings->end()&&(named||outputSlot(slot))){resolved=resolveResource(*this,slot);}
- const auto& ref=bound==bindings->end()?resolved:bound->second;
+ const bool output=outputSlot(slot);
+ if(output||(bound==bindings->end()&&named)){resolved=resolveResource(*this,slot);}
+ const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
   if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
@@ -924,6 +967,11 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     }
    }
    if(!t){t=listSection(val,ns);}
+   if(!t&&val=="builtincommandlistunbindallrendertargets"){
+    auto c=std::make_shared<UnbindOutputs>();c->where=where;c->line=line.raw;
+    hasRuntimeResources=true;
+    add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;
+   }
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
     limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
    if(!t){
@@ -1257,7 +1305,7 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  runList(post?list->post:list->pre,state);
  if(!result.unsupportedCommands.empty())return result.unsupportedCommands.front();
  if(result.unsupported)return "当前 Vulkan 观测未提供命令需要的资源或状态";
- if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||
+ if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||
     !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
  undo.commit();
  return {};
@@ -1287,7 +1335,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
-  RunState s(*this);s.material=std::move(pre.material);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
+  RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
   auto after=r.bindings;s.bindings=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);

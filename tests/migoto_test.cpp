@@ -491,7 +491,7 @@ post ResourceTemporary = copy o0
  if(!selected.draws.empty()){CHECK(selected.draws.front().args==std::vector<float>({64,32}));}
  CHECK(engine.customResources.at("resourcealias")==Ref::attached(temporary));
  draw.bindings["ib"]=Ref::game(0x22334455u);
- draw.checkAttachmentCopy=[&](auto view)->const char*{return view==source?nullptr:"不活动的附件";};
+ draw.checkAttachmentCopy=[&](const Ref& view)->const char*{return view.attachment==source?nullptr:"不活动的附件";};
  const auto snapshot=engine.draw(draw);
  CHECK(!snapshot.unsupported&&snapshot.copies.size()==2&&snapshot.clears.size()==2);
  if(snapshot.copies.size()==2&&snapshot.clears.size()==2){
@@ -503,6 +503,76 @@ post ResourceTemporary = copy o0
  draw.checkAttachmentCopy=[](auto)->const char*{return "缺少 TRANSFER_SRC";};
  const auto unsafe=engine.draw(draw);
  CHECK(unsafe.unsupported&&unsafe.copies.empty());
+}
+
+static void attachmentBindings(){
+ const std::string ini=R"ini(
+[ResourceMesh]
+[ResourceCaller]
+[ResourceSaved]
+[ResourceTemporary]
+[TextureOverrideOutputs]
+hash = 11223344
+pre ResourceSaved = ref o0
+pre ResourceTemporary = copy_desc o0
+pre run = BuiltInCommandListUnbindAllRenderTargets
+pre o0 = ref ResourceTemporary
+pre o0 = ref o1 unless_null
+ResourceCaller = ref ib
+ib = ResourceMesh
+drawindexed = 0, 0, 0
+clear = o0 0.5
+drawindexed = rt_width, 0, 0
+ib = ref ResourceCaller
+post clear = o0 0.75
+post o0 = ref ResourceSaved
+post clear = o0 0.25
+)ini";
+ Engine raw;raw.load({{"",ini}},true);raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ const AttachmentRef source{7,3},temporary{8,4};
+ const auto lease=std::make_shared<int>(0);
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?Ref::attached(source):Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](AttachmentRef view)->std::optional<ImageDimensions>{
+  if(view==source)return ImageDimensions{128,64,1,1};
+  if(view==temporary)return ImageDimensions{64,32,1,1};
+  return {};
+ };
+ draw.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{128,64});};
+ draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view){
+  CHECK(view==source);
+  auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
+  return AttachmentAllocation{ref};
+ };
+ const auto plan=raw.draw(draw);
+ for(const auto& reason:plan.unsupportedCommands){std::cerr<<reason<<'\n';}
+ CHECK(!plan.unsupported&&plan.draws.size()==2&&plan.clears.size()==3&&plan.outputs.size()==11);
+ if(plan.outputs.size()==11&&plan.clears.size()==3&&plan.draws.size()==2){
+  for(unsigned i=0;i<=8;++i){
+   CHECK(plan.outputs[i].slot==i&&plan.outputs[i].source.kind==Ref::Null&&!plan.outputs[i].afterCaller);
+  }
+  CHECK(plan.outputs[9].source.attachment==temporary&&plan.outputs[9].source.attachmentLease==lease&&
+        plan.outputs[9].order<plan.clears[0].order);
+  CHECK(plan.draws[1].args==std::vector<float>({64,0,0}));
+  CHECK(plan.clears[0].view==temporary&&plan.clears[0].beforeDraw==1&&plan.clears[0].imageLease==lease);
+  CHECK(plan.clears[1].view==temporary&&plan.clears[1].afterCaller);
+  CHECK(plan.outputs[10].afterCaller&&plan.outputs[10].source.attachment==source&&
+        plan.clears[1].order<plan.outputs[10].order&&plan.outputs[10].order<plan.clears[2].order);
+  CHECK(plan.clears[2].view==source&&plan.clears[2].afterCaller);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourcemesh","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ const auto live=packed.drawLive("Body",draw);
+ for(const auto& reason:live.unsupported){std::cerr<<reason<<'\n';}
+ CHECK(live.unsupported.empty()&&live.total==1&&live.pre==1&&live.clears.size()==3&&live.outputs.size()==11);
+ if(live.outputs.size()==11&&live.clears.size()==3){
+  CHECK(live.outputs[9].source.attachment==temporary&&live.outputs[9].beforeDraw==0&&live.clears[0].beforeDraw==0);
+  CHECK(live.outputs[10].source.attachment==source&&live.outputs[10].afterCaller&&live.outputs[10].beforeDraw==1);
+ }
 }
 
 static void officialResourceCommands(){
@@ -809,7 +879,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();attachmentDescriptions();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();attachmentDescriptions();attachmentBindings();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

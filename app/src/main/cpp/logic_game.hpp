@@ -76,7 +76,7 @@ public:
  enum class Source {Replay,Live};
  struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
-                  std::vector<migoto::AttachmentCopy> copies{};};
+                  std::vector<migoto::AttachmentCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -101,10 +101,10 @@ public:
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
  RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
   auto r=engine.draw(d,undo);
-  if(!r.customShaders.empty()||!r.clears.empty()||!r.copies.empty()||r.unsupported){
+  if(!r.customShaders.empty()||!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()||r.unsupported){
    auto problems=std::move(r.unsupportedCommands);
    for(const auto& shader:r.customShaders){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}
-   if(!r.clears.empty()||!r.copies.empty()){problems.push_back("蒙皮关联阶段无法操作绘制附件");}
+   if(!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()){problems.push_back("蒙皮关联阶段无法操作绘制附件");}
    if(problems.empty()){problems.push_back("蒙皮关联的 INI 命令无法执行");}
    return {{},{},std::move(problems)};
   }
@@ -144,7 +144,7 @@ public:
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
   LiveDraw plan;plan.original=!result.skip;
   std::vector<size_t> precedingDraws;
-  if(!result.clears.empty()||!result.copies.empty()){precedingDraws.resize(result.draws.size()+1);}
+  if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()){precedingDraws.resize(result.draws.size()+1);}
   for(size_t i=0;i<result.draws.size();i++){
    const auto& draw=result.draws[i];
    if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
@@ -173,9 +173,10 @@ public:
     }
     return true;
    };
-   if(!remap(result.clears)||!remap(result.copies))return {};
+   if(!remap(result.clears)||!remap(result.copies)||!remap(result.outputs))return {};
    plan.clears=std::move(result.clears);
    plan.copies=std::move(result.copies);
+   plan.outputs=std::move(result.outputs);
   }
   plan.callerEffect=std::move(result.shaderRegex);
   plan.signature=signature(part,&result,&d.bindings);

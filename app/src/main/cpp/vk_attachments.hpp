@@ -118,6 +118,10 @@ inline VkImageAspectFlags imageAspects(VkFormat format){
   default:return VK_IMAGE_ASPECT_COLOR_BIT;
  }
 }
+inline VkExtent2D mipExtent(VkExtent2D image,uint32_t level){
+ const auto shift=std::min(level,31u);
+ return {std::max(image.width>>shift,1u),std::max(image.height>>shift,1u)};
+}
 inline bool floatClearFormat(VkFormat format){
  switch(format){
   case VK_FORMAT_R8_UNORM:case VK_FORMAT_R8_SNORM:case VK_FORMAT_R8_SRGB:
@@ -246,7 +250,8 @@ struct Catalog {
   const auto usage=attach|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
   return ImageSpec{image->format,image->size,image->samples,usage,image->mips,image->layers,view.range};
  }
- std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr)const{
+ std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr,
+                              const Framebuffer* replacement=nullptr)const{
   if(empty){*empty=false;}
   if(!recording.inlineCommands)return {};
   const auto pass=passes.find(recording.pass);
@@ -257,8 +262,9 @@ struct Catalog {
   const auto& sub=pass->second.subpasses[recording.subpass];
   const auto& ref=color?sub.color[*color]:sub.depth;
   if(ref.attachment==VK_ATTACHMENT_UNUSED){if(empty){*empty=true;}return {};}
-  if(ref.attachment>=frame->second.views.size()||ref.attachment>=pass->second.attachments.size())return {};
-  const auto [handle,generation]=frame->second.views[ref.attachment];
+  const auto& attachments=replacement?replacement->views:frame->second.views;
+  if(ref.attachment>=attachments.size()||ref.attachment>=pass->second.attachments.size())return {};
+  const auto [handle,generation]=attachments[ref.attachment];
   const auto view=views.find(handle);
   if(view==views.end()||view->second.generation!=generation)return {};
   const auto image=images.find(view->second.image);
@@ -266,15 +272,15 @@ struct Catalog {
   const auto& source=image->second;
   const auto& definition=pass->second.attachments[ref.attachment];
   if(source.format!=definition.format||source.samples!=definition.samples)return {};
-  const auto mip=std::min(view->second.range.baseMipLevel,31u);
-  const VkExtent2D size{std::max(source.size.width>>mip,1u),std::max(source.size.height>>mip,1u)};
+  const auto size=mipExtent(source.size,view->second.range.baseMipLevel);
   return Target{view->second.image,handle,view->second.format,size,source.size,ref.layout,view->second.range,
                 source.usage,source.samples,view->second.generation,ref.attachment};
  }
- std::optional<std::pair<std::optional<unsigned>,Target>> bound(const Recording& recording,VkImageView view,uint64_t generation)const{
+ std::optional<std::pair<std::optional<unsigned>,Target>> bound(const Recording& recording,VkImageView view,uint64_t generation,
+                                                               const Framebuffer* replacement=nullptr)const{
   for(unsigned i=0;i<=8;++i){
    const auto slot=i<8?std::optional<unsigned>(i):std::nullopt;
-   const auto candidate=target(recording,slot);
+   const auto candidate=target(recording,slot,nullptr,replacement);
    if(candidate&&candidate->view==view&&candidate->viewGeneration==generation)return std::make_pair(slot,*candidate);
   }
   return {};
@@ -310,8 +316,8 @@ struct Catalog {
          size_t(std::count(stored.begin(),stored.end(),true))==original.attachments.size();
  }
  std::optional<Clear> clear(const Recording& recording,std::optional<unsigned> color,const std::array<float,4>& values,
-                            uint8_t stencil,bool depthOnly,bool stencilOnly)const{
-  const auto current=target(recording,color);
+                            uint8_t stencil,bool depthOnly,bool stencilOnly,const Framebuffer* replacement=nullptr)const{
+  const auto current=target(recording,color,nullptr,replacement);
   if(!current)return {};
   const auto& area=recording.area;
   if(area.offset.x||area.offset.y||!area.extent.width||!area.extent.height||
