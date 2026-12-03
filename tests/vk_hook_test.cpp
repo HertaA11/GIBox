@@ -1077,6 +1077,8 @@ static void ordinaryTextureTrial(){
   "handling = skip\ndrawindexedinstanced = 6, 2, 0, -3, 1\ndrawindexedinstanced = 18, 1, 6, -3, 2\n"
   "[TextureOverrideUniform]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 26\n"
   "ResourceAlias = ref vs-cb49\nvs-cb49 = ref vs-cb50\ndraw = 9, 0\nvs-cb49 = ref ResourceAlias\n"
+  "[ResourceTemporaryUniform]\n[TextureOverrideTemporaryUniform]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 27\n"
+  "ResourceAlias = ref vs-cb49\nvs-cb49 = ref ResourceTemporaryUniform\ndraw = 8, 0\nvs-cb49 = ref ResourceAlias\n"
   "[TextureOverrideVertexRef]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 28\n"
   "ResourceAlias = ref vb0\nvb0 = ref vb1\ndraw = 10, 0\nvb0 = ref ResourceAlias\n"
   "[TextureOverrideClear]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 30\n"
@@ -1150,6 +1152,25 @@ static void ordinaryTextureTrial(){
  };
  calls.clear();resourceOnCmdDraw(command,26,1,0,0);
  assert((calls==std::vector<uintptr_t>{526,9,gpuHandle(original),26}));
+ const auto temporary=fake<VkBuffer>(548);
+ auto& transient=dev.temporaryBuffers[{1,"resourcetemporaryuniform",32,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT}];
+ transient.gpu={temporary,{},32,32,17};
+ transient.usage=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+ transient.reference.kind=migoto::Ref::Buffer;
+ transient.reference.hashKnown=false;
+ transient.reference.buffer={gpuHandle(temporary),17,0,32};
+ transient.reference.bufferLease=std::make_shared<char>(0);
+ dev.temporaryBuffersByHandle.emplace(temporary,&transient);
+ dev.textureLogic.at({0,true}).engine.customResources["resourcetemporaryuniform"]=transient.reference;
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){*out=fake<VkDescriptorSet>(549);return VK_SUCCESS;};
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==3&&writes[1].dstBinding==5);
+  const auto& bound=*writes[1].pBufferInfo;
+  assert(bound.buffer==fake<VkBuffer>(548)&&bound.offset==0&&bound.range==16);
+ };
+ calls.clear();resourceOnCmdDraw(command,27,1,0,0);
+ assert((calls==std::vector<uintptr_t>{549,8,gpuHandle(original),27}));
+ assert(tintState().commands.at(command).second.gpuBuffers.count(temporary));
  const VkVertexInputBindingDescription streams[]={{0,12,VK_VERTEX_INPUT_RATE_VERTEX},{1,12,VK_VERTEX_INPUT_RATE_VERTEX}};
  const VkVertexInputAttributeDescription attributes[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,0},{1,1,VK_FORMAT_R32G32B32_SFLOAT,0}};
  const VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,nullptr,0,2,streams,2,attributes};

@@ -51,18 +51,20 @@ struct BufferRef {
 };
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
 struct Ref {
- enum Kind {None,Null,Game,Mod,Attachment} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
+ enum Kind {None,Null,Game,Mod,Attachment,Buffer} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
  uint64_t owner=0;
  AttachmentRef attachment{};
  std::shared_ptr<const void> attachmentLease{};
  BufferRef buffer{};
+ std::shared_ptr<const void> bufferLease{};
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
  bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
-struct AttachmentAllocation {Ref ref;const char* error=nullptr;};
+struct ResourceAllocation {Ref ref;const char* error=nullptr;};
+using AttachmentAllocation=ResourceAllocation;
 
 struct ResourceDef {std::string name,shortName,ns,path;std::map<std::string,std::string> values;};   // values: lowercase key -> first value
 using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
@@ -89,6 +91,10 @@ struct DrawInfo {
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<Ref(const std::string&)> bufferAt{};
+ std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
+ std::function<ResourceAllocation(uint64_t,const std::string&,const Ref&)> allocateBuffer{};
+ std::function<const char*(const Ref&)> checkBufferCopy{};
+ std::function<bool(const Ref&)> validBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
@@ -122,7 +128,7 @@ struct AttachmentClear {
  size_t beforeDraw=0,order=0;
  std::string where;
 };
-struct AttachmentCopy {
+struct ResourceCopy {
  Ref source,destination;
  bool afterCaller=false;
  size_t beforeDraw=0,order=0;
@@ -147,7 +153,7 @@ struct DrawResult {
  std::vector<std::string> shaderCalls;
  ShaderRegexInputs shaderRegex{};
  std::vector<AttachmentClear> clears{};
- std::vector<AttachmentCopy> copies{};
+ std::vector<ResourceCopy> copies{};
  std::vector<AttachmentBinding> outputs{};
  size_t nextAttachmentOrder()const{return clears.size()+copies.size()+outputs.size();}
 };
@@ -506,6 +512,10 @@ inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
   resourceUnsupported(s,line,"无法确认 Vulkan 附件引用仍有效");
   return false;
  }
+ if(ref.buffer&&s.draw&&s.draw->validBuffer&&!s.draw->validBuffer(ref)){
+  resourceUnsupported(s,line,"Vulkan Buffer 引用的身份或范围已失效");
+  return false;
+ }
  if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
  resourceUnsupported(s,line,"公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定");
  return false;
@@ -717,6 +727,35 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    return;
   }
   const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&copies()&&!transform;
+  bool bufferOperation=false;
+  if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||(copies()&&!transform))&&s.draw){
+   ResourceAllocation found;
+   if(r.buffer){found.ref=r;}
+   else if(s.draw->resolveBuffer){found=s.draw->resolveBuffer(r);}
+   if(found.error){resourceUnsupported(s,where,found.error);return;}
+   if(found.ref.buffer){
+    const auto* definition=s.e.resourceDefinition(to);
+    if(!definition||!definition->values.empty()||!s.draw->allocateBuffer){
+     resourceUnsupported(s,where,"Buffer 操作需要由后端分配且未指定描述覆盖的资源段");return;
+    }
+    if(!description){
+     if(!s.result||!s.draw->checkBufferCopy||s.result->copies.size()>=128){
+      resourceUnsupported(s,where,"当前绘制无法规划 Vulkan Buffer 复制");return;
+     }
+     if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
+    }
+    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
+    auto allocation=s.draw->allocateBuffer(scope.runtimeResourceScope(),to,found.ref);
+    if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
+    if(!description){
+     if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
+     s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
+                                 s.result->nextAttachmentOrder(),where});
+    }
+    r=std::move(allocation.ref);
+    bufferOperation=true;
+   }
+  }
   if(attachmentCopy){
    if(!s.result||!s.draw||!s.draw->checkAttachmentCopy){
     resourceUnsupported(s,where,"copy 需要已跟踪的 Vulkan 渲染通道");return;
@@ -724,7 +763,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(const char* error=s.draw->checkAttachmentCopy(r)){resourceUnsupported(s,where,error);return;}
    if(s.result->copies.size()>=128){resourceUnsupported(s,where,"单次绘制的附件复制次数超出上限");return;}
   }
-  if(live&&((description&&r.kind!=Ref::Null)||attachmentCopy)){
+  if(!bufferOperation&&live&&((description&&r.kind!=Ref::Null)||attachmentCopy)){
    const auto* definition=s.e.resourceDefinition(to);
    if(!dstResource||r.kind!=Ref::Attachment||!definition||!definition->values.empty()||!s.draw||!s.draw->allocateAttachment){
     resourceUnsupported(s,where,"附件操作需要已跟踪的图像和未指定描述覆盖的资源段");
@@ -743,8 +782,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 附件只支持引用和活动视图清理，复制与换绑需要渲染通道同步");
    return;
   }
+  if(!bufferOperation&&live&&r.buffer&&copies()){
+   resourceUnsupported(s,where,"当前 Vulkan Buffer 复制需要未覆盖描述的资源段和受支持的复制选项");
+   return;
+  }
   if(vulkanCopies){
-   if(copies()&&!description&&!attachmentCopy&&r.kind!=Ref::Null){
+   if(copies()&&!description&&!attachmentCopy&&!bufferOperation&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
     if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
      r=Ref::mod(ready->second);
@@ -845,15 +888,15 @@ inline float RunState::slotFilter(const std::string& slot){
  Ref resolved;
  const auto bound=bindings->find(slot);
  const bool output=outputSlot(slot)||backBufferSlot(slot);
- if(output||(bound==bindings->end()&&named)){resolved=resolveResource(*this,slot);}
+ if(output||(bound==bindings->end()&&(named||(draw&&draw->bufferAt)))){resolved=resolveResource(*this,slot);}
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
   if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
   return -0.0f;
  }
- if((named||ref.kind==Ref::Attachment)&&!resourceVisible(*this,ref,slot))return -0.0f;
- if(ref.kind==Ref::Attachment)return 0;
+ if((named||ref.kind==Ref::Attachment||ref.buffer)&&!resourceVisible(*this,ref,slot))return -0.0f;
+ if(ref.kind==Ref::Attachment||ref.kind==Ref::Buffer)return 0;
  if(ref.kind==Ref::Mod){
   if(!named){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}
   return 0;
@@ -861,14 +904,24 @@ inline float RunState::slotFilter(const std::string& slot){
  auto m=e.boundMatches(ref,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;
 }
 inline float RunState::resourceProperty(const std::string& slot,ResourceProperty member){
- const auto ref=resolveResource(*this,slot);
+ auto ref=resolveResource(*this,slot);
  if(emptyResource(e,ref))return -2.f;
+ if(member==ResourceProperty::Size&&ref.kind==Ref::Mod&&!ref.buffer&&draw&&draw->resolveBuffer){
+  const auto buffer=draw->resolveBuffer(ref);
+  if(buffer.error){resourceUnsupported(*this,slot,buffer.error);return -1.f;}
+  if(buffer.ref.buffer){ref=buffer.ref;}
+ }
+ if(ref.buffer){
+  if(!resourceVisible(*this,ref,slot))return -1.f;
+  return member==ResourceProperty::Size?float(ref.buffer.size):-4.f;
+ }
  if(ref.kind==Ref::Attachment&&draw&&draw->describeAttachment){
   if(const auto dimensions=draw->describeAttachment(ref.attachment))switch(member){
    case ResourceProperty::Width:return float(dimensions->width);
    case ResourceProperty::Height:return float(dimensions->height);
    case ResourceProperty::Array:return float(dimensions->layers);
    case ResourceProperty::Mips:return float(dimensions->mips);
+   case ResourceProperty::Size:return -3.f;
   }
  }
  resourceUnsupported(*this,slot,"当前资源缺少可验证的 Vulkan 图像描述");
@@ -1108,7 +1161,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
-   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)){hasRuntimeResources=true;}
+   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource){
     const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);

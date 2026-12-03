@@ -23,6 +23,7 @@ namespace migoto {
 inline std::string describe(const Engine& e,const Ref& r){
  switch(r.kind){case Ref::None:return "-";case Ref::Null:return "null";
   case Ref::Attachment:return "attachment:"+std::to_string(r.attachment.generation);
+  case Ref::Buffer:return "buffer:"+std::to_string(r.buffer.generation);
   case Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
   case Ref::Mod:{auto it=e.resources.find(r.resource);return it==e.resources.end()?r.resource:it->second.shortName;}}
  return "?";}

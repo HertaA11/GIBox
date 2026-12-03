@@ -76,7 +76,7 @@ public:
  enum class Source {Replay,Live};
  struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
-                  std::vector<migoto::AttachmentCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};};
+                  std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -313,7 +313,7 @@ private:
  // What the converter calls a ref: a [Resource] by its identity (file and layout; aliases of one file are one), a game
  // resource by its hash, "null", or "-" when nothing is bound.
  std::string identity(const migoto::Ref& r)const{switch(r.kind){case migoto::Ref::None:return "-";case migoto::Ref::Null:return "null";
-   case migoto::Ref::Attachment:return migoto::describe(engine,r);
+   case migoto::Ref::Attachment:case migoto::Ref::Buffer:return migoto::describe(engine,r);
    case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
    case migoto::Ref::Mod:{auto it=spec.resources.find(r.resource);return it==spec.resources.end()?"unknown:"+r.resource:it->second;}}
   return "?";}

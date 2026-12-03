@@ -548,7 +548,15 @@ struct TextureUpload {
  std::vector<unsigned> readingIds;
  std::future<UploadPixels> reading;
 };
-struct SkinBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size=0,allocation=0;};
+struct SkinBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size=0,allocation=0;uint64_t generation=0;};
+using TemporaryBufferKey=std::tuple<uint64_t,std::string,VkDeviceSize,VkBufferUsageFlags>;
+struct TemporaryBuffer {
+ SkinBuffer gpu;
+ migoto::Ref reference;
+ VkBufferUsageFlags usage=0;
+ uint64_t lastUse=0,retryAt=0;
+ VkDeviceSize required=0;
+};
 enum SkinStream {Rest=0,Weights,Attributes,Indices,Count,SkinStreamCount};
 struct SkinSet {VkDescriptorPool pool{};uint32_t shape=0,bits=0;std::array<VkDescriptorBufferInfo,4> buffers{};};
 struct SkinOutput {SkinBuffer buffer;bool queued=false;uint64_t revision=0,used=0;bool nativeOutput=false;};
@@ -763,6 +771,9 @@ struct TintDevice {
  uint64_t cachedPinsRevision=0;
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
+ std::map<TemporaryBufferKey,TemporaryBuffer> temporaryBuffers;
+ std::set<TemporaryBufferKey> temporaryBufferRequests;
+ std::unordered_map<VkBuffer,TemporaryBuffer*> temporaryBuffersByHandle;
  std::vector<IniGeometryAsset> warmIniBuffers,stagedIniBuffers;
  ShaderPipelines shaders;
  attachments::Catalog targets;
@@ -1192,15 +1203,18 @@ bool uploadMemory(VkDevice d,const TextureUpload& u,const VkMemoryRequirements& 
 void releaseSkinBuffer(VkDevice d,SkinBuffer& b){if(b.buffer)upDestroyBuffer.load()(d,b.buffer,nullptr);if(b.memory)upFreeMemory.load()(d,b.memory,nullptr);
  if(b.allocation){++geometryRevision;}
  b={};}
-bool makeSkinBuffer(VkDevice d,const TextureUpload& u,SkinBuffer& b,VkDeviceSize size,VkBufferUsageFlags flags,const void* data=nullptr){
+bool makeSkinBuffer(VkDevice d,const TextureUpload& u,SkinBuffer& b,VkDeviceSize size,VkBufferUsageFlags flags,
+                    const void* data=nullptr,VkDeviceSize available=VK_WHOLE_SIZE,VkDeviceSize* required=nullptr){
  const ::VkBufferCreateInfo p{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,size,flags,VK_SHARING_MODE_EXCLUSIVE,0,nullptr};
  if(upCreateBuffer.load()(d,&p,nullptr,&b.buffer)!=VK_SUCCESS){b.buffer={};return false;}
  VkMemoryRequirements req{};upGetBufferMemoryRequirements.load()(d,b.buffer,&req);
- if(!uploadMemory(d,u,req,data?VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT:VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,b.memory)||
+ if(required){*required=req.size;}
+ if(req.size>available||
+  !uploadMemory(d,u,req,data?VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT:VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,b.memory)||
   upBindBufferMemory.load()(d,b.buffer,b.memory,0)!=VK_SUCCESS){releaseSkinBuffer(d,b);return false;}
  if(data){void* dest=nullptr;if(upMapMemory.load()(d,b.memory,0,size,0,&dest)!=VK_SUCCESS){releaseSkinBuffer(d,b);return false;}
   std::memcpy(dest,data,size_t(size));upUnmapMemory.load()(d,b.memory);}
- b.size=size;b.allocation=req.size;++geometryRevision;return true;
+ b.size=size;b.allocation=req.size;b.generation=++geometryRevision;return true;
 }
 bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSkinPayload& p,std::array<SkinBuffer,SkinStreamCount>& dst,bool rigid=false){
  auto make=[&](SkinStream binding,const ms::Bytes& bytes,VkBufferUsageFlags flags){return !bytes.empty()&&makeSkinBuffer(d,upload,dst[binding],bytes.size(),flags,bytes.data());};
@@ -1261,6 +1275,7 @@ uint64_t skinBytes(const TintDevice& device){
   auto bytes=skinBytes(device.skin);
   for(const auto& entry:device.preparedSkins)for(const auto& buffer:entry.second.input){bytes+=buffer.allocation;}
   for(const auto& [asset,buffer]:device.iniBuffers){bytes+=buffer.allocation;}
+  for(const auto& [key,buffer]:device.temporaryBuffers){bytes+=buffer.gpu.allocation;}
   device.geometryBytes=bytes;device.measuredGeometryRevision=geometryRevision;
  }
  return device.geometryBytes;
@@ -1281,15 +1296,17 @@ void queueIniBuffers(const TextureProgram& program,TintDevice& device,std::vecto
   if(!device.iniBuffers.count(entry.second)){pending.push_back(entry.second);}
  }
 }
+VkBufferUsageFlags iniBufferUsage(const IniGeometry& asset){
+ return VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(asset.indexWidth?VK_BUFFER_USAGE_INDEX_BUFFER_BIT:0);
+}
 void prepareIniBuffer(VkDevice device,TintDevice& dev,std::vector<IniGeometryAsset>& pending){
  while(!pending.empty()&&dev.iniBuffers.count(pending.back())){pending.pop_back();}
  if(pending.empty())return;
  const auto asset=pending.back();
  if(!geometryRoom(dev,asset->bytes.size()+65536,false))return;
  auto& buffer=dev.iniBuffers[asset];
- const auto usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
-                  (asset->indexWidth?VK_BUFFER_USAGE_INDEX_BUFFER_BIT:0);
- if(!makeSkinBuffer(device,dev.upload,buffer,asset->bytes.size(),usage,asset->bytes.data())){
+ if(!makeSkinBuffer(device,dev.upload,buffer,asset->bytes.size(),iniBufferUsage(*asset),asset->bytes.data())){
   dev.iniBuffers.erase(asset);
   T().noteTextureEvent("vulkan-ini-buffer-error","独立几何缓冲区无法分配，保留原版绘制");
  }
@@ -1576,6 +1593,55 @@ void releaseTemporaryImage(VkDevice device,TintDevice& dev,const TextureGpu& ima
  dev.targets.images.erase(image.image);
  dev.temporaryImageBytes-=image.bytes;
  destroyGpuImage(device,image);
+}
+void invalidateBufferClones(TintDevice& dev,VkBuffer buffer){
+ for(auto& [set,clone]:dev.clones){
+  if(std::find(clone.buffers.begin(),clone.buffers.end(),buffer)!=clone.buffers.end()){clone.valid=false;}
+ }
+}
+void collectTemporaryBuffers(VkDevice device,TintDevice& dev,const CommandPins& pins,bool pressure,
+                             const TemporaryBuffer* requested=nullptr){
+ for(auto it=dev.temporaryBuffers.begin();it!=dev.temporaryBuffers.end();){
+  auto& buffer=it->second;
+  if(&buffer==requested||buffer.reference.bufferLease.use_count()>1||pins.buffers.count(buffer.gpu.buffer)||
+     dev.temporaryBufferRequests.count(it->first)||(!pressure&&dev.upload.clock-buffer.lastUse<120)){
+   ++it;continue;
+  }
+  if(buffer.gpu.buffer){
+   dev.temporaryBuffersByHandle.erase(buffer.gpu.buffer);
+   invalidateBufferClones(dev,buffer.gpu.buffer);
+   releaseSkinBuffer(device,buffer.gpu);
+  }
+  it=dev.temporaryBuffers.erase(it);
+ }
+}
+void serviceTemporaryBuffers(VkDevice device,TintDevice& dev,const CommandPins& pins){
+ if(dev.temporaryBufferRequests.empty())return;
+ auto request=dev.temporaryBufferRequests.extract(dev.temporaryBufferRequests.begin());
+ auto& entry=dev.temporaryBuffers.at(request.value());
+ const auto& [scope,name,size,usage]=request.value();
+ if(dev.upload.clock-entry.lastUse>120)return;
+ entry.retryAt=dev.upload.clock+8;
+ const auto available=[&]{
+  const auto used=skinBytes(dev)+dev.temporaryImageBytes+dev.upload.imageBytes;
+  return used<gpuBudget?gpuBudget-used:0;
+ };
+ const auto bytes=std::max(size,entry.required);
+ if(available()<bytes){
+  collectTemporaryBuffers(device,dev,pins,true,&entry);
+  const auto reserved=skinBytes(dev)+dev.temporaryImageBytes;
+  if(available()<bytes&&reserved<gpuBudget){evictImages(device,dev,pins,bytes,gpuBudget-reserved);}
+ }
+ if(available()<bytes)return;
+ auto lease=std::make_shared<const char>(0);
+ if(!makeSkinBuffer(device,dev.upload,entry.gpu,size,usage,nullptr,available(),&entry.required))return;
+ entry.usage=usage;
+ entry.reference.kind=migoto::Ref::Buffer;
+ entry.reference.hashKnown=false;
+ entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size};
+ entry.reference.bufferLease=std::move(lease);
+ dev.temporaryBuffersByHandle.emplace(entry.gpu.buffer,&entry);
+ T().noteTextureEvent("vulkan-ini-temporary-buffer",name+" bytes="+std::to_string(size));
 }
 void collectTemporaryImages(VkDevice device,TintDevice& dev,bool pressure,const TemporaryImage* pending=nullptr){
  for(auto it=dev.temporaryImages.begin();it!=dev.temporaryImages.end();){
@@ -2252,7 +2318,8 @@ void serviceUploads(VkQueue queue){
    const bool staging=staged!=it->second.preparingCatalog||(staged&&!staged->gpuPrepared.load(std::memory_order_acquire));
    if(!maintenance&&!staging&&it->second.measuredGeometryRevision==geometryRevision&&
       seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.warmIniBuffers.empty()&&
-      it->second.temporaryRequests.empty()&&it->second.resumeRequests.empty()&&it->second.outputFramebufferRequests.empty()&&
+      it->second.temporaryRequests.empty()&&it->second.temporaryBufferRequests.empty()&&it->second.resumeRequests.empty()&&
+      it->second.outputFramebufferRequests.empty()&&
       u.requested.empty()&&u.warm.empty()&&
       !u.reading.valid()&&u.readingIds.empty())return;
    auto& dev=it->second;
@@ -2270,9 +2337,10 @@ void serviceUploads(VkQueue queue){
    }
    const auto& pins=dev.cachedPins;
    if(maintenance||staging){collectGpuResources(d,it->second,pins);}
-   if(maintenance){collectTemporaryImages(d,dev,false);collectResumedPasses(d,dev);}
+   if(maintenance){collectTemporaryImages(d,dev,false);collectTemporaryBuffers(d,dev,pins,false);collectResumedPasses(d,dev);}
    serviceResumedPasses(d,dev);
    serviceTemporaryImages(d,queue,family,dev,pins);
+   serviceTemporaryBuffers(d,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
    const auto interested=selectedProfiles(seen,*std::atomic_load(&T().activeSkins));
@@ -3028,6 +3096,7 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
   releaseSkin(d,dev.skin);
   for(auto& entry:dev.preparedSkins)for(auto& buffer:entry.second.input){releaseSkinBuffer(d,buffer);}
   for(auto& entry:dev.iniBuffers){releaseSkinBuffer(d,entry.second);}
+  for(auto& entry:dev.temporaryBuffers){releaseSkinBuffer(d,entry.second.gpu);}
   for(const auto& entry:dev.outputFramebuffers){destroyResumedPass(d,*entry.second);}
   for(const auto& entry:dev.resumedPasses){destroyResumedPass(d,*entry.second);}
   for(const auto& entry:dev.temporaryImages){releaseTemporaryImage(d,dev,entry.second.gpu);}
@@ -3140,10 +3209,7 @@ void restoreIndexBuffer(VkCommandBuffer command,VkBuffer buffer,VkDeviceSize off
  else{cmdBindIndexBuffer.load()(command,gpuHandle(buffer),offset,type);}
 }
 void skinForgetBuffer(VkDevice d,VkBuffer buffer){tintObserve([&](auto& s){auto i=s.devices.find(d);if(i==s.devices.end())return;auto& x=i->second.skin;
- for(auto& entry:i->second.clones){
-  auto& clone=entry.second;
-  if(std::find(clone.buffers.begin(),clone.buffers.end(),buffer)!=clone.buffers.end()){clone.valid=false;}
- }
+ invalidateBufferClones(i->second,buffer);
  auto o=x.output.find(buffer);if(o!=x.output.end()){auto b=o->second.buffer;x.retired.push_back(b);x.output.erase(o);}
  for(auto a=x.sharedOutput.begin();a!=x.sharedOutput.end();)if(a->first.first==buffer){x.retired.push_back(a->second.buffer);a=x.sharedOutput.erase(a);}else ++a;
  for(auto a=x.seenOutputs.begin();a!=x.seenOutputs.end();)if(a->first==buffer||a->second.rest==buffer||a->second.weights==buffer)a=x.seenOutputs.erase(a);else ++a;
@@ -4290,6 +4356,86 @@ struct RecordedAttachmentCopy {
   barrier(command,transfer,all,0,0,nullptr,0,nullptr,uint32_t(after.size()),after.data());
  }
 };
+ResourceBinding capturedBuffer(const migoto::BufferRef& ref){
+ return {ResourceKind::Constant,ref.handle,ref.offset,ref.size,ref.generation};
+}
+VkBuffer bufferHandle(const migoto::BufferRef& ref){return reinterpret_cast<VkBuffer>(uintptr_t(ref.handle));}
+std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const migoto::Ref& ref){
+ if(!ref.buffer)return {};
+ if(ref.kind==migoto::Ref::Game)return T().bufferUsage(capturedBuffer(ref.buffer));
+ if(ref.kind==migoto::Ref::Buffer){
+  const auto found=device.temporaryBuffersByHandle.find(bufferHandle(ref.buffer));
+  if(found==device.temporaryBuffersByHandle.end()||found->second->reference!=ref||
+     found->second->reference.bufferLease!=ref.bufferLease)return {};
+  return found->second->usage;
+ }
+ if(ref.kind==migoto::Ref::Mod&&ref.bufferLease){
+  const auto asset=std::static_pointer_cast<const IniGeometry>(ref.bufferLease);
+  const auto gpu=device.iniBuffers.find(asset);
+  if(gpu!=device.iniBuffers.end()&&gpu->second.buffer==bufferHandle(ref.buffer)&&gpu->second.size==ref.buffer.size&&
+     gpu->second.generation==ref.buffer.generation&&!ref.buffer.offset)return iniBufferUsage(*asset);
+ }
+ return {};
+}
+bool bufferRecordingFamily(const TintDevice& device,const TintCmd& command){
+ const auto pool=device.families.find(command.pool);
+ return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
+}
+migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
+                                                   const std::string& name,const migoto::Ref& source){
+ if(!device.unprotectedPools.count(command.pool)||!bufferRecordingFamily(device,command)){
+  return {{},"copy_desc 需要在已跟踪的非受保护 Vulkan 图形队列中执行"};
+ }
+ const auto sourceUsage=iniBufferView(device,source);
+ if(!sourceUsage)return {{},"copy_desc 的 Vulkan Buffer 源范围已失效"};
+ constexpr auto bindUses=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
+                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+ const auto usage=(*sourceUsage&bindUses)|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ if(source.buffer.size>gpuBudget)return {{},"Vulkan Buffer 源范围超过设备预算"};
+ TemporaryBufferKey key{scope,name,source.buffer.size,usage};
+ auto found=device.temporaryBuffers.find(key);
+ if(found==device.temporaryBuffers.end()){
+  if(device.temporaryBufferRequests.size()>=32)return {{},"等待排队创建 Vulkan 临时 Buffer"};
+  found=device.temporaryBuffers.try_emplace(key).first;
+ }
+ auto& target=found->second;
+ target.lastUse=device.upload.clock;
+ if(target.gpu.buffer)return {target.reference};
+ if(target.retryAt<=device.upload.clock&&device.temporaryBufferRequests.size()<32){
+  device.temporaryBufferRequests.insert(std::move(key));
+ }
+ return {{},"Vulkan 临时 Buffer 尚未就绪"};
+}
+const char* checkBufferCopy(const TintDevice& device,uintptr_t id,const migoto::Ref& source){
+ const auto usage=source.kind==migoto::Ref::Game?T().bufferUsage(capturedBuffer(source.buffer),true):iniBufferView(device,source);
+ if(!usage||!(*usage&VK_BUFFER_USAGE_TRANSFER_SRC_BIT))return "copy 的源 Buffer 缺少可验证的 Vulkan TRANSFER_SRC 用途";
+ if(source.kind==migoto::Ref::Game&&!T().bufferInDraw(id,capturedBuffer(source.buffer))){
+  return "copy 的游戏 Buffer 必须仍在当前 Vulkan 绘制中绑定";
+ }
+ return nullptr;
+}
+struct RecordedBufferCopy {
+ VkBuffer source{},destination{};
+ ms::vkcap::Copy region{};
+ AttachmentTransferScope scope;
+ std::shared_ptr<const void> lease,sourceLease;
+ void record(VkCommandBuffer command)const{
+  constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
+  constexpr auto readsWrites=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  const std::array<VkBufferMemoryBarrier,2> ready{{
+   {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
+    VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,source,region.srcOffset,region.size},
+   {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,readsWrites,VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,destination,region.dstOffset,region.size}
+  }};
+  const auto barrier=upCmdPipelineBarrier.load();
+  barrier(command,all,transfer,0,0,nullptr,uint32_t(ready.size()),ready.data(),0,nullptr);
+  cmdCopyBuffer.load()(command,gpuHandle(source),gpuHandle(destination),1,&region);
+  const VkBufferMemoryBarrier written{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,
+   readsWrites,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,destination,region.dstOffset,region.size};
+  barrier(command,transfer,all,0,0,nullptr,1,&written,0,nullptr);
+ }
+};
 struct RecordedTemporaryClear {
  VkImage image{};
  VkImageSubresourceRange range{};
@@ -4315,7 +4461,7 @@ struct RecordedTemporaryClear {
 };
 struct TimedAttachmentOperation {
  size_t beforeDraw,order;
- std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedTemporaryClear,RecordedOutputBinding> action;
+ std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedBufferCopy,RecordedTemporaryClear,RecordedOutputBinding> action;
 };
 struct AttachmentOperations {
  std::vector<TimedAttachmentOperation> before,after;
@@ -4327,7 +4473,8 @@ struct AttachmentOperations {
     if constexpr(!std::is_same_v<std::decay_t<decltype(action)>,attachments::Clear>){
      command.attachmentPins.insert(action.scope.resume);
      if constexpr(!std::is_same_v<std::decay_t<decltype(action)>,RecordedOutputBinding>){command.attachmentPins.insert(action.lease);}
-     if constexpr(std::is_same_v<std::decay_t<decltype(action)>,RecordedAttachmentCopy>){
+     if constexpr(std::is_same_v<std::decay_t<decltype(action)>,RecordedAttachmentCopy>||
+                  std::is_same_v<std::decay_t<decltype(action)>,RecordedBufferCopy>){
       if(action.sourceLease){command.attachmentPins.insert(action.sourceLease);}
      }
     }
@@ -4391,7 +4538,7 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const TintCmd& bin
 }
 std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
                                         const std::vector<migoto::AttachmentClear>& clears,
-                                        const std::vector<migoto::AttachmentCopy>& copies,size_t preDraws,size_t drawCount,
+                                        const std::vector<migoto::ResourceCopy>& copies,size_t preDraws,size_t drawCount,
                                         AttachmentOperations& result,const std::vector<migoto::AttachmentBinding>& outputs={},
                                         bool caller=true){
  if(clears.empty()&&copies.empty()&&outputs.empty())return {};
@@ -4491,7 +4638,22 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
   phase.push_back({draw,op.order,*resolved});
   return {};
  };
- const auto planCopy=[&](const migoto::AttachmentCopy& op,auto& phase,size_t draw)->std::string{
+ const auto planCopy=[&](const migoto::ResourceCopy& op,auto& phase,size_t draw)->std::string{
+  if(op.source.buffer){
+   const auto& src=op.source.buffer;
+   const auto& dst=op.destination.buffer;
+   const auto source=iniBufferView(device,op.source);
+   const auto destination=iniBufferView(device,op.destination);
+   if(!source||!(*source&VK_BUFFER_USAGE_TRANSFER_SRC_BIT)||!destination||
+      !(*destination&VK_BUFFER_USAGE_TRANSFER_DST_BIT)||op.destination.kind!=migoto::Ref::Buffer||
+      src.handle==dst.handle||src.size!=dst.size||!bufferRecordingFamily(device,bind)||!cmdCopyBuffer.load()){
+    return "Vulkan Buffer 复制的来源、目标范围或传输队列已失效";
+   }
+   if(const char* error=prepareTransfer())return error;
+   phase.push_back({draw,op.order,RecordedBufferCopy{bufferHandle(src),bufferHandle(dst),{src.offset,dst.offset,src.size},
+                                                     scope(),op.destination.bufferLease,op.source.bufferLease}});
+   return {};
+  }
   const auto view=attachmentView(op.destination.attachment);
   const auto* destination=catalog.describe(view,op.destination.attachment.generation);
   const auto readView=attachmentView(op.source.attachment);
@@ -4520,7 +4682,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
                                                         op.source.attachmentLease}});
   return {};
  };
- using Input=std::variant<const migoto::AttachmentClear*,const migoto::AttachmentCopy*,const migoto::AttachmentBinding*>;
+ using Input=std::variant<const migoto::AttachmentClear*,const migoto::ResourceCopy*,const migoto::AttachmentBinding*>;
  std::vector<Input> ordered;
  ordered.reserve(clears.size()+copies.size()+outputs.size());
  for(const auto& op:clears){ordered.push_back(&op);}
@@ -4721,9 +4883,28 @@ VkShaderStageFlags descriptorStages(const TintSet& set,unsigned binding){
 migoto::BufferRef storeBufferRef(const ResourceBinding& binding){
  return {binding.handle,binding.generation,binding.offset,binding.size};
 }
-void describeDrawBuffers(migoto::DrawInfo& draw,const TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
+void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
                          const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr){
- if(!logic.hasStoreCommands&&!(logic.publicScope&&logic.publicScope->hasStoreCommands))return;
+ const auto usesBuffers=[](const auto& engine){return engine.hasStoreCommands||engine.hasRuntimeResources;};
+ if(!usesBuffers(logic)&&!(logic.publicScope&&usesBuffers(*logic.publicScope)))return;
+ draw.validBuffer=[&device](const migoto::Ref& ref){return bool(iniBufferView(device,ref));};
+ draw.allocateBuffer=[&device,&bind](uint64_t scope,const std::string& name,const migoto::Ref& source){
+  return requestTemporaryBuffer(device,bind,scope,name,source);
+ };
+ draw.checkBufferCopy=[&device,command](const migoto::Ref& source){
+  return checkBufferCopy(device,gpuHandle(command),source);
+ };
+ if(packed)draw.resolveBuffer=[&device,packed](const migoto::Ref& ref)->migoto::ResourceAllocation{
+  if(ref.kind!=migoto::Ref::Mod)return {};
+  const auto asset=packed->find(ref.resource);
+  if(asset==packed->end())return {};
+  const auto gpu=device.iniBuffers.find(asset->second);
+  if(gpu==device.iniBuffers.end()||!gpu->second.buffer)return {{},"转换包中的 Vulkan Buffer 尚未就绪"};
+  auto source=ref;
+  source.buffer={gpuHandle(gpu->second.buffer),gpu->second.generation,0,gpu->second.size};
+  source.bufferLease=asset->second;
+  return {source};
+ };
  const auto id=device.shaders.descriptorGuard?0:gpuHandle(command);
  draw.readCpuBuffer=[id,packed](const migoto::Ref& ref,uint64_t offset)->std::optional<float>{
   if(ref.kind==migoto::Ref::Mod&&packed){
@@ -4855,6 +5036,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
     return resource.slot.kind==ResourceKind::Vertex&&resource.slot.binding==binding;
    });
    add(key,hash==resources.end()?std::nullopt:std::optional<uint32_t>(hash->hash),identity);
+   observed.bindings.at(key).buffer=storeBufferRef(*captured);
   }
  }
  for(const auto& resource:resources){
@@ -5149,6 +5331,19 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      const auto [set,binding]=target->second;
      if(!sets[set])return {};
      const bool sampled=imageMask(*sets[set])&(1u<<binding);
+     if(original&&ref.kind==migoto::Ref::Buffer){
+      const auto usage=iniBufferView(device,ref);
+      const auto destination=T().boundDrawDescriptor(gpuHandle(command),{ResourceKind::Constant,set,binding});
+      if(sampled||!usage||!(*usage&VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)||!destination||destination->size>ref.buffer.size){
+       reason=slot+"：临时 Buffer 与目标常量槽不兼容";return {};
+      }
+      const auto replacement=std::make_tuple(bufferHandle(ref.buffer),ref.buffer.offset,destination->size);
+      auto& out=buffers[set][binding];
+      if(std::get<0>(out)&&out!=replacement)return {};
+      out=replacement;
+      bind.pinBuffer(bufferHandle(ref.buffer));
+      continue;
+     }
      if(original&&ref.kind==migoto::Ref::Game){
       const auto from=sources.find(ref.resource);if(from==sources.end())return {};
       const auto [sourceSet,sourceBinding,range]=from->second;

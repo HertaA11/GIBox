@@ -440,6 +440,70 @@ post clear = od stencil 0xab
  CHECK(raw.draw(draw).unsupported);
 }
 
+static void bufferOperations(){
+ const std::string ini=R"ini(
+[Constants]
+global persist $seen = 0
+[ResourceSource]
+[ResourceDescription]
+[ResourceSaved]
+[ResourceOriginalIB]
+[ResourceMesh]
+[TextureOverrideBuffers]
+hash = 11223344
+$seen = 1
+ResourceSource = ref ps-cb0
+ResourceDescription = copy_desc ResourceSource
+ResourceDescription = copy_desc ps-cb1 unless_null
+ResourceSaved = copy ResourceSource
+ResourceOriginalIB = ref ib
+ib = ResourceMesh
+drawindexed = ResourceSaved->size, 0, 0
+ib = ref ResourceOriginalIB
+post ResourceSaved = copy ResourceDescription
+)ini";
+ Engine raw;
+ raw.load({{"",ini}},true);
+ raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)},{"ps-cb0",Ref::game(0x9876)},{"ps-cb1",Ref{Ref::Null,0,{}}}},{"ib"});
+ draw.live=true;
+ draw.bindings.at("ps-cb0").buffer={1,20,4,12};
+ std::vector<std::string> requests;
+ const auto lease=std::make_shared<int>(1);
+ draw.allocateBuffer=[&](uint64_t scope,const std::string& name,const Ref& source){
+  CHECK(scope&&source.buffer.size==12);
+  requests.push_back(name);
+  Ref result;
+  result.kind=Ref::Buffer;result.hashKnown=false;
+  result.buffer={name=="resourcedescription"?2u:3u,21,0,source.buffer.size};
+  result.bufferLease=lease;
+  return ResourceAllocation{result};
+ };
+ bool rejectPost=false;
+ draw.checkBufferCopy=[&](const Ref& ref)->const char*{return rejectPost&&ref.kind==Ref::Buffer?"无传输源":nullptr;};
+ const auto selected=raw.draw(draw);
+ CHECK(!selected.unsupported&&selected.draws.size()==1&&selected.copies.size()==2);
+ CHECK(requests==std::vector<std::string>({"resourcedescription","resourcesaved","resourcesaved"}));
+ if(selected.copies.size()==2&&selected.draws.size()==1){
+  const auto& first=selected.copies.front();const auto& second=selected.copies.back();
+  CHECK(first.source.buffer.handle==1&&first.source.buffer.offset==4&&first.destination.buffer.handle==3);
+  CHECK(!first.afterCaller&&first.beforeDraw==0&&first.order==0);
+  CHECK(second.afterCaller&&second.beforeDraw==1&&second.order==1&&second.source.buffer.handle==2);
+  CHECK(selected.draws[0].args.front()==12);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});spec.parts["Body"]={{"ib","Body","ib"}};spec.resources={{"resourcemesh","mesh"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ const auto plan=packed.drawLive("Body",draw);
+ CHECK(plan.unsupported.empty()&&plan.total==1&&plan.copies.size()==2);
+ rejectPost=true;
+ raw.globals.at("$seen").value=0;
+ raw.persistDirty=false;
+ raw.customResources.clear();
+ const auto failed=raw.draw(draw);
+ CHECK(failed.unsupported&&raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0);
+}
+
 static void attachmentDescriptions(){
  Engine engine;
  engine.load({{"",R"ini(
@@ -879,7 +943,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();attachmentDescriptions();attachmentBindings();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

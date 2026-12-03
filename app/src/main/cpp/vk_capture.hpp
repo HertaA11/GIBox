@@ -371,7 +371,7 @@ private:
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
-  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false;};
+  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false,ordinary=false;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes,format;uint64_t generation;
@@ -732,6 +732,38 @@ public:
   if(ref.size==~0ull){ref.size=available;}
   if(!ref.size||ref.size>available)return {};
   return ref;
+ }
+ std::optional<uint32_t> bufferUsage(const ResourceBinding& view,bool ordinary=false){
+  std::lock_guard<std::mutex> lock(m);
+  const auto buffer=buffers.find(view.handle);
+  if(buffer==buffers.end()||buffer->second.generation!=view.generation||
+     (ordinary&&(!buffer->second.bound||!buffer->second.ordinary))||
+     view.offset>=buffer->second.size||!view.size||view.size>buffer->second.size-view.offset)return {};
+  return buffer->second.usage;
+ }
+ bool bufferInDraw(uintptr_t command,const ResourceBinding& view){
+  std::lock_guard<std::mutex> lock(m);
+  const auto found=commands.find(command);
+  if(found==commands.end())return false;
+  const auto& state=found->second;
+  const auto matches=[&](const ResourceBinding& bound){
+   if(bound.handle!=view.handle||bound.generation!=view.generation||bound.offset!=view.offset)return false;
+   if(bound.size!=~0ull)return bound.size==view.size;
+   const auto buffer=buffers.find(bound.handle);
+   return buffer!=buffers.end()&&bound.offset<buffer->second.size&&view.size==buffer->second.size-bound.offset;
+  };
+  if(std::any_of(state.vertices.begin(),state.vertices.end(),matches))return true;
+  for(unsigned i=0;i<state.graphics.sets.size();++i){
+   const auto& current=state.graphics.sets[i];
+   const auto set=descriptors.find(current.handle);
+   if(set==descriptors.end()||current.generation!=set->second.generation)continue;
+   for(const auto& [slot,buffer]:set->second.slots){
+    if(buffer.kind!=ResourceKind::Constant||buffer.handle!=view.handle)continue;
+    const auto bound=descriptorResource(state.graphics,{buffer.kind,i,slot.first,slot.second});
+    if(bound&&matches(*bound))return true;
+   }
+  }
+  return false;
  }
  void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
@@ -1117,7 +1149,7 @@ public:
   return std::find(skinMods.begin(),skinMods.end(),name)!=skinMods.end();
  }
  void created(uint64_t buffer,uint64_t size,uint32_t usage,bool simple=true){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;b.readVersion=++resourceVersion;if(probing())b.generation=++bufferGeneration;
-  b.shadowEligible=simple&&(usage&transferDst)&&!(usage&~readOnlyBufferUses);buffers[buffer]=std::move(b);}
+  b.ordinary=simple;b.shadowEligible=simple&&(usage&transferDst)&&!(usage&~readOnlyBufferUses);buffers[buffer]=std::move(b);}
  void allocatedDedicatedBuffer(uint64_t memory,uint64_t handle){
   std::lock_guard<std::mutex> lock(m);
   const auto buffer=buffers.find(handle);
