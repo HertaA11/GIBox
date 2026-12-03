@@ -440,6 +440,48 @@ post clear = od stencil 0xab
  CHECK(raw.draw(draw).unsupported);
 }
 
+static void attachmentDescriptions(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global persist $changed = 0
+[ResourceTemporary]
+[ResourceAlias]
+[TextureOverrideAllocate]
+hash = 11223344
+handling = skip
+$changed = 1
+pre ResourceTemporary = copy_desc o0
+pre ResourceTemporary = copy_desc o1 unless_null
+pre ResourceAlias = ref ResourceTemporary
+draw = ResourceAlias->width, ResourceAlias->height
+)ini"}},true);
+ engine.start();
+ DrawInfo draw=drawOf({{"ib",Ref::game(0x11223344u)}},{"ib"});
+ draw.live=true;
+ const AttachmentRef source{7,3},temporary{8,4};
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?Ref::attached(source):Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](auto actual)->std::optional<ImageDimensions>{
+  if(actual==source||actual==temporary)return ImageDimensions{64,32,2,3};
+  return {};
+ };
+ bool ready=false;
+ unsigned requests=0;
+ draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view){
+  CHECK(scope!=0&&key=="resourcetemporary"&&view==source);
+  ++requests;
+  return ready?AttachmentAllocation{Ref::attached(temporary)}:AttachmentAllocation{{},"等待分配"};
+ };
+ const auto pending=engine.draw(draw);
+ CHECK(pending.unsupported&&pending.unsupportedCommands.front().find("等待分配")!=std::string::npos);
+ CHECK(!engine.persistDirty&&var(engine,"$changed")==0&&engine.customResources.empty());
+ ready=true;
+ const auto selected=engine.draw(draw);
+ CHECK(!selected.unsupported&&requests==2&&selected.draws.size()==1);
+ if(!selected.draws.empty()){CHECK(selected.draws.front().args==std::vector<float>({64,32}));}
+ CHECK(engine.customResources.at("resourcealias")==Ref::attached(temporary));
+}
+
 static void officialResourceCommands(){
  const std::string root="third_party/gimi-libraries/";
  Engine window;
@@ -744,7 +786,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();attachmentDescriptions();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

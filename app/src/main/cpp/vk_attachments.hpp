@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,6 +26,23 @@ struct View {
  VkFormat format;
  VkImageSubresourceRange range;
  uint64_t generation,imageGeneration;
+};
+struct ImageSpec {
+ VkFormat format;
+ VkExtent2D size;
+ VkSampleCountFlagBits samples;
+ VkImageUsageFlags usage;
+ uint32_t mips,layers;
+ VkImageSubresourceRange range;
+ auto key()const{
+  return std::tie(format,size.width,size.height,samples,usage,mips,layers,range.aspectMask,
+                  range.baseMipLevel,range.levelCount,range.baseArrayLayer,range.layerCount);
+ }
+ bool operator<(const ImageSpec& other)const{return key()<other.key();}
+ VkImageCreateInfo create()const{
+  return {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,format,{size.width,size.height,1},mips,layers,
+          samples,VK_IMAGE_TILING_OPTIMAL,usage,VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
+ }
 };
 struct Reference {
  uint32_t attachment=VK_ATTACHMENT_UNUSED;
@@ -175,6 +193,15 @@ struct Catalog {
   if(view==views.end()||view->second.generation!=generation)return nullptr;
   const auto image=images.find(view->second.image);
   return image!=images.end()&&image->second.generation==view->second.imageGeneration?&image->second:nullptr;
+ }
+ std::optional<ImageSpec> temporarySpec(VkImageView handle,uint64_t generation)const{
+  const auto* image=describe(handle,generation);
+  if(!image)return {};
+  const auto& view=views.at(handle);
+  const auto attach=image->usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  if(!attach||!view.range.aspectMask)return {};
+  const auto usage=attach|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+  return ImageSpec{image->format,image->size,image->samples,usage,image->mips,image->layers,view.range};
  }
  std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr)const{
   if(empty){*empty=false;}

@@ -47,12 +47,14 @@ struct Ref {
  enum Kind {None,Null,Game,Mod,Attachment} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
  uint64_t owner=0;
  AttachmentRef attachment{};
+ std::shared_ptr<const void> attachmentLease{};
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
  bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
+struct AttachmentAllocation {Ref ref;const char* error=nullptr;};
 
 struct ResourceDef {std::string name,shortName,ns,path;std::map<std::string,std::string> values;};   // values: lowercase key -> first value
 using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
@@ -81,6 +83,7 @@ struct DrawInfo {
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
+ std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef)> allocateAttachment{};
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
@@ -192,6 +195,7 @@ public:
  ResourceBindings customResources;                           // what `ResourceX = ref ps-t0` left in a [Resource]
  std::shared_ptr<Engine> publicScope;
  uint64_t resourceOwner=0;
+ uint64_t attachmentScope=0;
  std::set<std::string> publicOverrides;                       // enabled public rules already routed by the adapter
  std::map<std::string,float> host;                            // host keyword values the adapter provides
  std::function<float()> uniform;                              // [0,1) for random(); upstream seeds from frame and clock
@@ -230,6 +234,11 @@ public:
    if(it->second.owner==resourceOwner){it=refs.erase(it);}
    else{++it;}
   }
+ }
+ uint64_t runtimeResourceScope(){
+  static std::atomic<uint64_t> next{1};
+  if(!attachmentScope){attachmentScope=next.fetch_add(1,std::memory_order_relaxed);}
+  return attachmentScope;
  }
  void dirty(Var* var){
   if(!(var->flags&VarPersist))return;
@@ -628,7 +637,9 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const auto& from=src=="this"?s.thisSlot:src;
   const auto& to=dst=="this"?s.thisSlot:dst;
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
+  const bool description=options=="copy_desc"||options=="copy_desc unless_null"||options=="unless_null copy_desc";
   Ref r=resolveResource(s,src);
+  if(description&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
   if(live&&outputSlot(from)&&r.kind!=Ref::Attachment&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
    return;
@@ -639,12 +650,22 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 绘制不能改绑颜色或深度附件");
    return;
   }
-  if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
+  if(live&&description&&r.kind!=Ref::Null){
+   const auto* definition=s.e.resourceDefinition(to);
+   if(!dstResource||r.kind!=Ref::Attachment||!definition||!definition->values.empty()||!s.draw||!s.draw->allocateAttachment){
+    resourceUnsupported(s,where+" "+line,"copy_desc 需要已跟踪的图像和未指定描述覆盖的资源段");
+    return;
+   }
+   auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
+   auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment);
+   if(allocation.error){resourceUnsupported(s,where+" "+line,allocation.error);return;}
+   r=std::move(allocation.ref);
+  }else if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 附件只支持引用和活动视图清理，复制与换绑需要渲染通道同步");
    return;
   }
   if(vulkanCopies){
-   if(copies()&&r.kind!=Ref::Null){
+   if(copies()&&!description&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
     if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
      r=Ref::mod(ready->second);
