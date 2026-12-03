@@ -14,6 +14,7 @@ static int failures=0;
 #define CHECK_EQ(a,b) do{auto va=(a);auto vb=(b);if(!(va==vb)){std::ostringstream o;o<<va<<" != "<<vb;std::cerr<<__FILE__<<":"<<__LINE__<<": "<<#a<<" == "<<#b<<" failed: "<<o.str()<<"\n";failures++;}}while(0)
 
 struct Plain:Context {int randoms=0;float keywordValue(const Keyword&)override{return 0;}float slotFilter(const std::string&)override{return 0;}
+ float resourceProperty(const std::string&,ResourceProperty)override{return 0;}
  float param(int,char)override{return 0;}float randomValue(float m)override{randoms++;return m/2;}};
 static float eval(const std::string& t,Plain* ctx=nullptr){Var a{"$a",3,0};Resolver r=[&](const std::string& n)->Var*{return n=="$a"?&a:nullptr;};Plain p;return parseExpression(t,r,true)(ctx?*ctx:p);}
 static bool syntaxError(const std::string& t){try{eval(t);}catch(const SyntaxError&){return true;}return false;}
@@ -487,12 +488,34 @@ static void officialResourceCommands(){
  CHECK(!empty.unsupported&&empty.clears.empty());
  const AttachmentRef view{7,5};
  clear.customResources[fake]=Ref::attached(view);
- target.attachmentAlive=[&](auto actual){return actual==view;};
+ target.describeAttachment=[&](auto actual)->std::optional<ImageDimensions>{
+  if(actual==view)return ImageDimensions{1920,1080,1,1};
+  return {};
+ };
  const auto attached=clear.draw(target);
  CHECK(!attached.unsupported&&attached.clears.size()==1);
  if(!attached.clears.empty()){CHECK(attached.clears.front().view==view);}
- target.attachmentAlive=[](auto){return false;};
+ target.describeAttachment={};
  CHECK(clear.draw(target).unsupported);
+
+ Engine unknownProperty;
+ unknownProperty.load({{"",R"ini(
+[Constants]
+global persist $changed = 0
+[TextureOverrideBefore]
+hash = 11223344
+$changed = 1
+handling = skip
+[TextureOverrideUnsupported]
+hash = 11223344
+match_priority = 1
+draw = o0->format, 0
+)ini"}},true);
+ unknownProperty.start();
+ target.shaderLists.clear();target.bindings["ib"]=Ref::game(0x11223344u);target.checks={"ib"};
+ const auto rejected=unknownProperty.draw(target);
+ CHECK(rejected.unsupported&&var(unknownProperty,"$changed")==0&&!unknownProperty.persistDirty);
+ CHECK(!rejected.unsupportedCommands.empty()&&rejected.unsupportedCommands.front().find("o0->format")!=std::string::npos);
 
  Engine health;
  health.load({{"Libraries\\HealthBar.ini",ms::text(root+"Libraries/HealthBar.ini"),true}},true);

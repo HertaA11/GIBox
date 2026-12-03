@@ -159,18 +159,24 @@ static void attachmentTargetTrial(){
  assert(dev.targets.target(bind.targets,{ })->format==formats[1]);
  assert(!dev.targets.target(bind.targets,1));
  migoto::Engine ini;
- ini.load({{"","[TextureOverrideAttachment]\nhash = 11223344\ndraw = rt_width, rt_height\n"}},true);
+ ini.load({{"","[ResourceSaved.Color]\n[TextureOverrideAttachment]\nhash = 11223344\n"
+               "pre ResourceSaved.Color = ref o0\ndraw = rt_width, rt_height\n"
+               "draw = ResourceSaved.Color->width, oD->height\ndraw = ResourceSaved.Color->mips, o0->array\n"
+               "draw = o1->width, o1->height\n"}},true);
  migoto::DrawInfo draw;
  draw.bindings["ib"]=migoto::Ref::game(0x11223344);draw.checks={"ib"};draw.live=true;
  describeRenderTarget(draw,dev,bind);
  const auto selected=ini.draw(draw);
- assert(!selected.unsupported&&selected.draws.front().args==std::vector<float>({64,32}));
+ assert(!selected.unsupported&&selected.draws.size()==4);
+ assert(selected.draws[0].args==std::vector<float>({64,32})&&selected.draws[1].args==std::vector<float>({64,32}));
+ assert(selected.draws[2].args==std::vector<float>({2,2})&&selected.draws[3].args==std::vector<float>({-2,-2}));
  advanceAttachmentPass(command,VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
  assert(ini.draw(draw).unsupported);
  captureAttachmentPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
  dev.targets.images.erase(images[0]);
  dev.targets.image(images[0],infos[0]);
  assert(!dev.targets.target(bind.targets,0)); // Old views cannot resolve a recycled image handle.
+ assert(ini.draw(draw).unsupported);
  captureAttachmentPass(command,nullptr,VK_SUBPASS_CONTENTS_INLINE);
  assert(!dev.targets.target(bind.targets,{}));
  tintState().commands.erase(command);tintState().devices.erase(device);

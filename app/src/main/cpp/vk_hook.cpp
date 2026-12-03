@@ -3026,8 +3026,11 @@ void describeRenderTarget(migoto::DrawInfo& draw,const TintDevice& device,const 
    return migoto::Ref{empty?migoto::Ref::Null:migoto::Ref::None,0,{}};
   };
  }
- draw.attachmentAlive=[&catalog=device.targets](migoto::AttachmentRef ref){
-  return catalog.alive(reinterpret_cast<VkImageView>(uintptr_t(ref.view)),ref.generation);
+ draw.describeAttachment=[&catalog=device.targets](migoto::AttachmentRef ref)->std::optional<migoto::ImageDimensions>{
+  if(const auto* image=catalog.describe(reinterpret_cast<VkImageView>(uintptr_t(ref.view)),ref.generation)){
+   return migoto::ImageDimensions{image->size.width,image->size.height,image->layers,image->mips};
+  }
+  return {};
  };
  draw.renderTargetSize=[&catalog=device.targets,&recording=command.targets]() -> std::optional<std::array<uint32_t,2>>{
   const auto current=catalog.target(recording,0);

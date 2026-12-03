@@ -170,11 +170,11 @@ struct Catalog {
   return {info.renderPass,info.framebuffer,info.renderArea,pass->second.generation,frame->second.generation,0,
           contents==VK_SUBPASS_CONTENTS_INLINE};
  }
- bool alive(VkImageView handle,uint64_t generation)const{
+ const Image* describe(VkImageView handle,uint64_t generation)const{
   const auto view=views.find(handle);
-  if(view==views.end()||view->second.generation!=generation)return false;
+  if(view==views.end()||view->second.generation!=generation)return nullptr;
   const auto image=images.find(view->second.image);
-  return image!=images.end()&&image->second.generation==view->second.imageGeneration;
+  return image!=images.end()&&image->second.generation==view->second.imageGeneration?&image->second:nullptr;
  }
  std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr)const{
   if(empty){*empty=false;}

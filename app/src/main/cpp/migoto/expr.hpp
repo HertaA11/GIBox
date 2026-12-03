@@ -24,6 +24,7 @@
 namespace migoto {
 
 struct SyntaxError:std::runtime_error {size_t pos;SyntaxError(const std::string& m,size_t p):std::runtime_error(m),pos(p){}};
+struct ResourceSyntaxError:SyntaxError {using SyntaxError::SyntaxError;};
 
 enum VarFlags:unsigned {VarGlobal=1,VarPersist=2,VarLocked=4};
 struct Var {std::string name;float value=0;unsigned flags=0;};
@@ -66,9 +67,12 @@ inline const std::vector<std::pair<std::vector<OpName>,bool>>& binaryPasses(){st
 inline const std::vector<const char*>& operatorTokens(){static const std::vector<const char*> v={"===","!==","<<",">>","==","!=","//","<=",">=","&&","||","**",
  "(",")","!","~","&","|","^","*","/","%","+","-","<",">"};return v;}
 
+enum class ResourceProperty {Width,Height,Array,Mips};
+
 struct Node {
- enum Kind {Value,Variable,Param,Key,Slot,Unary,Binary} kind=Value;
+ enum Kind {Value,Variable,Param,Key,Slot,Property,Unary,Binary} kind=Value;
  float value=0;Var* var=nullptr;int index=0;char comp='x';const Keyword* key=nullptr;std::string slot;Op op=Op::Add;std::unique_ptr<Node> lhs,rhs;size_t pos=0;
+ ResourceProperty property=ResourceProperty::Width;
 };
 
 // What an expression reads outside its variables. The engine implements it per run (Present, a draw, a key).
@@ -76,6 +80,7 @@ struct Context {
  virtual ~Context()=default;
  virtual float keywordValue(const Keyword& k)=0;
  virtual float slotFilter(const std::string& slot)=0;   // a texture filter operand such as ps-t0 (upstream process_texture_filter)
+ virtual float resourceProperty(const std::string& slot,ResourceProperty property)=0;
  virtual float param(int index,char comp)=0;
  virtual float randomValue(float max)=0;
 };
@@ -93,6 +98,7 @@ inline float evaluate(const Node& n,Context& c){
   case Node::Param:return c.param(n.index,n.comp);
   case Node::Key:return c.keywordValue(*n.key);
   case Node::Slot:return c.slotFilter(n.slot);
+  case Node::Property:return c.resourceProperty(n.slot,n.property);
   case Node::Unary:{float r=evaluate(*n.rhs,c);switch(n.op){
    case Op::Not:return r==0;case Op::BitNot:return float(~toInt32(r));case Op::Plus:return +r;case Op::Neg:return -r;
    case Op::CountBits:{uint32_t u=toUint32(r);int k=0;while(u){k+=u&1;u>>=1;}return float(k);}
@@ -177,13 +183,14 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
    node->kind=Node::Variable;node->var=v;
   }else{
    while(len<rest.size()&&identifierChar(rest[len]))len++;
-   std::string word=rest.substr(0,len);size_t slotLen=len;while(slotLen<rest.size()&&(identifierChar(rest[slotLen])||rest[slotLen]=='-'))slotLen++;
+   std::string word=rest.substr(0,len);size_t slotLen=len;
+   while(slotLen<rest.size()&&(identifierChar(rest[slotLen])||(rest[slotLen]=='-'&&rest.compare(slotLen,2,"->")!=0)))++slotLen;
    if(resource&&startsWith(word,"resource")){
     while(len<rest.size()&&(identifierChar(rest[len])||rest[len]=='\\'||rest[len]=='.'))++len;
     const auto name=rest.substr(0,len);
     allowed(false,pos,"资源操作数");
     node->slot=resource(name);node->kind=Node::Slot;
-    if(node->slot.empty())throw SyntaxError("找不到资源或不支持该资源查询："+name,pos);
+    if(node->slot.empty())throw ResourceSyntaxError("找不到 INI 资源："+name,pos);
    }
    else if(!word.empty()&&slotName(word)){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
    else if(slotName(rest.substr(0,slotLen))){node->kind=Node::Slot;node->slot=rest.substr(0,slotLen);len=slotLen;allowed(false,pos,"贴图过滤");}
@@ -192,6 +199,19 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
    else if(const Keyword* k=word.empty()?nullptr:keyword(word)){node->kind=Node::Key;node->key=k;allowed(k->outsideLists,pos,word);}
    else if(!word.empty()&&parseFloatToken(rest,node->value,len)){}   // inf, nan
    else throw SyntaxError("不支持的操作数（资源目标、资源池、着色器和裁剪操作数未移植）："+rest,pos);
+   if(node->kind==Node::Slot&&rest.compare(len,2,"->")==0){
+    const size_t begin=len+2;
+    len=begin;
+    while(len<rest.size()&&identifierChar(rest[len]))++len;
+    const auto member=rest.substr(begin,len-begin);
+    if(resource&&slotName(node->slot)){node->slot=resource(node->slot);}
+    if(member=="width"){node->property=ResourceProperty::Width;}
+    else if(member=="height"){node->property=ResourceProperty::Height;}
+    else if(member=="array"){node->property=ResourceProperty::Array;}
+    else if(member=="mips"){node->property=ResourceProperty::Mips;}
+    else{throw ResourceSyntaxError("未支持的资源属性："+node->slot+"->"+member,pos+begin);}
+    node->kind=Node::Property;
+   }
   }
   Item it;it.type=Item::Leaf;it.pos=pos;it.leaf=std::move(node);items.push_back(std::move(it));pos+=len;}
  // Parentheses: each ")" closes the nearest "(" before it.
@@ -235,6 +255,7 @@ struct StaticContext:Context {
  std::function<float(int,char)> params;float time=0,frameTime=0,frameNumber=0;bool failed=false;
  float keywordValue(const Keyword& k)override{std::string n=k.name;if(n=="time")return time;if(n=="frame_time")return frameTime;if(n=="frame_number")return frameNumber;failed=true;return 0;}
  float slotFilter(const std::string&)override{failed=true;return 0;}
+ float resourceProperty(const std::string&,ResourceProperty)override{failed=true;return 0;}
  float param(int i,char c)override{return params?params(i,c):0;}
  float randomValue(float)override{failed=true;return 0;}
 };

@@ -41,6 +41,7 @@ struct AttachmentRef {
  explicit operator bool()const{return view&&generation;}
  bool operator==(const AttachmentRef& other)const{return view==other.view&&generation==other.generation;}
 };
+struct ImageDimensions {uint32_t width,height,layers,mips;};
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
 struct Ref {
  enum Kind {None,Null,Game,Mod,Attachment} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
@@ -79,7 +80,7 @@ struct DrawInfo {
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
- std::function<bool(AttachmentRef)> attachmentAlive{};
+ std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
@@ -171,6 +172,7 @@ struct RunState:Context {
  std::vector<std::string> shaderStack;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
+ float resourceProperty(const std::string& slot,ResourceProperty member)override;
 };
 
 class Engine {
@@ -403,7 +405,7 @@ private:
  Expression expression(const std::string& text,const std::string& ns,Scope* scope,bool inList){
   return parseExpression(lower(text),resolver(ns,scope),inList,[&](const auto& name){
    hasRuntimeResources=true;
-   return resourceKey(name,ns);
+   return slotName(name)?name:resourceKey(name,ns);
   });
  }
  void parseConstantsGlobals(std::vector<Line>& rest);
@@ -462,7 +464,7 @@ inline void resourceUnsupported(RunState& s,const std::string& line,const char* 
  else{s.e.diag.add(Diagnostic::Notice,line,reason);}
 }
 inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
- if(ref.kind==Ref::Attachment&&(!s.draw||!s.draw->attachmentAlive||!s.draw->attachmentAlive(ref.attachment))){
+ if(ref.kind==Ref::Attachment&&(!s.draw||!s.draw->describeAttachment||!s.draw->describeAttachment(ref.attachment))){
   resourceUnsupported(s,line,"无法确认 Vulkan 附件引用仍有效");
   return false;
  }
@@ -751,6 +753,20 @@ inline float RunState::slotFilter(const std::string& slot){
  }
  auto m=e.boundMatches(ref,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;
 }
+inline float RunState::resourceProperty(const std::string& slot,ResourceProperty member){
+ const auto ref=resolveResource(*this,slot);
+ if(emptyResource(e,ref))return -2.f;
+ if(ref.kind==Ref::Attachment&&draw&&draw->describeAttachment){
+  if(const auto dimensions=draw->describeAttachment(ref.attachment))switch(member){
+   case ResourceProperty::Width:return float(dimensions->width);
+   case ResourceProperty::Height:return float(dimensions->height);
+   case ResourceProperty::Array:return float(dimensions->layers);
+   case ResourceProperty::Mips:return float(dimensions->mips);
+  }
+ }
+ resourceUnsupported(*this,slot,"当前资源缺少可验证的 Vulkan 图像描述");
+ return -1.f;
+}
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
 inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.uniform?e.uniform():0.5f;
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
@@ -801,6 +817,11 @@ inline void Engine::parseList(ListSection& ls,const std::vector<Line>& lines,con
   CommandList* target=&ls.pre;CommandList* explicitList=nullptr;std::string k=key;
   if(startsWith(key,"post ")){k=trim(key.substr(5));target=&ls.post;explicitList=&ls.post;}else if(startsWith(key,"pre ")){k=trim(key.substr(4));explicitList=&ls.pre;}
   try{if(!parseLine(ls,scope,line,k,val,raw,explicitList,*target))warning("["+ls.name+"] @ "+line.ns,"无法识别的条目："+line.raw);}
+  catch(const ResourceSyntaxError& e){
+   const auto where="["+ls.name+"] @ "+line.ns;
+   ls.pre.unavailable=ls.post.unavailable=where+" "+line.raw+"："+e.what();
+   warning(where,e.what());
+  }
   catch(const SyntaxError& e){warning("["+ls.name+"] @ "+line.ns,"语法错误：\""+line.raw+"\"："+e.what());}}
  if(scope.levels.size()!=1)warning("["+ls.name+"]","作用域不平衡");}
 
