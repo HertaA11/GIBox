@@ -97,6 +97,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define RESOURCE_HOOKS(X) X(CreateImage) X(CmdCopyBufferToImage) X(CmdCopyBufferToImage2) X(CmdCopyBufferToImage2KHR) X(CmdDraw) \
  X(CmdCopyImage) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdResolveImage) X(CmdClearColorImage)
 #define RESOURCE_BUFFER_HOOKS(X) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyBuffer2) X(CmdCopyBuffer2KHR) \
+ X(CmdCopyImageToBuffer) X(CmdCopyImageToBuffer2) X(CmdCopyImageToBuffer2KHR) X(CmdCopyQueryPoolResults) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateSwapchainKHR) X(GetSwapchainImagesKHR) X(DestroySwapchainKHR) \
@@ -186,7 +187,25 @@ void resourceOnCmdUpdateBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkDev
  T().updated(gpuHandle(c),gpuHandle(b),o,n,data);gpuCmdUpdateBuffer.load()(c,b,o,n,data);
 }
 void resourceOnCmdFillBuffer(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkDeviceSize n,uint32_t data){
- T().updated(gpuHandle(c),gpuHandle(b),o,n,nullptr);gpuCmdFillBuffer.load()(c,b,o,n,data);
+ T().updated(gpuHandle(c),gpuHandle(b),o,n,nullptr,data);gpuCmdFillBuffer.load()(c,b,o,n,data);
+}
+void resourceOnCmdCopyImageToBuffer(VkCommandBuffer c,VkImage img,VkImageLayout layout,VkBuffer dst,
+                                    uint32_t count,const VkBufferImageCopy* regions){
+ T().updated(gpuHandle(c),gpuHandle(dst),0,VK_WHOLE_SIZE,nullptr);
+ gpuCmdCopyImageToBuffer.load()(c,img,layout,dst,count,regions);
+}
+void resourceOnCmdCopyImageToBuffer2(VkCommandBuffer c,const VkCopyImageToBufferInfo2* info){
+ if(info){T().updated(gpuHandle(c),gpuHandle(info->dstBuffer),0,VK_WHOLE_SIZE,nullptr);}
+ gpuCmdCopyImageToBuffer2.load()(c,info);
+}
+void resourceOnCmdCopyImageToBuffer2KHR(VkCommandBuffer c,const VkCopyImageToBufferInfo2* info){
+ if(info){T().updated(gpuHandle(c),gpuHandle(info->dstBuffer),0,VK_WHOLE_SIZE,nullptr);}
+ gpuCmdCopyImageToBuffer2KHR.load()(c,info);
+}
+void resourceOnCmdCopyQueryPoolResults(VkCommandBuffer c,VkQueryPool pool,uint32_t first,uint32_t count,
+                                       VkBuffer dst,VkDeviceSize offset,VkDeviceSize stride,VkQueryResultFlags flags){
+ T().updated(gpuHandle(c),gpuHandle(dst),offset,VK_WHOLE_SIZE,nullptr);
+ gpuCmdCopyQueryPoolResults.load()(c,pool,first,count,dst,offset,stride,flags);
 }
 bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw);
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance);
@@ -749,6 +768,7 @@ struct TintDevice {
  attachments::Catalog targets;
  bool transformFeedback=false;
  bool conditionalExtension=false;
+ bool trackedBufferWriters=false;
  std::map<ResumeKey,std::shared_ptr<ResumedPass>> resumedPasses;
  std::map<ResumeKey,attachments::ResumePass> resumeRequests;
  std::map<OutputFramebufferKey,std::shared_ptr<ResumedPass>> outputFramebuffers;
@@ -2103,11 +2123,16 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
  const auto r=upCreateDevice.load()(p,c,a,d);
  if(r==VK_SUCCESS&&c&&d)tintObserve([&](auto& s){auto& device=s.devices[*d];auto& u=device.upload;
   device.shaders.physical=p;
+  device.trackedBufferWriters=gpuCmdCopyQueryPoolResults.load()&&gpuCmdCopyImageToBuffer.load();
   device.shaders.independentBlend=c->pEnabledFeatures&&c->pEnabledFeatures->independentBlend;
   for(unsigned i=0;i<c->enabledExtensionCount;i++){
    const std::string_view ext=c->ppEnabledExtensionNames[i];
    if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
    if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
+   if(ext=="VK_AMD_buffer_marker"||ext=="VK_KHR_device_address_commands"||
+      (ext=="VK_KHR_copy_commands2"&&(!gpuCmdCopyBuffer2KHR.load()||!gpuCmdCopyImageToBuffer2KHR.load()))){
+    device.trackedBufferWriters=false;
+   }
    if(ext=="VK_KHR_push_descriptor")device.shaders.descriptorGuard="VK_KHR_push_descriptor 的绑定状态尚未跟踪";
    if(ext=="VK_EXT_descriptor_buffer")device.shaders.descriptorGuard="VK_EXT_descriptor_buffer 的绑定状态尚未跟踪";
    if(ext=="VK_KHR_maintenance6")device.shaders.descriptorGuard="VK_KHR_maintenance6 的绑定状态尚未跟踪";
@@ -2116,6 +2141,9 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
   if((fmt.optimalTilingFeatures&required)!=required)return;
   VkPhysicalDeviceProperties properties{};upGetPhysicalDeviceProperties.load()(p,&properties);
+  if(properties.apiVersion>=VK_API_VERSION_1_3&&(!gpuCmdCopyBuffer2.load()||!gpuCmdCopyImageToBuffer2.load())){
+   device.trackedBufferWriters=false;
+  }
   if(!device.shaders.descriptorGuard&&properties.apiVersion>=VK_MAKE_API_VERSION(0,1,4,0)){
    device.shaders.descriptorGuard="Vulkan 1.4 的扩展描述符绑定状态尚未跟踪";
   }
@@ -2153,6 +2181,25 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
   }
  });
  return r;
+}
+::VkResult resourceOnAllocateMemory(VkDevice device,const VkMemoryAllocateInfo* info,
+                                    const VkAllocationCallbacks* allocator,VkDeviceMemory* memory){
+ const auto result=upAllocateMemory.load()(device,info,allocator,memory);
+ if(result!=VK_SUCCESS||!info||!memory||!info->pNext)return result;
+ const auto* next=static_cast<const VkBaseInStructure*>(info->pNext);
+ if(next->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO||next->pNext)return result;
+ const auto& dedicated=*reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next);
+ if(!dedicated.buffer)return result;
+ tintObserve([&](auto& state){
+  const auto found=state.devices.find(device);
+  if(found==state.devices.end()||!found->second.trackedBufferWriters)return;
+  const auto& types=found->second.upload.memory;
+  if(info->memoryTypeIndex<types.memoryTypeCount&&
+     !(types.memoryTypes[info->memoryTypeIndex].propertyFlags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)){
+   T().allocatedDedicatedBuffer(gpuHandle(*memory),gpuHandle(dedicated.buffer));
+  }
+ });
+ return result;
 }
 void uploadQueue(VkDevice d,uint32_t family,uint32_t index,VkQueue* q){
  if(!index&&q&&*q)tintObserve([&](auto& s){auto it=s.devices.find(d);if(it!=s.devices.end()&&it->second.upload.families.count(family))s.queues[*q]={d,family};});
@@ -4671,6 +4718,46 @@ bool validateIniGeometry(const ms::vkcap::RenderDraw& draw,const IniGeometry* in
 VkShaderStageFlags descriptorStages(const TintSet& set,unsigned binding){
  return set.mixed?set.mixed->bindings[binding].second:tintSlotStages(set.shape,binding);
 }
+migoto::BufferRef storeBufferRef(const ResourceBinding& binding){
+ return {binding.handle,binding.generation,binding.offset,binding.size};
+}
+void describeDrawBuffers(migoto::DrawInfo& draw,const TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
+                         const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr){
+ if(!logic.hasStoreCommands&&!(logic.publicScope&&logic.publicScope->hasStoreCommands))return;
+ const auto id=device.shaders.descriptorGuard?0:gpuHandle(command);
+ draw.readCpuBuffer=[id,packed](const migoto::Ref& ref,uint64_t offset)->std::optional<float>{
+  if(ref.kind==migoto::Ref::Mod&&packed){
+   const auto asset=packed->find(ref.resource);
+   if(asset!=packed->end())return migoto::storedFloat(asset->second->bytes,offset);
+  }
+  if(ref.kind!=migoto::Ref::Game||!id||!ref.buffer)return {};
+  const auto& buffer=ref.buffer;
+  return T().recordedBufferValue(id,{ResourceKind::Constant,buffer.handle,buffer.offset,buffer.size,buffer.generation},offset);
+ };
+ if(!id)return;
+ const auto layout=device.shaders.layouts.find(bind.sampledLayout?bind.sampledLayout:bind.layout);
+ if(layout==device.shaders.layouts.end())return;
+ draw.bufferAt=[id,layout=layout->second.get()](const std::string& slot)->migoto::Ref{
+  const auto stage=slot.compare(0,5,"ps-cb")==0?VK_SHADER_STAGE_FRAGMENT_BIT:
+                   slot.compare(0,5,"vs-cb")==0?VK_SHADER_STAGE_VERTEX_BIT:VkShaderStageFlagBits(0);
+  if(!stage||slot.size()<=5)return {};
+  unsigned ordinal=0;
+  const auto end=slot.data()+slot.size();
+  const auto number=std::from_chars(slot.data()+5,end,ordinal);
+  if(number.ec!=std::errc{}||number.ptr!=end)return {};
+  const auto set=ordinal>=32?(ordinal-32)/tintBindings:0;
+  const auto binding=ordinal>=32?(ordinal-32)%tintBindings:ordinal;
+  if((ordinal>=32&&!set)||set>=layout->sets.size())return {};
+  const auto& bindings=layout->sets[set]->bindings;
+  const auto slotInfo=std::find_if(bindings.begin(),bindings.end(),[&](const auto& item){return item.binding==binding;});
+  if(slotInfo==bindings.end()||slotInfo->descriptorCount!=1||!(slotInfo->stageFlags&stage)||
+     (slotInfo->descriptorType!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&slotInfo->descriptorType!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC))return {};
+  const auto resolved=T().boundDrawDescriptor(id,{ResourceKind::Constant,unsigned(set),unsigned(binding)});
+  if(!resolved)return {};
+  auto ref=migoto::Ref::game(0);ref.hashKnown=false;ref.buffer=storeBufferRef(*resolved);
+  return ref;
+ };
+}
 std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,
         TintDevice& device,const TintCmd& bind,unsigned profile,const std::array<TintSet*,8>& sets,TextureTargets& targets,
         DescriptorSources& sources,VertexSources& vertices,migoto::DrawUndo& undo,
@@ -4742,7 +4829,10 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
    const auto found=std::find_if(resources.begin(),resources.end(),[&](const auto& resource){return resource.slot==slot;});
    descriptorSlots(set,binding,kind,[&](const auto& key,bool check){
     targets.emplace(key,std::make_pair(set,binding));
-    if(captured||found!=resources.end()){add(key,found==resources.end()?std::nullopt:std::optional<uint32_t>(found->hash),identity,check);}
+    if(captured||found!=resources.end()){
+     add(key,found==resources.end()?std::nullopt:std::optional<uint32_t>(found->hash),identity,check);
+     if(!sampled&&captured){observed.bindings.at(key).buffer=storeBufferRef(*captured);}
+    }
    });
   }
  }
@@ -4808,14 +4898,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  syncTextureLogic(device,logic,program,profile,true);
  describeRenderTarget(observed,device,bind);
  if(observed.shaderRegex){observed.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
- if(logic.engine.hasStoreCommands||(logic.engine.publicScope&&logic.engine.publicScope->hasStoreCommands)){
-  observed.readCpuBuffer=[&buffers=original.buffers](const migoto::Ref& ref,uint64_t offset)->std::optional<float>{
-   if(ref.kind!=migoto::Ref::Mod)return {};
-   const auto at=buffers.find(ref.resource);
-   if(at==buffers.end())return {};
-   return migoto::storedFloat(at->second->bytes,offset);
-  };
- }
+ describeDrawBuffers(observed,device,bind,command,logic.engine,&original.buffers);
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto selected=logic.engine.draw(observed,&undo);
  if(selected.unsupported){
@@ -5463,6 +5546,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  }
  migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
  describeRenderTarget(draw,device,bind);
+ describeDrawBuffers(draw,device,bind,command,driver.core());
  if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
@@ -5812,7 +5896,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
 }
 #endif
 
-VkResult onCreateBuffer(void* d,const VkBufferCreateInfo* info,const void* a,uint64_t* out){VkResult r=createBuffer.load()(d,info,a,out);if(r==0&&info&&out)T().created(*out,info->size,info->usage);return r;}
+VkResult onCreateBuffer(void* d,const VkBufferCreateInfo* info,const void* a,uint64_t* out){
+ const auto r=createBuffer.load()(d,info,a,out);
+ if(r==0&&info&&out)T().created(*out,info->size,info->usage,!info->pNext&&!info->flags&&!info->sharingMode);
+ return r;
+}
 void onDestroyBuffer(void* d,uint64_t b,const void* a){T().destroyed(b);
 #ifdef GIBOX_VK_TINT
  if(T().skinnedModel||T().renderTextures)skinForgetBuffer(static_cast<VkDevice>(d),reinterpret_cast<VkBuffer>(b));
@@ -5825,7 +5913,7 @@ VkResult onBindBufferMemory2(void* d,uint32_t n,const VkBindBufferMemoryInfo* p)
 VkResult onBindBufferMemory2KHR(void* d,uint32_t n,const VkBindBufferMemoryInfo* p){return bound2(bindBufferMemory2KHR.load()(d,n,p),n,p);}
 VkResult onMapMemory(void* d,uint64_t m,uint64_t o,uint64_t size,uint32_t flags,void** pp){VkResult r=mapMemory.load()(d,m,o,size,flags,pp);if(r==0&&pp&&*pp)T().mapped(m,o,size,*pp);return r;}
 void onUnmapMemory(void* d,uint64_t m){T().unmapped(m);unmapMemory.load()(d,m);}
-void onFreeMemory(void* d,uint64_t m,const void* a){T().unmapped(m);freeMemory.load()(d,m,a);}
+void onFreeMemory(void* d,uint64_t m,const void* a){T().freedMemory(m);freeMemory.load()(d,m,a);}
 void onCmdCopyBuffer(void* c,uint64_t src,uint64_t dst,uint32_t n,const ms::vkcap::Copy* r){if(r)T().copied(src,dst,r,n,reinterpret_cast<uintptr_t>(c));cmdCopyBuffer.load()(c,src,dst,n,r);}
 void onCmdBindIndexBuffer(void* c,uint64_t b,uint64_t o,int32_t type){T().indexBound(b,o,reinterpret_cast<uintptr_t>(c),type);
 #ifdef GIBOX_VK_TINT
@@ -5993,7 +6081,10 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
 #define RESOURCE_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
  if(T().renderTextures){RESOURCE_WRAP(CmdDraw) RESOURCE_WRAP(QueueSubmit2) RESOURCE_WRAP(QueueSubmit2KHR)}
  if(T().gpuEnabled()){RESOURCE_HOOKS(RESOURCE_WRAP)}
- if(T().gpuBuffersEnabled()){RESOURCE_BUFFER_HOOKS(RESOURCE_WRAP)}
+ if(T().gpuBuffersEnabled()){
+  RESOURCE_BUFFER_HOOKS(RESOURCE_WRAP)
+  if(n=="vkAllocateMemory")return wrap(upAllocateMemory,real,&resourceOnAllocateMemory);
+ }
 #undef RESOURCE_WRAP
  if(T().tintHooks||T().gpuEnabled()){
 #define TINT_WRAP(F) if(n=="vk" #F)return wrap(tint##F,real,&tintOn##F);

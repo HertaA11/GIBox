@@ -226,6 +226,81 @@ static void attachmentTargetTrial(){
  tintState().commands.erase(command);tintState().devices.erase(device);
  std::cout<<"Vulkan attachment tracking: PASS (subpass, mip and layer, generation, dimensions, swapchain backbuffer)\n";
 }
+static void recordedStoreTrial(){
+ using namespace ms::vkcap;
+ auto& tracker=T();
+ const auto restore=tracker.hotReload;
+ tracker.hotReload=true;
+ const auto command=fake<VkCommandBuffer>(9661);
+ constexpr uint64_t buffer=9662,memory=9663,pipeline=9664,layout=9665,shape=9666,set=9667,pool=9668;
+ tracker.created(buffer,32,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+ tracker.allocatedDedicatedBuffer(memory,buffer);
+ tracker.bound(buffer,memory,0);
+ tracker.pipelineCreated(pipeline,layout,{});
+ tracker.descriptorLayout(shape,{{0,0}},{{0,1}});
+ tracker.descriptorAllocated(set,pool,shape);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Constant,buffer,8,8});
+ const auto id=gpuHandle(command);
+ const uint32_t dynamic=8;
+ tracker.bindPipeline(id,false,pipeline);
+ tracker.bindDescriptors(id,false,layout,0,&set,1,&dynamic,1);
+ TintDevice device;
+ TintCmd bind;
+ bind.layout=fake<VkPipelineLayout>(layout);
+ auto descriptor=std::make_shared<customShader::SetLayout>();
+ descriptor->bindings.push_back({0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr});
+ auto pipelineLayout=std::make_shared<customShader::PipelineLayout>();
+ pipelineLayout->sets.push_back(descriptor);
+ device.shaders.layouts.emplace(bind.layout,pipelineLayout);
+
+ const std::string ini=R"ini(
+[Constants]
+global persist $count = 0
+[ResourceSaved]
+[ResourceGameIB]
+[ResourceMesh]
+[TextureOverrideStore]
+hash = 11223344
+ResourceSaved = ref ps-cb0
+store = $count, ResourceSaved, 1
+ResourceGameIB = ref ib
+ib = ResourceMesh
+drawindexed = $count, 0, 0
+ib = ref ResourceGameIB
+)ini";
+ migoto::Engine raw;
+ raw.load({{"",ini}},true);
+ raw.start();
+ migoto::DrawInfo draw;
+ draw.live=true;draw.bindings["ib"]=migoto::Ref::game(0x11223344);draw.checks={"ib"};
+ describeDrawBuffers(draw,device,bind,command,raw);
+ const auto field=draw.bufferAt("ps-cb0");
+ assert(!draw.bufferAt("vs-cb0").buffer&&field.buffer&&field.buffer.offset==16&&field.buffer.size==8);
+ draw.bindings["ps-cb0"]=field; // The original INI adapter captures this identity with the descriptor.
+ const std::array<float,2> values{2,3};
+ tracker.updated(id,buffer,16,sizeof(values),values.data());
+ const auto rawPlan=raw.draw(draw);
+ assert(!rawPlan.unsupported&&rawPlan.draws.size()==1&&rawPlan.draws[0].args[0]==3);
+
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourcemesh","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ draw.bindings.erase("ps-cb0"); // The packed model resolves only the requested descriptor.
+ describeDrawBuffers(draw,device,bind,command,packed.core());
+ assert(!packed.drawLive("Body",draw).signature.empty()&&packed.value("$count")==3);
+ tracker.updated(id,buffer,20,4,nullptr);
+ assert(!packed.drawLive("Body",draw).unsupported.empty()&&packed.value("$count")==3);
+ tracker.descriptorPoolReset(pool);
+ tracker.descriptorLayoutDestroyed(shape);
+ tracker.pipelineDestroyed(pipeline);
+ tracker.beginCommands(id);
+ tracker.freedMemory(memory);
+ tracker.destroyed(buffer);
+ tracker.hotReload=restore;
+ std::cout<<"Vulkan INI store: PASS (recorded descriptor contents, dynamic offsets, both draw paths and rollback)\n";
+}
 static void texFxLifecycleTrial(){
  const std::string root="third_party/gimi-libraries/Libraries/TexFx/";
  ms::vkhook::LibraryPacks libraries{};
@@ -1720,6 +1795,7 @@ int main(){
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
+ recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();
  publicRuntimeTrial();

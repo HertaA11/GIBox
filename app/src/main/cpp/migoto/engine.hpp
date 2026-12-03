@@ -42,16 +42,24 @@ struct AttachmentRef {
  bool operator==(const AttachmentRef& other)const{return view==other.view&&generation==other.generation;}
 };
 struct ImageDimensions {uint32_t width,height,layers,mips;};
+struct BufferRef {
+ uint64_t handle=0,generation=0,offset=0,size=0;
+ explicit operator bool()const{return handle&&generation;}
+ bool operator==(const BufferRef& other)const{
+  return std::tie(handle,generation,offset,size)==std::tie(other.handle,other.generation,other.offset,other.size);
+ }
+};
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
 struct Ref {
  enum Kind {None,Null,Game,Mod,Attachment} kind=None;uint32_t hash=0;std::string resource;bool hashKnown=true;
  uint64_t owner=0;
  AttachmentRef attachment{};
  std::shared_ptr<const void> attachmentLease{};
+ BufferRef buffer{};
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
 struct AttachmentAllocation {Ref ref;const char* error=nullptr;};
@@ -80,6 +88,7 @@ struct DrawInfo {
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
+ std::function<Ref(const std::string&)> bufferAt{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
@@ -601,6 +610,7 @@ inline Ref resolveResource(RunState& s,const std::string& source){
   const auto it=s.bindings->find(slot);
   if(it!=s.bindings->end())return it->second;
   if(s.draw&&s.draw->attachmentAt&&outputSlot(slot))return s.draw->attachmentAt(slot);
+  if(s.draw&&s.draw->bufferAt)return s.draw->bufferAt(slot);
   return {};
  }
  const auto& refs=s.e.resourceBindings(source);

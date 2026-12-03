@@ -21,7 +21,7 @@ APK 随附锁定版本的 GIMI 公共组件。游戏进程内的原始 INI 和�
 
 使用已验证 Vulkan Shader 选择器的公共规则，可以独立于 MOD 替换观察绘制和计算调度。观测命令更新公共变量，缺少宿主数据时回退该规则的状态修改。
 
-`store` 可直接从转换包中的只读 Buffer 或内置组件的内联 Buffer 读取当前数据。在同一次 INI 执行中按 4 字节值索引赋值。只有 GPU 数据可用时，依赖该值的绘制规则保留原版绘制。
+`store` 在同一次 INI 执行中按 4 字节值索引赋值。可读取转换包中的只读 Buffer、内置组件的内联 Buffer，以及同一 Vulkan 命令缓冲内已记录的常量 Buffer 数据。实时读取使用描述符的有效范围，计入动态偏移。对于专用、CPU 不可映射的 Buffer，`vkCmdUpdateBuffer` 和 `vkCmdFillBuffer` 可提供确定的值。读取范围被未知写入覆盖，或只能在 GPU 上取值时，依赖该值的绘制规则保留原版绘制。
 
 在已跟踪的 Vulkan RenderPass 和 RenderPass2 中，`rt_width` 与 `rt_height` 读取当前 `o0` 图像的实际尺寸。准备绘制时会核对附件、子通道和图像代际，尺寸未知时回退。
 

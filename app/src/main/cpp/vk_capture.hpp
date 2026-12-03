@@ -371,7 +371,7 @@ private:
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
-  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;};
+  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes,format;uint64_t generation;
@@ -395,15 +395,22 @@ private:
  struct PendingWrite {
   uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;
   uint32_t previous=noWrite;
+  std::shared_ptr<const std::vector<uint8_t>> bytes{};
+  std::optional<uint32_t> word{};
  };
  struct PendingWrites {
   std::vector<PendingWrite> ordered;
   std::unordered_map<uint64_t,uint32_t> buffers,images;
+  size_t shadowBytes=0;
   uint32_t last(bool image,uint64_t handle)const{
    const auto& index=image?images:buffers;
    const auto it=index.find(handle);return it==index.end()?noWrite:it->second;
   }
   void append(PendingWrite write){
+   if(write.bytes){
+    if(write.bytes->size()<=maxShadowBytes-shadowBytes){shadowBytes+=write.bytes->size();}
+    else{write.bytes.reset();}
+   }
    auto& index=write.image?images:buffers;
    auto it=index.try_emplace(write.handle,noWrite).first;
    write.previous=it->second;
@@ -421,6 +428,7 @@ private:
  std::unordered_map<uint64_t,DescriptorSet> descriptors;
  std::unordered_map<uintptr_t,Command> commands;
  std::unordered_map<uintptr_t,PendingWrites> pending;
+ std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> dedicatedBuffers;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  std::vector<ResourceSample> resourceSamples;
@@ -437,6 +445,15 @@ private:
  std::unordered_map<uint64_t,MappedHash> mappedSkin;
  size_t mappedSkinBytes=0;
  static constexpr uint32_t indexUsage=0x40,transferSrc=0x1,resourceUsages=0xf0;
+ // Transfer destinations readable through ordinary descriptors or geometry. Storage, device address, and
+ // extension-specific writable uses require a separate proof of the most recent writer.
+ static constexpr uint32_t transferDst=0x2,readOnlyBufferUses=0xd7;
+ static constexpr size_t maxShadowBytes=64u<<10;
+ bool canReadShadow(uint64_t handle,const Buffer& buffer)const{
+  if(!buffer.bound||buffer.memoryOffset||!buffer.shadowEligible)return false;
+  const auto allocation=dedicatedBuffers.find(buffer.memory);
+  return allocation!=dedicatedBuffers.end()&&allocation->second==std::make_pair(handle,buffer.generation);
+ }
  static constexpr size_t maxBlob=64u<<20,maxQueue=65536,maxResourceWrites=2048;
  static bool skinSize(uint64_t n){return n==335880||n==268704;}
  // Host address of [memory offset, +size) or null when that range is not mapped.
@@ -782,6 +799,27 @@ public:
   }
   state.observed=result;state.observedAt=graphicsEpoch;
  }
+ std::optional<float> recordedBufferValue(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
+  std::lock_guard<std::mutex> lock(m);
+  if(!ref.generation||pendingOverflow.count(command))return {};
+  const auto found=buffers.find(ref.handle);
+  if(found==buffers.end()||found->second.generation!=ref.generation||ref.offset>=found->second.size)return {};
+  const auto range=found->second.size-ref.offset;
+  if(!ref.size||ref.size>range)return {};
+  if(relative>ref.size||sizeof(float)>ref.size-relative)return 0.f;
+  if(!canReadShadow(ref.handle,found->second))return {};
+  const auto offset=ref.offset+relative;
+  const auto* writer=latestWrite(command,false,ref.handle,[&](const auto& write){
+   return write.generation==ref.generation&&overlaps(offset,sizeof(float),write.offset,write.size);
+  });
+  if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(float)>writer->size-(offset-writer->offset))return {};
+  const auto inWrite=offset-writer->offset;
+  float value;
+  if(writer->bytes){std::memcpy(&value,writer->bytes->data()+inWrite,sizeof(value));}
+  else if(writer->word&&inWrite%sizeof(value)==0){std::memcpy(&value,&*writer->word,sizeof(value));}
+  else{return {};}
+  return value;
+ }
  bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms){
   std::lock_guard<std::mutex> lock(m);
   for(const auto& term:terms){
@@ -1078,7 +1116,20 @@ public:
   std::shared_lock<std::shared_mutex> lock(registryMutex);
   return std::find(skinMods.begin(),skinMods.end(),name)!=skinMods.end();
  }
- void created(uint64_t buffer,uint64_t size,uint32_t usage){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;b.readVersion=++resourceVersion;if(probing())b.generation=++bufferGeneration;buffers[buffer]=std::move(b);}
+ void created(uint64_t buffer,uint64_t size,uint32_t usage,bool simple=true){if(!(usage&(indexUsage|transferSrc))&&!(gpuBuffersEnabled()&&(usage&resourceUsages))&&!(skinnedModel&&(usage&0x20)&&skinSize(size)))return;std::lock_guard<std::mutex> l(m);Buffer b;b.size=size;b.usage=usage;b.readVersion=++resourceVersion;if(probing())b.generation=++bufferGeneration;
+  b.shadowEligible=simple&&(usage&transferDst)&&!(usage&~readOnlyBufferUses);buffers[buffer]=std::move(b);}
+ void allocatedDedicatedBuffer(uint64_t memory,uint64_t handle){
+  std::lock_guard<std::mutex> lock(m);
+  const auto buffer=buffers.find(handle);
+  if(buffer!=buffers.end()&&buffer->second.shadowEligible){
+   dedicatedBuffers.insert_or_assign(memory,std::make_pair(handle,buffer->second.generation));
+  }
+ }
+ void freedMemory(uint64_t memory){
+  std::lock_guard<std::mutex> lock(m);
+  maps.erase(memory);
+  dedicatedBuffers.erase(memory);
+ }
  void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);if(buffers.erase(buffer)){++resourceVersion;}
   if(auto old=mappedSkin.find(buffer);old!=mappedSkin.end()){mappedSkinBytes-=old->second.data.size();mappedSkin.erase(old);}}
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;}
@@ -1139,13 +1190,28 @@ public:
  }
   auto p=pending.find(command);if(p==pending.end())return;
   for(const auto& w:p->second.ordered)remember(w);}
- void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data){
+ void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
+              std::optional<uint32_t> fill={}){
   if(!gpuBuffersEnabled())return;
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end()||offset>=d->second.size)return;
   if(size==~0ull&&!data)size=d->second.size-offset;
+  if(fill){size-=size%sizeof(uint32_t);}
   if(!size||size>d->second.size-offset)return;
   std::optional<uint32_t> hash;if(data&&size<=65536)hash=crc32c(0,data,size_t(size));
-  saveWrite(command,{dst,d->second.generation,offset,size,0,0,false,hash});
+  PendingWrite write{dst,d->second.generation,offset,size,0,0,false,hash};
+  if(command&&(data||fill)&&canReadShadow(dst,d->second)){
+   if(fill){write.word=fill;}
+   else if(size==sizeof(uint32_t)){
+    uint32_t word;std::memcpy(&word,data,sizeof(word));write.word=word;
+   }else{
+    auto& journal=pending[command];
+    if(size<=maxShadowBytes-journal.shadowBytes&&journal.ordered.size()<maxResourceWrites){
+     const auto* source=static_cast<const uint8_t*>(data);
+     write.bytes=std::make_shared<const std::vector<uint8_t>>(source,source+size);
+    }
+   }
+  }
+  saveWrite(command,write);
  }
  void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,unsigned format=0){
   std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration,{},++resourceVersion});}
