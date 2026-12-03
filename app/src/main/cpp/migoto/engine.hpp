@@ -84,6 +84,7 @@ struct DrawInfo {
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
  std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef)> allocateAttachment{};
+ std::function<const char*(AttachmentRef)> checkAttachmentCopy{};
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
@@ -107,7 +108,13 @@ struct AttachmentClear {
  std::array<float,4> value{};
  uint8_t stencil=0;
  bool depthOnly=false,stencilOnly=false,afterCaller=false;
- size_t beforeDraw=0;
+ size_t beforeDraw=0,order=0;
+ std::string where;
+};
+struct AttachmentCopy {
+ Ref source,destination;
+ bool afterCaller=false;
+ size_t beforeDraw=0,order=0;
  std::string where;
 };
 struct DrawResult {
@@ -122,6 +129,7 @@ struct DrawResult {
  std::vector<std::string> shaderCalls;
  ShaderRegexInputs shaderRegex{};
  std::vector<AttachmentClear> clears{};
+ std::vector<AttachmentCopy> copies{};
 };
 
 // Everything that happened, in order; tests compare these against upstream's semantics.
@@ -615,6 +623,7 @@ struct ClearAttachment:Command {
     else{unsupported(s,"颜色附件槽位超出支持范围");return;}
    }
    op.beforeDraw=s.result->draws.size();
+   op.order=s.result->clears.size()+s.result->copies.size();
    op.afterCaller=s.afterCaller;
    s.result->clears.push_back(std::move(op));
    return;
@@ -650,22 +659,35 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 绘制不能改绑颜色或深度附件");
    return;
   }
-  if(live&&description&&r.kind!=Ref::Null){
+  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&copies()&&!transform;
+  if(attachmentCopy){
+   if(!s.result||!s.draw||!s.draw->checkAttachmentCopy){
+    resourceUnsupported(s,where,"copy 需要已跟踪的 Vulkan 渲染通道");return;
+   }
+   if(const char* error=s.draw->checkAttachmentCopy(r.attachment)){resourceUnsupported(s,where,error);return;}
+   if(s.result->copies.size()>=128){resourceUnsupported(s,where,"单次绘制的附件复制次数超出上限");return;}
+  }
+  if(live&&((description&&r.kind!=Ref::Null)||attachmentCopy)){
    const auto* definition=s.e.resourceDefinition(to);
    if(!dstResource||r.kind!=Ref::Attachment||!definition||!definition->values.empty()||!s.draw||!s.draw->allocateAttachment){
-    resourceUnsupported(s,where+" "+line,"copy_desc 需要已跟踪的图像和未指定描述覆盖的资源段");
+    resourceUnsupported(s,where,"附件操作需要已跟踪的图像和未指定描述覆盖的资源段");
     return;
    }
    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
    auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment);
    if(allocation.error){resourceUnsupported(s,where+" "+line,allocation.error);return;}
+   if(attachmentCopy){
+    if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
+    s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
+                                s.result->clears.size()+s.result->copies.size(),where});
+   }
    r=std::move(allocation.ref);
   }else if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 附件只支持引用和活动视图清理，复制与换绑需要渲染通道同步");
    return;
   }
   if(vulkanCopies){
-   if(copies()&&!description&&r.kind!=Ref::Null){
+   if(copies()&&!description&&!attachmentCopy&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
     if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
      r=Ref::mod(ready->second);
@@ -1234,7 +1256,7 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  runList(post?list->post:list->pre,state);
  if(!result.unsupportedCommands.empty())return result.unsupportedCommands.front();
  if(result.unsupported)return "当前 Vulkan 观测未提供命令需要的资源或状态";
- if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||
+ if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||
     !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
  undo.commit();
  return {};

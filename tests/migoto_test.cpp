@@ -455,10 +455,16 @@ pre ResourceTemporary = copy_desc o0
 pre ResourceTemporary = copy_desc o1 unless_null
 pre ResourceAlias = ref ResourceTemporary
 draw = ResourceAlias->width, ResourceAlias->height
+[TextureOverrideSnapshot]
+hash = 22334455
+pre clear = o0 0.25
+pre ResourceTemporary = copy o0
+draw = ResourceTemporary->width, 0
+post ResourceTemporary = copy o0
 )ini"}},true);
  engine.start();
  DrawInfo draw=drawOf({{"ib",Ref::game(0x11223344u)}},{"ib"});
- draw.live=true;
+ draw.live=true;draw.attachmentClears=true;
  const AttachmentRef source{7,3},temporary{8,4};
  draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?Ref::attached(source):Ref{Ref::Null,0,{}};};
  draw.describeAttachment=[&](auto actual)->std::optional<ImageDimensions>{
@@ -480,6 +486,18 @@ draw = ResourceAlias->width, ResourceAlias->height
  CHECK(!selected.unsupported&&requests==2&&selected.draws.size()==1);
  if(!selected.draws.empty()){CHECK(selected.draws.front().args==std::vector<float>({64,32}));}
  CHECK(engine.customResources.at("resourcealias")==Ref::attached(temporary));
+ draw.bindings["ib"]=Ref::game(0x22334455u);
+ draw.checkAttachmentCopy=[&](auto view)->const char*{return view==source?nullptr:"不活动的附件";};
+ const auto snapshot=engine.draw(draw);
+ CHECK(!snapshot.unsupported&&snapshot.copies.size()==2&&snapshot.clears.size()==1);
+ if(snapshot.copies.size()==2&&snapshot.clears.size()==1){
+  CHECK(snapshot.clears[0].order==0&&!snapshot.copies[0].afterCaller&&snapshot.copies[0].order==1&&snapshot.copies[0].beforeDraw==0);
+  CHECK(snapshot.copies[1].afterCaller&&snapshot.copies[1].order==2&&snapshot.copies[1].beforeDraw==1);
+  CHECK(snapshot.copies[0].source.attachment==source&&snapshot.copies[0].destination.attachment==temporary);
+ }
+ draw.checkAttachmentCopy=[](auto)->const char*{return "缺少 TRANSFER_SRC";};
+ const auto unsafe=engine.draw(draw);
+ CHECK(unsafe.unsupported&&unsafe.copies.empty());
 }
 
 static void officialResourceCommands(){

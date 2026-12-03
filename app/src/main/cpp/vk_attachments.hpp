@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -51,11 +52,15 @@ struct Reference {
 struct Subpass {
  std::array<Reference,8> color{};
  Reference depth{};
+ unsigned colorCount=0;
+ bool simpleOutputs=false;
 };
 struct RenderPass {
  std::vector<Subpass> subpasses;
  std::vector<VkAttachmentDescription> attachments;
  uint64_t generation=0;
+ std::vector<VkSubpassDependency> dependencies{};
+ bool resumeCompatible=false;
 };
 struct Framebuffer {
  std::vector<std::pair<VkImageView,uint64_t>> views;
@@ -70,6 +75,7 @@ struct Recording {
  uint64_t passGeneration=0,framebufferGeneration=0;
  uint32_t subpass=0;
  bool inlineCommands=false;
+ bool legacy=true;
 };
 struct Target {
  VkImage image;
@@ -82,12 +88,36 @@ struct Target {
  VkImageUsageFlags usage;
  VkSampleCountFlagBits samples;
  uint64_t viewGeneration;
+ uint32_t attachmentIndex;
+};
+struct ResumePass {
+ std::vector<VkAttachmentDescription> definitions;
+ std::vector<VkSubpassDependency> dependencies;
+ std::array<VkAttachmentReference,8> color{};
+ VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_UNDEFINED};
+ uint32_t colorCount=0;
+ VkResult create(VkDevice device,PFN_vkCreateRenderPass createPass,VkRenderPass& pass)const{
+  const VkSubpassDescription sub{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,colorCount,color.data(),nullptr,
+                                 depth.attachment==VK_ATTACHMENT_UNUSED?nullptr:&depth,0,nullptr};
+  const VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,uint32_t(definitions.size()),
+                                     definitions.data(),1,&sub,uint32_t(dependencies.size()),dependencies.data()};
+  return createPass(device,&info,nullptr,&pass);
+ }
 };
 struct Clear {
  VkClearAttachment attachment{};
  VkClearRect rect{};
  void record(PFN_vkCmdClearAttachments command,VkCommandBuffer buffer)const{command(buffer,1,&attachment,1,&rect);}
 };
+inline VkImageAspectFlags imageAspects(VkFormat format){
+ switch(format){
+  case VK_FORMAT_D16_UNORM:case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D32_SFLOAT:return VK_IMAGE_ASPECT_DEPTH_BIT;
+  case VK_FORMAT_S8_UINT:return VK_IMAGE_ASPECT_STENCIL_BIT;
+  case VK_FORMAT_D16_UNORM_S8_UINT:case VK_FORMAT_D24_UNORM_S8_UINT:case VK_FORMAT_D32_SFLOAT_S8_UINT:
+   return VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+  default:return VK_IMAGE_ASPECT_COLOR_BIT;
+ }
+}
 inline bool floatClearFormat(VkFormat format){
  switch(format){
   case VK_FORMAT_R8_UNORM:case VK_FORMAT_R8_SNORM:case VK_FORMAT_R8_SRGB:
@@ -166,6 +196,8 @@ struct Catalog {
    if(pass.pipelineBindPoint!=VK_PIPELINE_BIND_POINT_GRAPHICS||pass.flags||!simple(pass)||
       pass.colorAttachmentCount>8||(pass.colorAttachmentCount&&!pass.pColorAttachments))return;
    Subpass subpass;
+   subpass.colorCount=pass.colorAttachmentCount;
+   subpass.simpleOutputs=!pass.inputAttachmentCount&&!pass.pResolveAttachments&&!pass.preserveAttachmentCount;
    for(uint32_t j=0;j<pass.colorAttachmentCount;++j){
     const auto& at=pass.pColorAttachments[j];
     if(!simple(at))return;
@@ -177,6 +209,17 @@ struct Catalog {
     subpass.depth={at.attachment,at.layout};
    }
    captured.subpasses.push_back(subpass);
+  }
+  if constexpr(std::is_same_v<Info,VkRenderPassCreateInfo>){
+   if(info.subpassCount==1&&captured.subpasses.front().simpleOutputs&&info.dependencyCount<=32&&
+      (!info.dependencyCount||info.pDependencies)){
+    captured.resumeCompatible=true;
+    for(unsigned i=0;i<info.dependencyCount;++i){
+     const auto& d=info.pDependencies[i];
+     if(d.srcSubpass!=VK_SUBPASS_EXTERNAL&&d.dstSubpass!=VK_SUBPASS_EXTERNAL){captured.resumeCompatible=false;break;}
+     captured.dependencies.push_back(d);
+    }
+   }
   }
   captured.generation=++generation;
   passes.insert_or_assign(handle,std::move(captured));
@@ -226,7 +269,45 @@ struct Catalog {
   const auto mip=std::min(view->second.range.baseMipLevel,31u);
   const VkExtent2D size{std::max(source.size.width>>mip,1u),std::max(source.size.height>>mip,1u)};
   return Target{view->second.image,handle,view->second.format,size,source.size,ref.layout,view->second.range,
-                source.usage,source.samples,view->second.generation};
+                source.usage,source.samples,view->second.generation,ref.attachment};
+ }
+ std::optional<std::pair<std::optional<unsigned>,Target>> bound(const Recording& recording,VkImageView view,uint64_t generation)const{
+  for(unsigned i=0;i<=8;++i){
+   const auto slot=i<8?std::optional<unsigned>(i):std::nullopt;
+   const auto candidate=target(recording,slot);
+   if(candidate&&candidate->view==view&&candidate->viewGeneration==generation)return std::make_pair(slot,*candidate);
+  }
+  return {};
+ }
+ bool resume(const Recording& recording,ResumePass* recipe=nullptr)const{
+  const auto found=passes.find(recording.pass);
+  if(!recording.legacy||found==passes.end()||!found->second.resumeCompatible||recording.subpass)return false;
+  const auto& original=found->second;
+  const auto& sub=original.subpasses.front();
+  if(recipe){*recipe={original.attachments,original.dependencies};recipe->colorCount=sub.colorCount;}
+  std::array<bool,32> stored{};
+  const auto attach=[&](Reference ref,std::optional<unsigned> slot,VkAttachmentReference* replacement){
+   if(replacement){*replacement={ref.attachment,ref.layout};}
+   if(ref.attachment==VK_ATTACHMENT_UNUSED)return true;
+   const auto source=target(recording,slot);
+   if(!source||stored[ref.attachment]||(source->usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))return false;
+   const auto& desc=original.attachments[ref.attachment];
+   const auto aspects=source->range.aspectMask;
+   const auto main=aspects&(VK_IMAGE_ASPECT_COLOR_BIT|VK_IMAGE_ASPECT_DEPTH_BIT);
+   if(desc.flags||aspects!=imageAspects(desc.format)||(main&&desc.storeOp!=VK_ATTACHMENT_STORE_OP_STORE)||
+      ((aspects&VK_IMAGE_ASPECT_STENCIL_BIT)&&desc.stencilStoreOp!=VK_ATTACHMENT_STORE_OP_STORE))return false;
+   stored[ref.attachment]=true;
+   if(recipe){
+    auto& restored=recipe->definitions[ref.attachment];
+    if(main){restored.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
+    if(aspects&VK_IMAGE_ASPECT_STENCIL_BIT){restored.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
+    restored.initialLayout=restored.finalLayout;
+   }
+   return true;
+  };
+  for(unsigned i=0;i<sub.colorCount;++i){if(!attach(sub.color[i],i,recipe?&recipe->color[i]:nullptr))return false;}
+  return attach(sub.depth,{},recipe?&recipe->depth:nullptr)&&
+         size_t(std::count(stored.begin(),stored.end(),true))==original.attachments.size();
  }
  std::optional<Clear> clear(const Recording& recording,std::optional<unsigned> color,const std::array<float,4>& values,
                             uint8_t stencil,bool depthOnly,bool stencilOnly)const{

@@ -33,6 +33,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unistd.h>
+#include <variant>
 #include <vector>
 #if (defined(__ANDROID__) && !defined(GIBOX_HOST_TEST)) || defined(GIBOX_VK_TINT_TEST)
 #define GIBOX_VK_TINT 1
@@ -100,7 +101,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
- X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT)
+ X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CreateDescriptorPool)
@@ -311,8 +312,11 @@ struct TintCmd {
  std::set<VkBuffer> gpuBuffers{};
  std::set<VkDescriptorSet> gpuSets{};
  std::set<VkPipeline> gpuPipelines{};
+ std::set<std::shared_ptr<const void>,std::owner_less<std::shared_ptr<const void>>> attachmentPins{};
  attachments::Recording targets{};
  bool conditionalRendering=false;
+ uint32_t openQueries=0;
+ bool queryStateUnknown=false;
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
@@ -324,6 +328,12 @@ struct TextureGpu {
  VkFormat format=VK_FORMAT_UNDEFINED;unsigned mips=0;uint64_t payload=0,submittedAt=0;
 };
 using TemporaryImageKey=std::tuple<uint64_t,std::string,attachments::ImageSpec>;
+using ResumeKey=std::pair<VkRenderPass,uint64_t>;
+struct ResumedPass {
+ VkRenderPass handle{};
+ uint64_t used=0;
+ bool unavailable=false;
+};
 struct TemporaryImage {
  TextureGpu gpu;
  migoto::Ref reference;
@@ -731,6 +741,10 @@ struct TintDevice {
  std::vector<IniGeometryAsset> warmIniBuffers,stagedIniBuffers;
  ShaderPipelines shaders;
  attachments::Catalog targets;
+ bool transformFeedback=false;
+ bool conditionalExtension=false;
+ std::map<ResumeKey,std::shared_ptr<ResumedPass>> resumedPasses;
+ std::map<ResumeKey,attachments::ResumePass> resumeRequests;
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
  std::set<TemporaryImageKey> temporaryRequests;
  uint64_t temporaryImageBytes=0;
@@ -1538,6 +1552,20 @@ void collectTemporaryImages(VkDevice device,TintDevice& dev,bool pressure,const 
   it=dev.temporaryImages.erase(it);
  }
 }
+void collectResumedPasses(VkDevice device,TintDevice& dev){
+ for(auto it=dev.resumedPasses.begin();it!=dev.resumedPasses.end();){
+  if(it->second.use_count()>1||dev.resumeRequests.count(it->first)||dev.upload.clock-it->second->used<120){++it;continue;}
+  if(it->second->handle){gpuDestroyRenderPass.load()(device,it->second->handle,nullptr);}
+  it=dev.resumedPasses.erase(it);
+ }
+}
+void serviceResumedPasses(VkDevice device,TintDevice& dev){
+ if(dev.resumeRequests.empty())return;
+ auto request=dev.resumeRequests.extract(dev.resumeRequests.begin());
+ auto& pass=*dev.resumedPasses.at(request.key());
+ const auto create=gpuCreateRenderPass.load();
+ if(!create||request.mapped().create(device,create,pass.handle)!=VK_SUCCESS){pass.handle={};pass.unavailable=true;}
+}
 migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,migoto::AttachmentRef source){
  if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands){
@@ -2010,6 +2038,8 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
   device.shaders.independentBlend=c->pEnabledFeatures&&c->pEnabledFeatures->independentBlend;
   for(unsigned i=0;i<c->enabledExtensionCount;i++){
    const std::string_view ext=c->ppEnabledExtensionNames[i];
+   if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
+   if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
    if(ext=="VK_KHR_push_descriptor")device.shaders.descriptorGuard="VK_KHR_push_descriptor 的绑定状态尚未跟踪";
    if(ext=="VK_EXT_descriptor_buffer")device.shaders.descriptorGuard="VK_EXT_descriptor_buffer 的绑定状态尚未跟踪";
    if(ext=="VK_KHR_maintenance6")device.shaders.descriptorGuard="VK_KHR_maintenance6 的绑定状态尚未跟踪";
@@ -2107,7 +2137,8 @@ void serviceUploads(VkQueue queue){
    const bool staging=staged!=it->second.preparingCatalog||(staged&&!staged->gpuPrepared.load(std::memory_order_acquire));
    if(!maintenance&&!staging&&it->second.measuredGeometryRevision==geometryRevision&&
       seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.warmIniBuffers.empty()&&
-      it->second.temporaryRequests.empty()&&u.requested.empty()&&u.warm.empty()&&!u.reading.valid()&&u.readingIds.empty())return;
+      it->second.temporaryRequests.empty()&&it->second.resumeRequests.empty()&&u.requested.empty()&&u.warm.empty()&&
+      !u.reading.valid()&&u.readingIds.empty())return;
    auto& dev=it->second;
    if(dev.cachedPinsRevision!=commandPinsRevision){
     CommandPins pins;
@@ -2123,7 +2154,8 @@ void serviceUploads(VkQueue queue){
    }
    const auto& pins=dev.cachedPins;
    if(maintenance||staging){collectGpuResources(d,it->second,pins);}
-   if(maintenance){collectTemporaryImages(d,dev,false);}
+   if(maintenance){collectTemporaryImages(d,dev,false);collectResumedPasses(d,dev);}
+   serviceResumedPasses(d,dev);
    serviceTemporaryImages(d,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
@@ -2430,11 +2462,12 @@ void resourceOnDestroyFramebuffer(VkDevice d,VkFramebuffer framebuffer,const VkA
  tintObserve([&](auto& s){s.devices[d].targets.framebuffers.erase(framebuffer);});
  gpuDestroyFramebuffer.load()(d,framebuffer,a);
 }
-void captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents){
+void captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
   auto& [device,command]=found->second;
   command.targets=p?s.devices.at(device).targets.begin(*p,contents):attachments::Recording{};
+  command.targets.legacy=legacy;
  });
 }
 void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
@@ -2469,9 +2502,25 @@ void resourceOnCmdEndConditionalRenderingEXT(VkCommandBuffer command){
  gpuCmdEndConditionalRenderingEXT.load()(command);
  conditionalAttachmentPass(command,false);
 }
+void captureAttachmentQuery(VkCommandBuffer command,bool begin){
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end())return;
+  auto& bind=at->second.second;
+  if(begin){++bind.openQueries;}
+  else if(bind.openQueries){--bind.openQueries;}
+  else{bind.queryStateUnknown=true;}
+ });
+}
+void resourceOnCmdBeginQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query,VkQueryControlFlags flags){
+ gpuCmdBeginQuery.load()(command,pool,query,flags);captureAttachmentQuery(command,true);
+}
+void resourceOnCmdEndQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query){
+ gpuCmdEndQuery.load()(command,pool,query);captureAttachmentQuery(command,false);
+}
 #define ATTACHMENT_PASS_VERSION(suffix) \
 void resourceOnCmdBeginRenderPass2##suffix(VkCommandBuffer c,const VkRenderPassBeginInfo* p,const VkSubpassBeginInfo* b){ \
- gpuCmdBeginRenderPass2##suffix.load()(c,p,b);captureAttachmentPass(c,b&&!b->pNext?p:nullptr,b?b->contents:VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); \
+ gpuCmdBeginRenderPass2##suffix.load()(c,p,b);captureAttachmentPass(c,b&&!b->pNext?p:nullptr,b?b->contents:VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS,false); \
 } \
 void resourceOnCmdNextSubpass2##suffix(VkCommandBuffer c,const VkSubpassBeginInfo* b,const VkSubpassEndInfo* e){ \
  gpuCmdNextSubpass2##suffix.load()(c,b,e);advanceAttachmentPass(c,b&&!b->pNext&&e&&!e->pNext?b->contents:VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS); \
@@ -2821,6 +2870,7 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
   for(auto& entry:dev.preparedSkins)for(auto& buffer:entry.second.input){releaseSkinBuffer(d,buffer);}
   for(auto& entry:dev.iniBuffers){releaseSkinBuffer(d,entry.second);}
   for(const auto& entry:dev.temporaryImages){releaseTemporaryImage(d,dev,entry.second.gpu);}
+  for(const auto& entry:dev.resumedPasses)if(entry.second->handle){gpuDestroyRenderPass.load()(d,entry.second->handle,nullptr);}
   releaseUpload(d,dev.upload);
   savePublicLogic(i->second);s.devices.erase(i);}
   for(auto q=s.queues.begin();q!=s.queues.end();)if(q->second.first==d)q=s.queues.erase(q);else ++q;
@@ -2848,6 +2898,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
    for(auto value:from.gpuSets){to.pin(value);}
    for(auto value:from.gpuBuffers){to.pinBuffer(value);}
    for(auto value:from.gpuPipelines){to.pinPipeline(value);}
+   to.attachmentPins.insert(from.attachmentPins.begin(),from.attachmentPins.end());
   }
  });
 }
@@ -3119,6 +3170,47 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
  }
  return device.publicLogic;
 }
+VkImageView attachmentView(migoto::AttachmentRef ref){return reinterpret_cast<VkImageView>(uintptr_t(ref.view));}
+bool unknownConditionalRendering(const TintDevice& device){
+ return device.conditionalExtension&&(!gpuCmdBeginConditionalRenderingEXT.load()||!gpuCmdEndConditionalRenderingEXT.load());
+}
+const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,migoto::AttachmentRef ref){
+ if(!gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!gpuCmdCopyImage.load()||!upCmdPipelineBarrier.load()||
+    !gpuCreateRenderPass.load()||!gpuDestroyRenderPass.load()||!gpuCmdBeginQuery.load()||!gpuCmdEndQuery.load()){
+  return "设备缺少可安全截获的 Vulkan 渲染通道或传输入口";
+ }
+ if(device.transformFeedback)return "当前设备启用了 Vulkan Transform Feedback，通道状态未跟踪";
+ if(unknownConditionalRendering(device))return "当前设备的 Vulkan 条件渲染命令未跟踪";
+ if(!device.unprotectedPools.count(command.pool)||command.conditionalRendering||command.openQueries||command.queryStateUnknown){
+  return "当前命令池、查询或条件绘制状态不能拆分渲染通道";
+ }
+ const auto bound=device.targets.bound(command.targets,attachmentView(ref),ref.generation);
+ const auto* image=device.targets.describe(attachmentView(ref),ref.generation);
+ if(!bound||!image)return "copy 的源图像必须是当前活动附件";
+ const auto& source=bound->second;
+ if(!(image->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT))return "copy 的源附件没有 Vulkan TRANSFER_SRC 用途";
+ const auto& area=command.targets.area;
+ if(image->samples!=VK_SAMPLE_COUNT_1_BIT||image->mips!=1||image->layers!=1||
+    area.offset.x||area.offset.y||area.extent.width!=source.imageSize.width||area.extent.height!=source.imageSize.height){
+  return "copy 需要单采样、单层、单 mip 的完整附件";
+ }
+ const ResumeKey key{command.targets.pass,command.targets.passGeneration};
+ if(const auto found=device.resumedPasses.find(key);found!=device.resumedPasses.end()){
+  if(!device.targets.resume(command.targets))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
+  found->second->used=device.upload.clock;
+  if(found->second->unavailable)return "设备拒绝创建兼容的 Vulkan LOAD 渲染通道";
+  if(!found->second->handle)return "Vulkan LOAD 渲染通道正在准备";
+  return nullptr;
+ }
+ attachments::ResumePass recipe;
+ if(!device.targets.resume(command.targets,&recipe))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
+ if(device.resumeRequests.size()>=16)return "等待排队创建 Vulkan LOAD 渲染通道";
+ auto pass=std::make_shared<ResumedPass>();
+ pass->used=device.upload.clock;
+ device.resumedPasses.emplace(key,std::move(pass));
+ device.resumeRequests.emplace(key,std::move(recipe));
+ return "Vulkan LOAD 渲染通道正在准备";
+}
 void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& command){
  draw.attachmentClears=bool(command.targets.pass);
  if(draw.attachmentClears){
@@ -3137,9 +3229,10 @@ void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCm
   draw.allocateAttachment=[&device,&command](uint64_t scope,const std::string& name,migoto::AttachmentRef source){
    return requestTemporaryImage(device,command,scope,name,source);
   };
+  draw.checkAttachmentCopy=[&device,&command](migoto::AttachmentRef source){return checkAttachmentCopy(device,command,source);};
  }
  draw.describeAttachment=[&catalog=device.targets](migoto::AttachmentRef ref)->std::optional<migoto::ImageDimensions>{
-  if(const auto* image=catalog.describe(reinterpret_cast<VkImageView>(uintptr_t(ref.view)),ref.generation)){
+  if(const auto* image=catalog.describe(attachmentView(ref),ref.generation)){
    return migoto::ImageDimensions{image->size.width,image->size.height,image->layers,image->mips};
   }
   return {};
@@ -3966,59 +4059,132 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  }
  return {};
 }
-struct TimedAttachmentClear {
- size_t beforeDraw;
- attachments::Clear clear;
-};
-struct AttachmentClears {
- std::vector<TimedAttachmentClear> before,after;
- bool empty()const{return before.empty()&&after.empty();}
-};
-std::string prepareAttachmentClears(const TintDevice& device,const TintCmd& bind,
-                                     const std::vector<migoto::AttachmentClear>& commands,size_t preDraws,size_t drawCount,
-                                     AttachmentClears& result){
- if(commands.empty())return {};
- const auto& first=commands.front().where;
- if(!gpuCmdClearAttachments.load()){return first+"：设备缺少 vkCmdClearAttachments";}
- if(!device.unprotectedPools.count(bind.pool)||bind.conditionalRendering){
-  return first+"：命令池或条件渲染状态不支持安全清理";
- }
- AttachmentClears plan;
- for(const auto& op:commands){
-  auto& pending=op.afterCaller?plan.after:plan.before;
-  const auto start=op.afterCaller?preDraws:0;
-  const auto end=op.afterCaller?drawCount:preDraws;
-  if(op.beforeDraw<start||op.beforeDraw>end||(!pending.empty()&&pending.back().beforeDraw>op.beforeDraw-start)){
-   return op.where+"：清理与绘制的命令顺序无效";
+struct RecordedAttachmentCopy {
+ VkImage source{},destination{};
+ VkImageSubresourceRange range{};
+ VkExtent3D extent{};
+ VkImageLayout sourceLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+ VkFramebuffer framebuffer{};
+ VkRect2D area{};
+ std::shared_ptr<const ResumedPass> resume;
+ std::shared_ptr<const void> destinationLease;
+ void record(VkCommandBuffer command)const{
+  const auto allAccess=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
+  constexpr auto read=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,write=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  gpuCmdEndRenderPass.load()(command);
+  const std::array<VkImageMemoryBarrier,2> before{{
+   {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,allAccess,VK_ACCESS_TRANSFER_READ_BIT,sourceLayout,read,
+    VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,source,range},
+   {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,allAccess,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,write,
+    VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,destination,range}
+  }};
+  const auto barrier=upCmdPipelineBarrier.load();
+  barrier(command,all,transfer,0,0,nullptr,0,nullptr,uint32_t(before.size()),before.data());
+  std::array<VkImageCopy,3> regions{};
+  uint32_t count=0;
+  for(const auto aspect:{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}){
+   if(!(range.aspectMask&aspect))continue;
+   const VkImageSubresourceLayers plane{VkImageAspectFlags(aspect),range.baseMipLevel,range.baseArrayLayer,1};
+   regions[count++]={plane,{},plane,{},extent};
   }
+  gpuCmdCopyImage.load()(command,source,read,destination,write,count,regions.data());
+  auto after=before;
+  after[0].srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;after[0].dstAccessMask=allAccess;
+  after[0].oldLayout=read;after[0].newLayout=sourceLayout;
+  after[1].srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;after[1].dstAccessMask=allAccess;
+  after[1].oldLayout=write;after[1].newLayout=VK_IMAGE_LAYOUT_GENERAL;
+  barrier(command,transfer,all,0,0,nullptr,0,nullptr,uint32_t(after.size()),after.data());
+  const VkRenderPassBeginInfo restart{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,resume->handle,framebuffer,area,0,nullptr};
+  gpuCmdBeginRenderPass.load()(command,&restart,VK_SUBPASS_CONTENTS_INLINE);
+ }
+};
+struct TimedAttachmentOperation {
+ size_t beforeDraw,order;
+ std::variant<attachments::Clear,RecordedAttachmentCopy> action;
+};
+struct AttachmentOperations {
+ std::vector<TimedAttachmentOperation> before,after;
+ bool empty()const{return before.empty()&&after.empty();}
+ void pin(TintCmd& command)const{
+  for(const auto* phase:{&before,&after})for(const auto& op:*phase){
+   if(const auto* copy=std::get_if<RecordedAttachmentCopy>(&op.action)){
+    command.attachmentPins.insert(copy->resume);
+    command.attachmentPins.insert(copy->destinationLease);
+   }
+  }
+ }
+};
+std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& bind,
+                                        const std::vector<migoto::AttachmentClear>& clears,
+                                        const std::vector<migoto::AttachmentCopy>& copies,size_t preDraws,size_t drawCount,
+                                        AttachmentOperations& result){
+ if(clears.empty()&&copies.empty())return {};
+ AttachmentOperations plan;
+ const auto validOrder=[&](const auto& op){
+  return op.afterCaller?(op.beforeDraw>=preDraws&&op.beforeDraw<=drawCount):op.beforeDraw<=preDraws;
+ };
+ const auto append=[&](const auto& op,auto action){
+  auto& pending=op.afterCaller?plan.after:plan.before;
+  pending.push_back({op.beforeDraw-(op.afterCaller?preDraws:0),op.order,std::move(action)});
+ };
+ if(!clears.empty()){
+  const auto& first=clears.front().where;
+  if(!gpuCmdClearAttachments.load())return first+"：设备缺少 vkCmdClearAttachments";
+  if(!device.unprotectedPools.count(bind.pool)||bind.conditionalRendering||unknownConditionalRendering(device)){
+   return first+"：命令池或条件渲染状态不支持安全清理";
+  }
+ }
+ for(const auto& op:clears){
+  if(!validOrder(op))return op.where+"：清理与绘制的命令顺序无效";
   auto slot=op.colorSlot;
   if(op.view){
-   bool attached=false;
-   for(unsigned i=0;i<=8&&!attached;++i){
-    const auto candidate=i<8?std::optional<unsigned>(i):std::nullopt;
-    const auto view=device.targets.target(bind.targets,candidate);
-    if(view&&gpuHandle(view->view)==op.view.view&&view->viewGeneration==op.view.generation){
-     slot=candidate;attached=true;
-    }
-   }
+   const auto attached=device.targets.bound(bind.targets,attachmentView(op.view),op.view.generation);
    if(!attached)return op.where+"：引用的视图当前未绑定为附件，无法在此渲染通道内清理";
+   slot=attached->first;
   }
   const auto resolved=device.targets.clear(bind.targets,slot,op.value,op.stencil,op.depthOnly,op.stencilOnly);
-  if(!resolved){return op.where+"：附件、布局、格式或渲染范围不满足整视图清理条件";}
-  pending.push_back({op.beforeDraw-start,*resolved});
+  if(!resolved)return op.where+"：附件、布局、格式或渲染范围不满足整视图清理条件";
+  append(op,*resolved);
+ }
+ for(const auto& op:copies){
+  if(!validOrder(op))return op.where+"：复制与绘制的命令顺序无效";
+  const auto resume=device.resumedPasses.find({bind.targets.pass,bind.targets.passGeneration});
+  const auto source=device.targets.bound(bind.targets,attachmentView(op.source.attachment),op.source.attachment.generation);
+  const auto view=attachmentView(op.destination.attachment);
+  const auto* destination=device.targets.describe(view,op.destination.attachment.generation);
+  if(!source||!destination||!op.destination.attachmentLease||resume==device.resumedPasses.end()||!resume->second->handle){
+   return op.where+"：复制资源或 LOAD 渲染通道失效";
+  }
+  const auto& at=source->second;
+  const auto image=device.targets.views.at(view).image;
+  if(at.image==image||at.format!=destination->format||at.samples!=destination->samples||
+     at.imageSize.width!=destination->size.width||at.imageSize.height!=destination->size.height||
+     !(destination->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return op.where+"：复制源和目标的图像描述不兼容";
+  const auto layout=device.targets.passes.at(bind.targets.pass).attachments.at(at.attachmentIndex).finalLayout;
+  append(op,RecordedAttachmentCopy{at.image,image,at.range,{at.size.width,at.size.height,1},layout,bind.targets.framebuffer,
+                                   bind.targets.area,resume->second,op.destination.attachmentLease});
+ }
+ for(auto* phase:{&plan.before,&plan.after}){
+  std::sort(phase->begin(),phase->end(),[](const auto& a,const auto& b){return a.order<b.order;});
+  if(!std::is_sorted(phase->begin(),phase->end(),[](const auto& a,const auto& b){return a.beforeDraw<b.beforeDraw;})){
+   return "附件命令与绘制的执行顺序无效";
+  }
  }
  result=std::move(plan);
  return {};
 }
-void recordAttachmentClears(VkCommandBuffer command,const std::vector<TimedAttachmentClear>& clears,size_t& next,size_t beforeDraw){
- while(next<clears.size()&&clears[next].beforeDraw==beforeDraw){
-  clears[next++].clear.record(gpuCmdClearAttachments.load(),command);
+void recordAttachmentOperations(VkCommandBuffer command,const std::vector<TimedAttachmentOperation>& operations,size_t& next,size_t beforeDraw){
+ while(next<operations.size()&&operations[next].beforeDraw==beforeDraw){
+  const auto& action=operations[next++].action;
+  if(const auto* clear=std::get_if<attachments::Clear>(&action)){clear->record(gpuCmdClearAttachments.load(),command);}
+  else{std::get<RecordedAttachmentCopy>(action).record(command);}
  }
 }
 struct TextureExecution : TextureDraw {
  using Pass=std::pair<ms::vkcap::RenderDraw,TextureDraw>;
  std::vector<Pass> before,after;
- AttachmentClears clears;
+ AttachmentOperations attachments;
  bool passthrough=false;
 };
 void observeTextureMatch(TextureUpload& upload,unsigned id,unsigned set,unsigned binding,
@@ -4460,7 +4626,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      noteUnsupportedIni(logic,profile,name+"："+reason);result.passthrough=true;return;
     }
    }
-   const bool strict=selected.skip||!selected.draws.empty()||!selected.clears.empty();
+   const bool strict=selected.skip||!selected.draws.empty()||!selected.clears.empty()||!selected.copies.empty();
    auto independent=[&](const auto& bindings){
     return original&&!program.original->buffers.empty()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
      return (entry.first=="ib"||migoto::startsWith(entry.first,"vb"))&&entry.second.kind==migoto::Ref::Mod&&
@@ -4638,7 +4804,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     noteUnsupportedIni(logic,profile,where+"："+reason);
     result.passthrough=true;
    };
-   if(auto failure=prepareAttachmentClears(device,bind,selected.clears,selected.preDraws,selected.draws.size(),execution.clears);
+   if(auto failure=prepareAttachmentOperations(device,bind,selected.clears,selected.copies,selected.preDraws,selected.draws.size(),execution.attachments);
       !failure.empty()){
     noteUnsupportedIni(logic,profile,failure);
     result.passthrough=true;return;
@@ -4755,7 +4921,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     }else{bindings=resolveBindings(issued.bindings,*replay,custom,reason);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
     if(variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
-    if(issued.shaderStack.empty()&&!applyRegex(*bindings,issued.shaderRegex)&&!execution.clears.empty()){
+    if(issued.shaderStack.empty()&&!applyRegex(*bindings,issued.shaderRegex)&&!execution.attachments.empty()){
      reason="着色器效果尚未就绪";reject(issued.where+" "+issued.line);return;
     }
     auto& passes=i<selected.preDraws?execution.before:execution.after;
@@ -4765,11 +4931,12 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     const bool custom=independent(selected.bindings);
     auto caller=resolveBindings(selected.bindings,draw,custom,reason);
     if(!caller){if(strict||custom){reject("原版绘制");}return;}
-    if(!applyRegex(*caller,selected.shaderRegex)&&!execution.clears.empty()){
+    if(!applyRegex(*caller,selected.shaderRegex)&&!execution.attachments.empty()){
      reason="着色器效果尚未就绪";reject("原版绘制");return;
     }
     static_cast<TextureDraw&>(execution)=std::move(*caller);
    }else if(!original&&!program.loading){return;}
+   execution.attachments.pin(bind);
    if(logic.engine.persistDirty){
     auto values=logic.engine.persistent();
     if(!values.empty()){T().rememberLogic(program.persistFile,{"",std::move(values)},true);}
@@ -4852,21 +5019,21 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  noteTextureDraw(command,plan);
 }
 void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecution::Pass>& passes,
-                         const std::vector<TimedAttachmentClear>& clears){
+                         const std::vector<TimedAttachmentOperation>& operations){
  size_t next=0;
  for(size_t i=0;i<passes.size();++i){
-  recordAttachmentClears(command,clears,next,i);
+  recordAttachmentOperations(command,operations,next,i);
   const auto& [draw,bindings]=passes[i];
   recordTexturePass(command,draw,bindings);
  }
- recordAttachmentClears(command,clears,next,passes.size());
+ recordAttachmentOperations(command,operations,next,passes.size());
 }
 bool executeTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,const TextureExecution& plan){
- if(!plan.skip&&plan.bindings.empty()&&plan.vertices.empty()&&!plan.index&&plan.before.empty()&&plan.after.empty()&&plan.clears.empty())return false;
- recordTexturePasses(command,plan.before,plan.clears.before);
+ if(!plan.skip&&plan.bindings.empty()&&plan.vertices.empty()&&!plan.index&&plan.before.empty()&&plan.after.empty()&&plan.attachments.empty())return false;
+ recordTexturePasses(command,plan.before,plan.attachments.before);
  if(!plan.skip){recordTexturePass(command,draw,plan);}
  else if(plan.before.empty()&&plan.after.empty()){noteTextureDraw(command,plan);}
- recordTexturePasses(command,plan.after,plan.clears.after);
+ recordTexturePasses(command,plan.after,plan.attachments.after);
  return true;
 }
 bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
@@ -4883,7 +5050,7 @@ struct TintDraw {
  VkDeviceSize oldIndexSize=VK_WHOLE_SIZE;BindIndexRange oldIndexRange=nullptr;
  ms::Submesh slot{};bool skip=false,overlayUsed=false;unsigned textures=0;
  std::vector<Pass> draws;
- AttachmentClears clears;
+ AttachmentOperations attachments;
  size_t preDraws=0;
  std::optional<size_t> originalAfter;
  RegexDraw callerShader;
@@ -4892,7 +5059,7 @@ using RelatedSkinDraw=std::pair<uint64_t,ms::LogicDriver::RelatedDraw>;
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
                                        VkCommandBuffer command,const TintCmd& bind,const SkinSource* source,unsigned vertexBindings,
                                        uint32_t firstInstance,migoto::DrawUndo& undo,SkinLogic*& pendingLogic,
-                                       std::optional<RelatedSkinDraw>& pendingRelated,AttachmentClears& clears){
+                                       std::optional<RelatedSkinDraw>& pendingRelated,AttachmentOperations& attachments){
  const auto& match=profile.logicPasses[hit.slot];
  if(!match.pass)return {};
  const auto hash=hit.iniHash?hit.iniHash:match.alias;
@@ -4959,7 +5126,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw,&undo);
- if(auto failure=prepareAttachmentClears(device,bind,result.clears,result.pre,result.total,clears);!failure.empty()){
+ if(auto failure=prepareAttachmentOperations(device,bind,result.clears,result.copies,result.pre,result.total,attachments);!failure.empty()){
   report(std::array<std::string,1>{std::move(failure)});
   return {};
  }
@@ -5011,6 +5178,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    return set;
   };
   bool regexPlanned=false;
+  auto publish=[&]{plan.attachments.pin(state);result=std::move(plan);};
   auto finish=[&]{
    if(T().hotReload&&shared&&plan.bindings){
     state.pinCatalog(d.skinVersion);
@@ -5026,7 +5194,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      }
     }
    }
-   result=std::move(plan);
+   publish();
   };
   VkImageView preset{};
   if(shared){
@@ -5139,14 +5307,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    };
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,
-                            undo.emplace(),pendingLogic,pendingRelated,plan.clears);
+                            undo.emplace(),pendingLogic,pendingRelated,plan.attachments);
     plan.preDraws=selection.pre;
     if(selection.signature=="original"){
      if(selection.callerEffect){
       plan.callerShader=shaderFor(selection.callerEffect,false);
-      if(!plan.callerShader.pipeline&&!plan.clears.empty())return;
+      if(!plan.callerShader.pipeline&&!plan.attachments.empty())return;
      }
-     if(plan.callerShader.pipeline||!plan.clears.empty()){plan.bindings=0;result=std::move(plan);}
+     if(plan.callerShader.pipeline||!plan.attachments.empty()){plan.bindings=0;publish();}
      commitLogic();return;
     }
     const auto& choices=profile.logicPasses[shared.slot].rows;
@@ -5155,7 +5323,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        (selection.total>1&&!profile.logic->ordered)){miss(SkinMiss::Logic);return;}
     liveRows=&*selected->second;
     if(!selection.total){
-     if(!selection.original&&poseReady){plan.skip=true;result=std::move(plan);commitLogic();}
+     if(!selection.original&&poseReady){plan.skip=true;publish();commitLogic();}
      return;
     }
    }
@@ -5206,7 +5374,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       plan.originalAfter=selection.pre;
       if(selection.callerEffect){
        plan.callerShader=shaderFor(selection.callerEffect,false);
-       if(!plan.callerShader.pipeline&&!plan.clears.empty())return;
+       if(!plan.callerShader.pipeline&&!plan.attachments.empty())return;
       }
      }
     }else if(!ms::drawn(profile.replaceWhen,*assignment))return;
@@ -5239,7 +5407,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      RegexDraw shader;
      if(rowIndex<selection.effects.size()&&selection.effects[rowIndex]){
       shader=shaderFor(selection.effects[rowIndex],row.flippedUv);
-      if(!shader.pipeline&&!plan.clears.empty())return;
+      if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
      }
      plan.draws.push_back({row.range,set?set:originalMaterial,shader});
@@ -5329,11 +5497,11 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
  if(texture&&texture->passthrough){draw(c,count,instances,first,baseVertex,firstInstance);return;}
  if(texture&&(texture->skip||!texture->vertices.empty()||texture->index)){executeTextureDraw(command,render,*texture);return;}
- if(texture){recordTexturePasses(command,texture->before,texture->clears.before);}
+ if(texture){recordTexturePasses(command,texture->before,texture->attachments.before);}
  struct AfterDraw {
   VkCommandBuffer command;
   const TextureExecution* texture;
-  ~AfterDraw(){if(texture){recordTexturePasses(command,texture->after,texture->clears.after);}}
+  ~AfterDraw(){if(texture){recordTexturePasses(command,texture->after,texture->attachments.after);}}
  } after{command,texture?&*texture:nullptr};
  const auto* overlay=!texture||texture->bindings.empty()||texture->bindings.front().index?nullptr:&texture->bindings.front();
  if(shared&&T().skinActive(shared.profile)){T().noteSkinTime(shared.profile,ms::vkcap::SkinPhase::Index);}
@@ -5341,11 +5509,11 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   const bool active=shared?T().skinActive(shared.profile):T().tintOn.load(std::memory_order_relaxed);
   if(active&&plan.skip){
    size_t before=0,post=0;
-   recordAttachmentClears(command,plan.clears.before,before,0);
-   recordAttachmentClears(command,plan.clears.after,post,0);
+   recordAttachmentOperations(command,plan.attachments.before,before,0);
+   recordAttachmentOperations(command,plan.attachments.after,post,0);
    T().sharedDraws.fetch_add(1,std::memory_order_relaxed);T().profileDraws[shared.profile].fetch_add(1,std::memory_order_relaxed);return;
   }
-  if(active&&(plan.callerShader.pipeline||plan.replacement||!plan.clears.empty()||
+  if(active&&(plan.callerShader.pipeline||plan.replacement||!plan.attachments.empty()||
              (shared&&plan.bindings&&(plan.slot.count||!plan.draws.empty())))){
    if(texture){bindTextureDraw(command,*texture,true,1,false);}
    auto bind=tintCmdBindDescriptorSets.load();auto current=plan.original;
@@ -5387,9 +5555,9 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
      bindGeometry(true);bindMaterial(plan.replacement);draw(c,plan.slot.count,instances,plan.slot.start,0,firstInstance);
     }else{
      for(size_t i=0;i<plan.draws.size();i++){
-      if(i<=plan.preDraws){recordAttachmentClears(command,plan.clears.before,beforeClear,i);}
+      if(i<=plan.preDraws){recordAttachmentOperations(command,plan.attachments.before,beforeClear,i);}
       if(plan.originalAfter==i){original();}
-      if(i>=plan.preDraws){recordAttachmentClears(command,plan.clears.after,afterClear,i-plan.preDraws);}
+      if(i>=plan.preDraws){recordAttachmentOperations(command,plan.attachments.after,afterClear,i-plan.preDraws);}
       const auto& pass=plan.draws[i];
       bindGeometry(true);bindMaterial(pass.material);
       drawWithShader(pass.shader,pass.range.count,pass.range.start,0);
@@ -5404,16 +5572,16 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
                             " R="+std::to_string(bool(pass.shader.channels&customShader::regex::cutoutChannel)));
       }
      }
-     if(plan.draws.size()==plan.preDraws){recordAttachmentClears(command,plan.clears.before,beforeClear,plan.preDraws);}
+     if(plan.draws.size()==plan.preDraws){recordAttachmentOperations(command,plan.attachments.before,beforeClear,plan.preDraws);}
      if(plan.originalAfter==plan.draws.size()){original();}
-     recordAttachmentClears(command,plan.clears.after,afterClear,plan.draws.size()-plan.preDraws);
+     recordAttachmentOperations(command,plan.attachments.after,afterClear,plan.draws.size()-plan.preDraws);
     }
     bindGeometry(false);
    }else{
-    recordAttachmentClears(command,plan.clears.before,beforeClear,0);
+    recordAttachmentOperations(command,plan.attachments.before,beforeClear,0);
     bindMaterial(plan.replacement?plan.replacement:overlay?overlay->replacement:plan.original);
     drawWithShader(plan.callerShader,count,first,baseVertex);
-    recordAttachmentClears(command,plan.clears.after,afterClear,0);
+    recordAttachmentOperations(command,plan.attachments.after,afterClear,0);
    }
    bindMaterial(plan.original);
    if(texture){
