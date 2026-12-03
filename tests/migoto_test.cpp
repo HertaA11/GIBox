@@ -459,6 +459,7 @@ draw = ResourceAlias->width, ResourceAlias->height
 hash = 22334455
 pre clear = o0 0.25
 pre ResourceTemporary = copy o0
+pre clear = ResourceTemporary 0.5
 draw = ResourceTemporary->width, 0
 post ResourceTemporary = copy o0
 )ini"}},true);
@@ -473,10 +474,13 @@ post ResourceTemporary = copy o0
  };
  bool ready=false;
  unsigned requests=0;
+ const auto lease=std::make_shared<int>(0);
  draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view){
   CHECK(scope!=0&&key=="resourcetemporary"&&view==source);
   ++requests;
-  return ready?AttachmentAllocation{Ref::attached(temporary)}:AttachmentAllocation{{},"等待分配"};
+  if(!ready)return AttachmentAllocation{{},"等待分配"};
+  auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
+  return AttachmentAllocation{ref};
  };
  const auto pending=engine.draw(draw);
  CHECK(pending.unsupported&&pending.unsupportedCommands.front().find("等待分配")!=std::string::npos);
@@ -489,10 +493,11 @@ post ResourceTemporary = copy o0
  draw.bindings["ib"]=Ref::game(0x22334455u);
  draw.checkAttachmentCopy=[&](auto view)->const char*{return view==source?nullptr:"不活动的附件";};
  const auto snapshot=engine.draw(draw);
- CHECK(!snapshot.unsupported&&snapshot.copies.size()==2&&snapshot.clears.size()==1);
- if(snapshot.copies.size()==2&&snapshot.clears.size()==1){
+ CHECK(!snapshot.unsupported&&snapshot.copies.size()==2&&snapshot.clears.size()==2);
+ if(snapshot.copies.size()==2&&snapshot.clears.size()==2){
   CHECK(snapshot.clears[0].order==0&&!snapshot.copies[0].afterCaller&&snapshot.copies[0].order==1&&snapshot.copies[0].beforeDraw==0);
-  CHECK(snapshot.copies[1].afterCaller&&snapshot.copies[1].order==2&&snapshot.copies[1].beforeDraw==1);
+  CHECK(snapshot.clears[1].order==2&&snapshot.clears[1].view==temporary&&snapshot.clears[1].imageLease==lease);
+  CHECK(snapshot.copies[1].afterCaller&&snapshot.copies[1].order==3&&snapshot.copies[1].beforeDraw==1);
   CHECK(snapshot.copies[0].source.attachment==source&&snapshot.copies[0].destination.attachment==temporary);
  }
  draw.checkAttachmentCopy=[](auto)->const char*{return "缺少 TRANSFER_SRC";};

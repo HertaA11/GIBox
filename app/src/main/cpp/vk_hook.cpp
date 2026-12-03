@@ -123,6 +123,7 @@ ATTACHMENT_HOOKS(RESOURCE_DECLARE)
 using BindIndexRange=void (VKAPI_PTR *)(VkCommandBuffer,VkBuffer,VkDeviceSize,VkDeviceSize,VkIndexType);
 std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffer2KHR{nullptr};
 std::atomic<PFN_vkCmdClearAttachments> gpuCmdClearAttachments{nullptr};
+std::atomic<PFN_vkCmdClearDepthStencilImage> gpuCmdClearDepthStencilImage{nullptr};
 using ms::vkcap::ResourceKind;
 using ms::vkcap::ResourceBinding;
 namespace customShader=ms::vkshader;
@@ -3174,8 +3175,8 @@ VkImageView attachmentView(migoto::AttachmentRef ref){return reinterpret_cast<Vk
 bool unknownConditionalRendering(const TintDevice& device){
  return device.conditionalExtension&&(!gpuCmdBeginConditionalRenderingEXT.load()||!gpuCmdEndConditionalRenderingEXT.load());
 }
-const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,migoto::AttachmentRef ref){
- if(!gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!gpuCmdCopyImage.load()||!upCmdPipelineBarrier.load()||
+const char* transferScopeError(const TintDevice& device,const TintCmd& command){
+ if(!gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!upCmdPipelineBarrier.load()||
     !gpuCreateRenderPass.load()||!gpuDestroyRenderPass.load()||!gpuCmdBeginQuery.load()||!gpuCmdEndQuery.load()){
   return "设备缺少可安全截获的 Vulkan 渲染通道或传输入口";
  }
@@ -3184,16 +3185,9 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,migoto
  if(!device.unprotectedPools.count(command.pool)||command.conditionalRendering||command.openQueries||command.queryStateUnknown){
   return "当前命令池、查询或条件绘制状态不能拆分渲染通道";
  }
- const auto bound=device.targets.bound(command.targets,attachmentView(ref),ref.generation);
- const auto* image=device.targets.describe(attachmentView(ref),ref.generation);
- if(!bound||!image)return "copy 的源图像必须是当前活动附件";
- const auto& source=bound->second;
- if(!(image->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT))return "copy 的源附件没有 Vulkan TRANSFER_SRC 用途";
- const auto& area=command.targets.area;
- if(image->samples!=VK_SAMPLE_COUNT_1_BIT||image->mips!=1||image->layers!=1||
-    area.offset.x||area.offset.y||area.extent.width!=source.imageSize.width||area.extent.height!=source.imageSize.height){
-  return "copy 需要单采样、单层、单 mip 的完整附件";
- }
+ return nullptr;
+}
+const char* requestResumePass(TintDevice& device,const TintCmd& command){
  const ResumeKey key{command.targets.pass,command.targets.passGeneration};
  if(const auto found=device.resumedPasses.find(key);found!=device.resumedPasses.end()){
   if(!device.targets.resume(command.targets))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
@@ -3210,6 +3204,20 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,migoto
  device.resumedPasses.emplace(key,std::move(pass));
  device.resumeRequests.emplace(key,std::move(recipe));
  return "Vulkan LOAD 渲染通道正在准备";
+}
+const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,migoto::AttachmentRef ref){
+ if(const char* error=transferScopeError(device,command))return error;
+ if(!gpuCmdCopyImage.load())return "设备未提供 Vulkan 图像复制命令";
+ const auto bound=device.targets.bound(command.targets,attachmentView(ref),ref.generation);
+ const auto* image=device.targets.describe(attachmentView(ref),ref.generation);
+ if(!bound||!image)return "copy 的源图像必须是当前活动附件";
+ if(!(image->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT))return "copy 的源附件没有 Vulkan TRANSFER_SRC 用途";
+ const auto& area=command.targets.area;
+ if(image->samples!=VK_SAMPLE_COUNT_1_BIT||image->mips!=1||image->layers!=1||area.offset.x||area.offset.y||
+    area.extent.width!=image->size.width||area.extent.height!=image->size.height){
+  return "copy 需要单采样、单层、单 mip 的完整附件";
+ }
+ return requestResumePass(device,command);
 }
 void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& command){
  draw.attachmentClears=bool(command.targets.pass);
@@ -4059,20 +4067,26 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  }
  return {};
 }
+struct AttachmentTransferScope {
+ VkFramebuffer framebuffer{};
+ VkRect2D area{};
+ std::shared_ptr<const ResumedPass> resume;
+ void restore(VkCommandBuffer command)const{
+  const VkRenderPassBeginInfo restart{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,resume->handle,framebuffer,area,0,nullptr};
+  gpuCmdBeginRenderPass.load()(command,&restart,VK_SUBPASS_CONTENTS_INLINE);
+ }
+};
 struct RecordedAttachmentCopy {
  VkImage source{},destination{};
  VkImageSubresourceRange range{};
  VkExtent3D extent{};
  VkImageLayout sourceLayout=VK_IMAGE_LAYOUT_UNDEFINED;
- VkFramebuffer framebuffer{};
- VkRect2D area{};
- std::shared_ptr<const ResumedPass> resume;
- std::shared_ptr<const void> destinationLease;
+ AttachmentTransferScope scope;
+ std::shared_ptr<const void> lease;
  void record(VkCommandBuffer command)const{
   const auto allAccess=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
   constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
   constexpr auto read=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,write=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-  gpuCmdEndRenderPass.load()(command);
   const std::array<VkImageMemoryBarrier,2> before{{
    {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,allAccess,VK_ACCESS_TRANSFER_READ_BIT,sourceLayout,read,
     VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,source,range},
@@ -4095,27 +4109,47 @@ struct RecordedAttachmentCopy {
   after[1].srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;after[1].dstAccessMask=allAccess;
   after[1].oldLayout=write;after[1].newLayout=VK_IMAGE_LAYOUT_GENERAL;
   barrier(command,transfer,all,0,0,nullptr,0,nullptr,uint32_t(after.size()),after.data());
-  const VkRenderPassBeginInfo restart{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,resume->handle,framebuffer,area,0,nullptr};
-  gpuCmdBeginRenderPass.load()(command,&restart,VK_SUBPASS_CONTENTS_INLINE);
+ }
+};
+struct RecordedTemporaryClear {
+ VkImage image{};
+ VkImageSubresourceRange range{};
+ VkClearValue value{};
+ AttachmentTransferScope scope;
+ std::shared_ptr<const void> lease;
+ void record(VkCommandBuffer command)const{
+  constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
+  constexpr auto allAccess=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  constexpr auto write=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  VkImageMemoryBarrier layout{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,allAccess,VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED,write,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image,range};
+  const auto barrier=upCmdPipelineBarrier.load();
+  barrier(command,all,transfer,0,0,nullptr,0,nullptr,1,&layout);
+  if(range.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT){gpuCmdClearColorImage.load()(command,image,write,&value.color,1,&range);}
+  else{gpuCmdClearDepthStencilImage.load()(command,image,write,&value.depthStencil,1,&range);}
+  layout.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;layout.dstAccessMask=allAccess;
+  layout.oldLayout=write;layout.newLayout=VK_IMAGE_LAYOUT_GENERAL;
+  barrier(command,transfer,all,0,0,nullptr,0,nullptr,1,&layout);
  }
 };
 struct TimedAttachmentOperation {
  size_t beforeDraw,order;
- std::variant<attachments::Clear,RecordedAttachmentCopy> action;
+ std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedTemporaryClear> action;
 };
 struct AttachmentOperations {
  std::vector<TimedAttachmentOperation> before,after;
  bool empty()const{return before.empty()&&after.empty();}
  void pin(TintCmd& command)const{
   for(const auto* phase:{&before,&after})for(const auto& op:*phase){
-   if(const auto* copy=std::get_if<RecordedAttachmentCopy>(&op.action)){
-    command.attachmentPins.insert(copy->resume);
-    command.attachmentPins.insert(copy->destinationLease);
-   }
+   std::visit([&](const auto& action){
+    if constexpr(!std::is_same_v<std::decay_t<decltype(action)>,attachments::Clear>){
+     command.attachmentPins.insert(action.scope.resume);command.attachmentPins.insert(action.lease);
+    }
+   },op.action);
   }
  }
 };
-std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& bind,
+std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
                                         const std::vector<migoto::AttachmentClear>& clears,
                                         const std::vector<migoto::AttachmentCopy>& copies,size_t preDraws,size_t drawCount,
                                         AttachmentOperations& result){
@@ -4135,13 +4169,43 @@ std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& 
    return first+"：命令池或条件渲染状态不支持安全清理";
   }
  }
+ const ResumeKey key{bind.targets.pass,bind.targets.passGeneration};
+ const auto transferScope=[&]{return AttachmentTransferScope{bind.targets.framebuffer,bind.targets.area,device.resumedPasses.at(key)};};
  for(const auto& op:clears){
   if(!validOrder(op))return op.where+"：清理与绘制的命令顺序无效";
   auto slot=op.colorSlot;
   if(op.view){
    const auto attached=device.targets.bound(bind.targets,attachmentView(op.view),op.view.generation);
-   if(!attached)return op.where+"：引用的视图当前未绑定为附件，无法在此渲染通道内清理";
-   slot=attached->first;
+   if(attached){slot=attached->first;}
+   else{
+    const auto view=attachmentView(op.view);
+    const auto* image=device.targets.describe(view,op.view.generation);
+    if(!op.imageLease||!image||!(image->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT)||image->samples!=VK_SAMPLE_COUNT_1_BIT){
+     return op.where+"：引用的视图既非当前活动附件，也非可清理的 Vulkan 临时附件";
+    }
+    const auto& target=device.targets.views.at(view);
+    const auto aspects=target.range.aspectMask;
+    VkClearValue clear{};
+    if(aspects==VK_IMAGE_ASPECT_COLOR_BIT){
+     if(!gpuCmdClearColorImage.load()||!attachments::floatClearFormat(image->format)||
+        std::any_of(op.value.begin(),op.value.end(),[](float value){return !std::isfinite(value);})){
+      return op.where+"：Vulkan 临时颜色附件的格式或清理值不受支持";
+     }
+     std::copy(op.value.begin(),op.value.end(),clear.color.float32);
+    }else{
+     const auto depth=VK_IMAGE_ASPECT_DEPTH_BIT,stencil=VK_IMAGE_ASPECT_STENCIL_BIT;
+     if(!gpuCmdClearDepthStencilImage.load()||aspects!=attachments::imageAspects(image->format)||
+        (op.depthOnly&&aspects!=depth)||(op.stencilOnly&&aspects!=stencil)||
+        ((aspects&depth)&&(!(op.value[0]>=0)||op.value[0]>1))){
+      return op.where+"：Vulkan 临时深度模板附件需要可完整清理的有效范围和值";
+     }
+     clear.depthStencil={(aspects&depth)?op.value[0]:0.f,op.stencil};
+    }
+    if(const char* error=transferScopeError(device,bind))return op.where+"："+error;
+    if(const char* error=requestResumePass(device,bind))return op.where+"："+error;
+    append(op,RecordedTemporaryClear{target.image,target.range,clear,transferScope(),op.imageLease});
+    continue;
+   }
   }
   const auto resolved=device.targets.clear(bind.targets,slot,op.value,op.stencil,op.depthOnly,op.stencilOnly);
   if(!resolved)return op.where+"：附件、布局、格式或渲染范围不满足整视图清理条件";
@@ -4149,7 +4213,7 @@ std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& 
  }
  for(const auto& op:copies){
   if(!validOrder(op))return op.where+"：复制与绘制的命令顺序无效";
-  const auto resume=device.resumedPasses.find({bind.targets.pass,bind.targets.passGeneration});
+  const auto resume=device.resumedPasses.find(key);
   const auto source=device.targets.bound(bind.targets,attachmentView(op.source.attachment),op.source.attachment.generation);
   const auto view=attachmentView(op.destination.attachment);
   const auto* destination=device.targets.describe(view,op.destination.attachment.generation);
@@ -4162,8 +4226,8 @@ std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& 
      at.imageSize.width!=destination->size.width||at.imageSize.height!=destination->size.height||
      !(destination->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return op.where+"：复制源和目标的图像描述不兼容";
   const auto layout=device.targets.passes.at(bind.targets.pass).attachments.at(at.attachmentIndex).finalLayout;
-  append(op,RecordedAttachmentCopy{at.image,image,at.range,{at.size.width,at.size.height,1},layout,bind.targets.framebuffer,
-                                   bind.targets.area,resume->second,op.destination.attachmentLease});
+  append(op,RecordedAttachmentCopy{at.image,image,at.range,{at.size.width,at.size.height,1},layout,transferScope(),
+                                   op.destination.attachmentLease});
  }
  for(auto* phase:{&plan.before,&plan.after}){
   std::sort(phase->begin(),phase->end(),[](const auto& a,const auto& b){return a.order<b.order;});
@@ -4175,11 +4239,22 @@ std::string prepareAttachmentOperations(const TintDevice& device,const TintCmd& 
  return {};
 }
 void recordAttachmentOperations(VkCommandBuffer command,const std::vector<TimedAttachmentOperation>& operations,size_t& next,size_t beforeDraw){
+ const AttachmentTransferScope* transfer=nullptr;
  while(next<operations.size()&&operations[next].beforeDraw==beforeDraw){
   const auto& action=operations[next++].action;
-  if(const auto* clear=std::get_if<attachments::Clear>(&action)){clear->record(gpuCmdClearAttachments.load(),command);}
-  else{std::get<RecordedAttachmentCopy>(action).record(command);}
+  if(const auto* clear=std::get_if<attachments::Clear>(&action)){
+   if(transfer){transfer->restore(command);transfer=nullptr;}
+   clear->record(gpuCmdClearAttachments.load(),command);
+  }else{
+   if(!transfer){gpuCmdEndRenderPass.load()(command);}
+   std::visit([&](const auto& operation){
+    if constexpr(!std::is_same_v<std::decay_t<decltype(operation)>,attachments::Clear>){
+     operation.record(command);transfer=&operation.scope;
+    }
+   },action);
+  }
  }
+ if(transfer){transfer->restore(command);}
 }
 struct TextureExecution : TextureDraw {
  using Pass=std::pair<ms::vkcap::RenderDraw,TextureDraw>;
@@ -7406,6 +7481,7 @@ bool install(std::string& detail){
   ATTACHMENT_HOOKS(RESOURCE_LOAD)
   SHADER_PASS_HOOKS(RESOURCE_LOAD)
   get(gpuCmdClearAttachments,"vkCmdClearAttachments");
+  get(gpuCmdClearDepthStencilImage,"vkCmdClearDepthStencilImage");
  }
  if(vkcap::tracker().renderTextures){
   get(gpuCmdBindIndexBuffer2,"vkCmdBindIndexBuffer2");

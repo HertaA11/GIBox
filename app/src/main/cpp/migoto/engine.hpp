@@ -105,6 +105,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
 struct AttachmentClear {
  std::optional<unsigned> colorSlot;
  AttachmentRef view{};
+ std::shared_ptr<const void> imageLease{};
  std::array<float,4> value{};
  uint8_t stencil=0;
  bool depthOnly=false,stencilOnly=false,afterCaller=false;
@@ -616,7 +617,7 @@ struct ClearAttachment:Command {
   const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment);
   if(supported&&s.result->clears.size()<128){
    auto op=request;
-   if(!outputSlot(slot)){op.view=ref.attachment;}
+   if(!outputSlot(slot)){op.view=ref.attachment;op.imageLease=ref.attachmentLease;}
    else if(slot!="od"&&slot!="oD"){
     const auto index=std::strtoul(slot.c_str()+1,nullptr,10);
     if(index<8){op.colorSlot=unsigned(index);}
