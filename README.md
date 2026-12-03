@@ -39,6 +39,8 @@ APK 随附锁定版本的 GIMI 公共组件。游戏进程内的原始 INI 和�
 
 `oN = ref ResourceName` 与 `oD = ref ResourceName` 可以切换到规格兼容的临时附件。规则内保存的原引用可用于恢复，且必须在返回游戏绘制流程前恢复所有输出槽位。`BuiltInCommandListUnbindAllRenderTargets` 可以作为换绑的中间步骤，实际绘制时的槽位布局仍需与管线兼容。原始 INI 和 `model.json` 执行路径都支持这一流程。同一个原版绘制命中独立 INI 换绑计划时，该计划负责这次绘制。
 
+`bb`、`SwapChain` 和 `RealSwapChain` 可引用当前子通道唯一的活动交换链颜色附件。支持按实际图像描述读取属性，并按底层图像用途执行清理或复制。交换链销毁会使旧引用失效。在 `Present` 阶段直接绘制到交换链、修改 viewport 或使用 `FakeSwapChain` 的规则仍会回退。
+
 目前 TexFx 支持已有的辉光、HSV、描边和完全裁切路径。透明合成、不同附件布局、GIMI 文本渲染和状态库所需的安卓观测信号仍在接入。不能执行的命令会记录原因并保留游戏绘制。引用另一个 MOD 私有 GPU 资源的规则目前也会触发回退。
 
 ### 进展&未来计划

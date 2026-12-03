@@ -143,10 +143,17 @@ inline bool floatClearFormat(VkFormat format){
 }
 
 struct Catalog {
+ struct Swapchain {
+  VkFormat format;
+  VkExtent2D size;
+  VkImageUsageFlags usage;
+  std::vector<VkImage> images;
+ };
  std::unordered_map<VkImage,Image> images;
  std::unordered_map<VkImageView,View> views;
  std::unordered_map<VkRenderPass,RenderPass> passes;
  std::unordered_map<VkFramebuffer,Framebuffer> framebuffers;
+ std::unordered_map<VkSwapchainKHR,Swapchain> swapchains;
  uint64_t generation=0;
 
  void image(VkImage handle,const VkImageCreateInfo& info){
@@ -155,6 +162,27 @@ struct Catalog {
      !(info.usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))return;
   images.insert_or_assign(handle,Image{info.format,{info.extent.width,info.extent.height},info.usage,info.samples,
                                        info.mipLevels,info.arrayLayers,++generation});
+ }
+ void swapchain(VkSwapchainKHR handle,const VkSwapchainCreateInfoKHR& info){
+  if(info.flags||info.pNext||info.imageArrayLayers!=1||!(info.imageUsage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))return;
+  swapchains.emplace(handle,Swapchain{info.imageFormat,info.imageExtent,info.imageUsage,{}});
+ }
+ void swapchainImages(VkSwapchainKHR handle,const VkImage* handles,uint32_t count){
+  const auto found=swapchains.find(handle);
+  if(found==swapchains.end()||!handles)return;
+  auto& swap=found->second;
+  for(uint32_t i=0;i<count;++i){
+   const auto image=handles[i];
+   if(!image||std::find(swap.images.begin(),swap.images.end(),image)!=swap.images.end())continue;
+   swap.images.push_back(image);
+   images.insert_or_assign(image,Image{swap.format,swap.size,swap.usage,VK_SAMPLE_COUNT_1_BIT,1,1,++generation});
+  }
+ }
+ void forgetSwapchain(VkSwapchainKHR handle){
+  const auto found=swapchains.find(handle);
+  if(found==swapchains.end())return;
+  for(const auto image:found->second.images){images.erase(image);}
+  swapchains.erase(found);
  }
  void view(VkImageView handle,const VkImageViewCreateInfo& info){
   views.erase(handle);
@@ -284,6 +312,22 @@ struct Catalog {
    if(candidate&&candidate->view==view&&candidate->viewGeneration==generation)return std::make_pair(slot,*candidate);
   }
   return {};
+ }
+ std::optional<Target> backBuffer(const Recording& recording)const{
+  if(swapchains.empty())return {};
+  std::optional<Target> candidate;
+  for(unsigned slot=0;slot<8;++slot){
+   const auto view=target(recording,slot);
+   if(!view)continue;
+   const auto belongs=[&](const auto& entry){
+    const auto& images=entry.second.images;
+    return std::find(images.begin(),images.end(),view->image)!=images.end();
+   };
+   if(!std::any_of(swapchains.begin(),swapchains.end(),belongs))continue;
+   if(candidate&&candidate->view!=view->view)return {};
+   candidate=view;
+  }
+  return candidate;
  }
  bool resume(const Recording& recording,ResumePass* recipe=nullptr)const{
   const auto found=passes.find(recording.pass);

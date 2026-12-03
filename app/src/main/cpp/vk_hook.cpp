@@ -99,7 +99,8 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define RESOURCE_BUFFER_HOOKS(X) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyBuffer2) X(CmdCopyBuffer2KHR) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
-#define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
+#define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateSwapchainKHR) X(GetSwapchainImagesKHR) X(DestroySwapchainKHR) \
+ X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
  X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
@@ -2544,6 +2545,35 @@ void resourceOnDestroyFramebuffer(VkDevice d,VkFramebuffer framebuffer,const VkA
  });
  gpuDestroyFramebuffer.load()(d,framebuffer,a);
 }
+::VkResult resourceOnCreateSwapchainKHR(VkDevice d,const VkSwapchainCreateInfoKHR* info,const VkAllocationCallbacks* a,VkSwapchainKHR* output){
+ const auto result=gpuCreateSwapchainKHR.load()(d,info,a,output);
+ if(result==VK_SUCCESS&&info&&output){tintObserve([&](auto& s){s.devices[d].targets.swapchain(*output,*info);});}
+ return result;
+}
+::VkResult resourceOnGetSwapchainImagesKHR(VkDevice d,VkSwapchainKHR swapchain,uint32_t* count,VkImage* images){
+ const auto result=gpuGetSwapchainImagesKHR.load()(d,swapchain,count,images);
+ if((result==VK_SUCCESS||result==VK_INCOMPLETE)&&count&&images){
+  tintObserve([&](auto& s){s.devices[d].targets.swapchainImages(swapchain,images,*count);});
+ }
+ return result;
+}
+void resourceOnDestroySwapchainKHR(VkDevice d,VkSwapchainKHR swapchain,const VkAllocationCallbacks* a){
+ tintObserve([&](auto& s){
+  auto& dev=s.devices[d];auto& catalog=dev.targets;
+  if(const auto at=catalog.swapchains.find(swapchain);at!=catalog.swapchains.end()){
+   const auto& images=at->second.images;
+   forgetOutputFramebuffers(d,dev,[&](const auto& key){
+    const auto& views=std::get<3>(key);
+    return std::any_of(views.begin(),views.end(),[&](const auto& attachment){
+     const auto view=catalog.views.find(attachment.first);
+     return view!=catalog.views.end()&&std::find(images.begin(),images.end(),view->second.image)!=images.end();
+    });
+   });
+   catalog.forgetSwapchain(swapchain);
+  }
+ });
+ gpuDestroySwapchainKHR.load()(d,swapchain,a);
+}
 void captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
@@ -3320,6 +3350,10 @@ void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCm
    const auto target=catalog.target(recording,color,&empty);
    if(target)return migoto::Ref::attached({gpuHandle(target->view),target->viewGeneration});
    return migoto::Ref{empty?migoto::Ref::Null:migoto::Ref::None,0,{}};
+  };
+  draw.backBufferAt=[&catalog=device.targets,&recording=command.targets]{
+   const auto current=catalog.backBuffer(recording);
+   return current?migoto::Ref::attached({gpuHandle(current->view),current->viewGeneration}):migoto::Ref{};
   };
   draw.allocateAttachment=[&device,&command](uint64_t scope,const std::string& name,migoto::AttachmentRef source){
    return requestTemporaryImage(device,command,scope,name,source);

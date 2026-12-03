@@ -82,6 +82,7 @@ struct DrawInfo {
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
+ std::function<Ref()> backBufferAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
  std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef)> allocateAttachment{};
  std::function<const char*(const Ref&)> checkAttachmentCopy{};
@@ -591,6 +592,9 @@ inline Ref resolveResource(RunState& s,const std::string& source){
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
   const auto& slot=source=="this"?s.thisSlot:source;
+  if(backBufferSlot(slot)){
+   return slot!="fakeswapchain"&&s.draw&&s.draw->backBufferAt?s.draw->backBufferAt():Ref{};
+  }
   if(const auto index=outputIndex(slot)){
    if(const auto saved=s.outputs.find(*index);saved!=s.outputs.end())return saved->second;
   }
@@ -644,6 +648,7 @@ struct ClearAttachment:Command {
  void run(RunState& s)override{
   const auto& slot=target=="this"?s.thisSlot:target;
   const auto ref=resolveResource(s,slot);
+  if(backBufferSlot(slot)&&ref.kind!=Ref::Attachment){unsupported(s,"当前 Vulkan 绘制未确认对应的交换链图像");return;}
   if(emptyResource(s.e,ref))return;
   if(!resourceVisible(s,ref,request.where+" "+line))return;
   const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment);
@@ -681,6 +686,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=options=="copy_desc"||options=="copy_desc unless_null"||options=="unless_null copy_desc";
   Ref r=resolveResource(s,src);
+  if(backBufferSlot(to)){resourceUnsupported(s,where,"交换链目标只能作为源资源引用");return;}
+  if(backBufferSlot(from)&&r.kind!=Ref::Attachment){
+   resourceUnsupported(s,where,from=="fakeswapchain"?"Vulkan 后端没有上游的 FakeSwapChain":"当前 Vulkan 绘制未确认交换链图像");
+   return;
+  }
   if((description||(live&&outputSlot(to)))&&emptyResource(s.e,r)){r=Ref{Ref::Null,0,{}};}
   if(live&&outputSlot(from)&&r.kind!=Ref::Attachment&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
@@ -824,7 +834,7 @@ inline float RunState::slotFilter(const std::string& slot){
  const bool named=istarts(slot,"resource");
  Ref resolved;
  const auto bound=bindings->find(slot);
- const bool output=outputSlot(slot);
+ const bool output=outputSlot(slot)||backBufferSlot(slot);
  if(output||(bound==bindings->end()&&named)){resolved=resolveResource(*this,slot);}
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
@@ -1088,7 +1098,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
    else return false;
-   if(outputSlot(c->dst)||outputSlot(c->src)){hasRuntimeResources=true;}
+   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource){
     const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);

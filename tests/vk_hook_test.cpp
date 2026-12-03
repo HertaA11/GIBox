@@ -194,8 +194,37 @@ static void attachmentTargetTrial(){
  assert(ini.draw(draw).unsupported);
  captureAttachmentPass(command,nullptr,VK_SUBPASS_CONTENTS_INLINE);
  assert(!dev.targets.target(bind.targets,{}));
+
+ const auto swapchain=fake<VkSwapchainKHR>(9658);
+ VkSwapchainCreateInfoKHR swap{};
+ swap.imageFormat=formats[0];swap.imageExtent={32,16};swap.imageArrayLayers=1;swap.imageUsage=usages[0];
+ dev.targets.swapchain(swapchain,swap);
+ dev.targets.swapchainImages(swapchain,images.data(),1);
+ VkImageViewCreateInfo backView{};
+ backView.image=images[0];backView.viewType=VK_IMAGE_VIEW_TYPE_2D;backView.format=formats[0];
+ backView.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+ dev.targets.view(views[0],backView);
+ dev.targets.framebuffer(framebuffer,fb);
+ captureAttachmentPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
+ const auto back=dev.targets.backBuffer(bind.targets);
+ assert(back&&back->view==views[0]&&back->usage==usages[0]);
+ dev.targets.swapchainImages(swapchain,images.data(),1);
+ assert(dev.targets.describe(back->view,back->viewGeneration)); // A repeat query keeps views and saved refs valid.
+ migoto::Engine backBufferIni;
+ backBufferIni.load({{"","[ResourceBackBuffer]\n[TextureOverrideBackBuffer]\nhash = 11223344\n"
+     "pre ResourceBackBuffer = ref bb\ndraw = RealSwapChain->width, ResourceBackBuffer->height\n"
+     "clear = SwapChain 0.5\n"}},true);
+ describeRenderTarget(draw,dev,bind);
+ const auto identified=backBufferIni.draw(draw);
+ assert(!identified.unsupported&&identified.draws.size()==1&&identified.clears.size()==1);
+ assert(identified.draws[0].args==std::vector<float>({32,16}));
+ assert(identified.clears.front().view.view==gpuHandle(views[0]));
+ dev.targets.forgetSwapchain(swapchain);
+ assert(!dev.targets.describe(back->view,back->viewGeneration)&&!dev.targets.backBuffer(bind.targets));
+ const auto unavailable=backBufferIni.draw(draw);
+ assert(unavailable.unsupported&&unavailable.unsupportedCommands.front().find("交换链图像")!=std::string::npos);
  tintState().commands.erase(command);tintState().devices.erase(device);
- std::cout<<"Vulkan attachment tracking: PASS (subpass, mip and layer, generation, render-target dimensions)\n";
+ std::cout<<"Vulkan attachment tracking: PASS (subpass, mip and layer, generation, dimensions, swapchain backbuffer)\n";
 }
 static void texFxLifecycleTrial(){
  const std::string root="third_party/gimi-libraries/Libraries/TexFx/";

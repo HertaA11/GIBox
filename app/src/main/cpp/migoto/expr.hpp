@@ -142,9 +142,12 @@ inline bool outputSlot(const std::string& s){
  return s=="od"||s=="oD"||(s.size()>1&&s[0]=='o'&&
         s.find_first_not_of("0123456789",1)==std::string::npos);
 }
+inline bool backBufferSlot(const std::string& s){
+ return s=="bb"||s=="backbuffer"||s=="swapchain"||s=="realswapchain"||s=="fakeswapchain";
+}
 inline bool slotName(const std::string& s){
  auto digits=[&](size_t from){if(from>=s.size())return false;for(size_t i=from;i<s.size();i++)if(s[i]<'0'||s[i]>'9')return false;return true;};
- if(s=="ib"||outputSlot(s)||(startsWith(s,"vb")&&digits(2)))return true;
+ if(s=="ib"||outputSlot(s)||backBufferSlot(s)||(startsWith(s,"vb")&&digits(2)))return true;
  static const char* stages[]={"vs-","hs-","ds-","gs-","ps-","cs-"};
  for(auto* st:stages)if(startsWith(s,st)){std::string rest=s.substr(3);if(startsWith(rest,"cb"))return rest.size()>2&&digits(5);if(!rest.empty()&&(rest[0]=='t'||rest[0]=='u'||rest[0]=='s'))return digits(4);}
  return false;}
