@@ -114,6 +114,62 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void temporaryDepthSampleTrial(){
+ TintDevice device{};
+ TintCmd command{};
+ command.pool=fake<VkCommandPool>(9801);
+ device.families[command.pool]=2;
+ device.upload.queued=true;device.upload.usedFamily=2;
+ TextureGpu gpu{};
+ gpu.view=fake<VkImageView>(9802);gpu.image=fake<VkImage>(9803);
+ const auto depthView=fake<VkImageView>(9804);
+ VkImageCreateInfo image{};
+ image.imageType=VK_IMAGE_TYPE_2D;image.extent={8,8,1};
+ image.format=VK_FORMAT_D24_UNORM_S8_UINT;image.samples=VK_SAMPLE_COUNT_1_BIT;image.mipLevels=image.arrayLayers=1;
+ image.usage=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+ device.targets.image(gpu.image,image);
+ VkImageViewCreateInfo view{};
+ view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=image.format;view.image=gpu.image;
+ view.subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,1,0,1};
+ device.targets.view(gpu.view,view);
+ auto source=migoto::Ref::attached({gpuHandle(gpu.view),device.targets.views.at(gpu.view).generation});
+ source.attachmentLease=std::make_shared<char>(0);
+ customShader::Resource shader{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,0,SpvDim2D,0,0,0,0};
+ shader.sampledScalar=VK_FORMAT_R32_SFLOAT;
+ migoto::IssuedDraw draw;
+ VkImageView result{};
+ auto sample=[&](){result={};return sampleTemporaryAttachment(device,command,draw,source,shader,result);};
+ device.filterableTemporaryAttachments.insert(image.format);
+ assert(sample()&&!result&&command.attachmentPins.empty());
+ device.temporaryDepthViews.emplace(gpu.view,depthView);
+ draw.outputs.emplace(8,source);
+ assert(sample()&&!result&&command.attachmentPins.empty());
+ draw.outputs.clear();
+ shader.sampledScalar=VK_FORMAT_R32_UINT;
+ assert(sample()&&!result);
+ shader.sampledScalar=VK_FORMAT_R32_SFLOAT;shader.depth=1;
+ assert(sample()&&!result);
+ shader.depth=0;
+ assert(!sample()&&result==depthView&&command.attachmentPins.count(source.attachmentLease));
+ view.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
+ device.targets.view(gpu.view,view);
+ assert(sample()&&!result);
+ source.attachment.generation=device.targets.views.at(gpu.view).generation;
+ assert(!sample()&&result==gpu.view);
+ device.filterableTemporaryAttachments.clear();
+ assert(sample()&&!result);
+ const auto set=fake<VkDescriptorSet>(9805);
+ device.clones[set].views[0]=depthView;
+ static std::vector<VkImageView> destroyed;
+ destroyed.clear();
+ const auto oldView=tintDestroyImageView.exchange(+[](VkDevice,VkImageView v,const VkAllocationCallbacks*){destroyed.push_back(v);});
+ const auto oldImage=tintDestroyImage.exchange(+[](VkDevice,VkImage,const VkAllocationCallbacks*){});
+ command.attachmentPins.clear();
+ releaseTemporaryImage({},device,gpu);
+ assert(!device.clones.at(set).valid&&device.temporaryDepthViews.empty());
+ assert((destroyed==std::vector<VkImageView>{depthView,gpu.view}));
+ tintDestroyImageView=oldView;tintDestroyImage=oldImage;
+}
 static void attachmentTargetTrial(){
  const auto device=fake<VkDevice>(9650);
  const auto command=fake<VkCommandBuffer>(9651);
@@ -1529,7 +1585,7 @@ static void ordinaryTextureTrial(){
  migoto::IssuedDraw feedback;
  feedback.outputs.emplace(0,sampledAttachment);
  VkImageView rejectedView{};
- assert(sampleTemporaryAttachment(dev,commandState,feedback,sampledAttachment,rejectedView)&&!rejectedView);
+ assert(sampleTemporaryAttachment(dev,commandState,feedback,sampledAttachment,extended.extra.front().resource,rejectedView)&&!rejectedView);
  // An already bound game set past the original layout prefix prevents any takeover.
  tintState().commands.at(command).second.graphicsSetsUsed=3;
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
@@ -2060,6 +2116,7 @@ int main(){
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
+ temporaryDepthSampleTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();

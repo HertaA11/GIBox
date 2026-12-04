@@ -872,6 +872,7 @@ struct TintDevice {
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
  std::set<TemporaryImageKey> temporaryRequests;
  std::set<VkFormat> filterableTemporaryAttachments;
+ std::map<VkImageView,VkImageView> temporaryDepthViews;
  uint64_t temporaryImageBytes=0;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
@@ -1733,9 +1734,15 @@ void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_
  }
 }
 void releaseTemporaryImage(VkDevice device,TintDevice& dev,const TextureGpu& image){
+ if(!image.view)return;
+ const auto depth=dev.temporaryDepthViews.extract(image.view);
  for(auto& [set,clone]:dev.clones){
-  if(std::find(clone.views.begin(),clone.views.end(),image.view)!=clone.views.end()){clone.valid=false;}
+  if(std::find(clone.views.begin(),clone.views.end(),image.view)!=clone.views.end()||
+     (!depth.empty()&&std::find(clone.views.begin(),clone.views.end(),depth.mapped())!=clone.views.end())){
+   clone.valid=false;
+  }
  }
+ if(!depth.empty()){tintDestroyImageView.load()(device,depth.mapped(),nullptr);}
  dev.targets.views.erase(image.view);
  dev.targets.images.erase(image.image);
  dev.temporaryImageBytes-=image.bytes;
@@ -2057,11 +2064,20 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
  target.gpu=image;
  target.reference=migoto::Ref::attached({gpuHandle(image.view),captured.generation});
  target.reference.attachmentLease=lease;
- if(spec.range.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&spec.samples==VK_SAMPLE_COUNT_1_BIT){
+ if(spec.samples==VK_SAMPLE_COUNT_1_BIT){
   VkFormatProperties format{};
   if(const auto query=upGetPhysicalDeviceFormatProperties.load()){query(dev.shaders.physical,spec.format,&format);}
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-  if((format.optimalTilingFeatures&required)==required){dev.filterableTemporaryAttachments.insert(spec.format);}
+  if((format.optimalTilingFeatures&required)==required){
+   dev.filterableTemporaryAttachments.insert(spec.format);
+   if(spec.range.aspectMask==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)){
+    auto depth=view;depth.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageView sampled{};
+    if(tintCreateImageView.load()(device,&depth,nullptr,&sampled)==VK_SUCCESS){
+     dev.temporaryDepthViews.emplace(image.view,sampled);
+    }
+   }
+  }
  }
  dev.temporaryImageBytes+=req.size;
  T().noteTextureEvent("vulkan-ini-temporary-attachment",std::get<1>(job.value())+" "+std::to_string(ci.extent.width)+"x"+
@@ -5611,7 +5627,7 @@ migoto::BufferRef storeBufferRef(const ResourceBinding& binding){
  return {binding.handle,binding.generation,binding.offset,binding.size};
 }
 const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,const migoto::IssuedDraw& draw,
-                                      const migoto::Ref& ref,VkImageView& view){
+                                      const migoto::Ref& ref,const customShader::Resource& shader,VkImageView& view){
  const auto handle=attachmentView(ref.attachment);
  const auto* layout=device.targets.describe(handle,ref.attachment.generation);
  if(!ref.attachmentLease||!layout||!(layout->usage&VK_IMAGE_USAGE_SAMPLED_BIT)||
@@ -5620,7 +5636,18 @@ const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,
   return "临时图像缺少当前图形队列可采样的 Vulkan 视图或格式";
  }
  const auto& sampled=device.targets.views.at(handle);
- if(sampled.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)return "临时采样仅支持颜色视图";
+ VkImageView selected=handle;
+ if(shader.dimension!=SpvDim2D||shader.depth||shader.multisampled||shader.arrayed){
+  return "临时附件需要普通二维采样接口";
+ }
+ if(sampled.range.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT){
+  if(shader.sampledScalar!=VK_FORMAT_R32_SFLOAT)return "临时深度附件需要浮点采样接口";
+  if(sampled.range.aspectMask&VK_IMAGE_ASPECT_STENCIL_BIT){
+   const auto depth=device.temporaryDepthViews.find(handle);
+   if(depth==device.temporaryDepthViews.end())return "临时深度模板附件缺少独立深度采样视图";
+   selected=depth->second;
+  }
+ }else if(sampled.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT){return "临时附件采样尚不支持模板视图";}
  for(const auto& [slot,output]:draw.outputs){
   if(output.kind!=migoto::Ref::Attachment)continue;
   const auto target=device.targets.views.find(attachmentView(output.attachment));
@@ -5628,7 +5655,7 @@ const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,
    return "同一图像不能同时作为 CustomShader 采样输入和活动附件";
   }
  }
- view=handle;
+ view=selected;
  command.attachmentPins.insert(ref.attachmentLease);
  return nullptr;
 }
@@ -5737,7 +5764,7 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
     reason="Compute 采样目前需要普通 2D 纹理";return false;
    }
    if(ref.kind==migoto::Ref::Attachment){
-    if(const auto* error=sampleTemporaryAttachment(device,command,issued,ref,view)){reason=error;return false;}
+    if(const auto* error=sampleTemporaryAttachment(device,command,issued,ref,row.resource,view)){reason=error;return false;}
     layout=VK_IMAGE_LAYOUT_GENERAL;
    }else{
     const auto asset=data.images.find(ref.resource);
@@ -6603,7 +6630,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
        continue;
       }
       if(ref.kind==migoto::Ref::Attachment){
-       if(const auto* failure=sampleTemporaryAttachment(device,bind,draw,ref,view)){reason=failure;return false;}
+       if(const auto* failure=sampleTemporaryAttachment(device,bind,draw,ref,row.resource,view)){reason=failure;return false;}
        layout=VK_IMAGE_LAYOUT_GENERAL;
       }else{
        const auto imported=program.original->images.find(ref.resource);
