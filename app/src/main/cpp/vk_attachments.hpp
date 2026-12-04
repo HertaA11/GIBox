@@ -147,6 +147,7 @@ struct Catalog {
   VkFormat format;
   VkExtent2D size;
   VkImageUsageFlags usage;
+  VkPresentModeKHR mode;
   std::vector<VkImage> images;
  };
  std::unordered_map<VkImage,Image> images;
@@ -165,7 +166,7 @@ struct Catalog {
  }
  void swapchain(VkSwapchainKHR handle,const VkSwapchainCreateInfoKHR& info){
   if(info.flags||info.pNext||info.imageArrayLayers!=1||!(info.imageUsage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))return;
-  swapchains.emplace(handle,Swapchain{info.imageFormat,info.imageExtent,info.imageUsage,{}});
+  swapchains.emplace(handle,Swapchain{info.imageFormat,info.imageExtent,info.imageUsage,info.presentMode,{}});
  }
  void swapchainImages(VkSwapchainKHR handle,const VkImage* handles,uint32_t count){
   const auto found=swapchains.find(handle);

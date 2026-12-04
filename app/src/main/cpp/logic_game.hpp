@@ -96,7 +96,7 @@ public:
    for(auto& p:spec.passes){migoto::Session::Pass x;x.name=p.name;for(auto& b:p.bindings)x.draw.bindings[b.first]=migoto::Ref::game(b.second);x.draw.checks=p.checks;x.draw.call=p.call;passes.push_back(std::move(x));}
    draws();
   }}
- void present(double seconds){engine.frame(seconds);stats.presents++;}
+ void present(double seconds,bool preHandled=false){engine.frame(seconds,preHandled);stats.presents++;}
  void releasePublicReferences(){engine.releasePublicReferences();}
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
  RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
@@ -273,6 +273,7 @@ public:
  std::vector<std::string> unknown;   // [Resource] sections the core has that the converter did not list
  Stats stats;
  const migoto::Diagnostics& diagnostics()const{return engine.diag;}
+ migoto::Engine& core(){return engine;}
  const migoto::Engine& core()const{return engine;}
  std::string summary()const{size_t lim=engine.diag.count(migoto::Diagnostic::Limitation),warn=engine.diag.count(migoto::Diagnostic::Warning);
   return "INI "+std::to_string(spec.files.size())+" 个，全局变量 "+std::to_string(engine.globals.size())+" 个，资源 "+std::to_string(spec.resources.size())+" 个，每帧绘制 "+std::to_string(passes.size())+" 次，预先转换的选项 "+std::to_string(spec.choices.size())+" 个；"

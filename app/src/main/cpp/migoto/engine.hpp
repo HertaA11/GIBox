@@ -385,8 +385,14 @@ public:
  void start(const std::map<std::string,float>& persisted={});
  // One presented frame. Draws of the frame come before it (draw()); input queued since the last frame is dispatched
  // after [Present] pre, like DispatchInputEvents in RunFrameActions.
- void frame(double seconds);
+ void frame(double seconds,bool preHandled=false);
+ void setFrameTime(double seconds);
  void beginFrame(double seconds);
+ bool hasPresentPre()const{
+  const auto present=lists.find("present");
+  return present!=lists.end()&&!present->second->pre.commands.empty();
+ }
+ DrawResult planPresentPre(const DrawInfo& context,DrawUndo& undo);
  void advanceFrame();
  void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
@@ -1338,18 +1344,33 @@ inline void Engine::deactivate(Preset& p){
  schedule(p.saved,p.savedParams,p.releaseTransition,p.releaseCosine);
  if(p.run){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(p.run->post,s);}}
 
-inline void Engine::frame(double seconds){
- beginFrame(seconds);
+inline void Engine::frame(double seconds,bool preHandled){
+ if(!preHandled){beginFrame(seconds);}
  advanceFrame();
  finishFrame();
 }
-inline void Engine::beginFrame(double seconds){
+inline void Engine::setFrameTime(double seconds){
  frameTime=float(seconds-nowSeconds);nowSeconds=seconds;if(frameTime>0)fps=1.0f/frameTime;
  if(publicScope&&publicScope->nowSeconds==seconds){
   frameTime=publicScope->frameTime;fps=publicScope->fps;frameNumber=publicScope->frameNumber;
  }
+}
+inline void Engine::beginFrame(double seconds){
+ setFrameTime(seconds);
  auto present=lists.find("present");
  RunState s(*this);s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->pre,s);
+}
+inline DrawResult Engine::planPresentPre(const DrawInfo& context,DrawUndo& undo){
+ DrawResult result;
+ const auto present=lists.find("present");
+ if(present==lists.end())return result;
+ undo.begin(*this);
+ result.bindings=context.bindings;
+ RunState state(*this);
+ state.draw=&context;state.result=&result;state.bindings=&result.bindings;state.undo=&undo;
+ runList(present->second->pre,state);
+ result.preDraws=result.draws.size();
+ return result;
 }
 inline void Engine::advanceFrame(){
  auto events=queued;queued.clear();

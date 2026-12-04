@@ -771,6 +771,56 @@ draw = o0->format, 0
  CHECK_EQ(var(health,"$\\global\\healthbar\\health"),value);
 }
 
+static void presentResources(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global persist $count = 0
+global $post = 0
+[ResourceSaved]
+[Present]
+pre $count = $count + 1
+pre ResourceSaved = ref bb
+pre o0 = ref bb
+pre clear = o0 1 0 1 1
+pre o0 = null
+post $post = $count
+)ini"}},true);
+ e.start();
+ CHECK(e.hasPresentPre());
+ const auto back=migoto::Ref::attached({31,42});
+ DrawInfo info;
+ info.live=true;
+ info.attachmentClears=true;
+ info.attachmentAt=[](const std::string&){return Ref{Ref::Null,0,{}};};
+ info.describeAttachment=[&](const AttachmentRef& ref)->std::optional<ImageDimensions>{
+  if(ref==back.attachment)return ImageDimensions{8,4,1,1};
+  return {};
+ };
+ e.setFrameTime(1);
+ {
+  DrawUndo undo;
+  const auto failed=e.planPresentPre(info,undo);
+  CHECK(failed.unsupported);
+ }
+ CHECK_EQ(var(e,"$count"),0.f);
+ CHECK(!e.persistDirty&&e.customResources.empty());
+ info.backBufferAt=[&]{return back;};
+ {
+  DrawUndo undo;
+  const auto plan=e.planPresentPre(info,undo);
+  CHECK(!plan.unsupported&&plan.outputs.size()==2&&plan.clears.size()==1);
+  CHECK(plan.outputs.at(0).source==back&&plan.outputs.at(1).source.kind==Ref::Null);
+  CHECK(plan.clears.at(0).view==back.attachment&&plan.clears.at(0).order==1);
+  undo.commit();
+ }
+ e.frame(1,true);
+ CHECK_EQ(var(e,"$count"),1.f);
+ CHECK_EQ(var(e,"$post"),1.f);
+ CHECK(e.persistDirty&&e.customResources.at("resourcesaved")==back);
+ CHECK_EQ(e.frameNumber,uint64_t(1));
+}
+
 static void timing(){
  Engine e=loaded({{"","[Constants]\nglobal $f = -1\nglobal $g = -1\nglobal $k = 0\nglobal $seen = -1\nglobal $seenpost = -1\nglobal $atdraw = -1\n"
   "[Present]\n$f = frame_number\npost $g = frame_number\n[KeyK]\nkey = VK_A\ntype = activate\n$k = 1\nrun = CommandListKeyRun\n"
@@ -974,7 +1024,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

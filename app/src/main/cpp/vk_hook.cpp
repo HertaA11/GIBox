@@ -92,7 +92,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define UPLOAD_API(X) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceProperties) \
  X(CreateImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(AllocateMemory) X(FreeMemory) X(CreateBuffer) X(DestroyBuffer) \
  X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(BeginCommandBuffer) X(EndCommandBuffer) \
- X(CmdCopyBufferToImage) X(CmdPipelineBarrier) X(CreateFence) X(GetFenceStatus) X(DestroyFence) X(DeviceWaitIdle)
+ X(CmdCopyBufferToImage) X(CmdPipelineBarrier) X(CreateFence) X(GetFenceStatus) X(ResetFences) X(WaitForFences) X(DestroyFence) X(DeviceWaitIdle)
 #define SKIN_HOOKS(X) X(CreateComputePipelines) X(CmdDispatch) X(CmdBindVertexBuffers)
 #define RESOURCE_HOOKS(X) X(CreateImage) X(CmdCopyBufferToImage) X(CmdCopyBufferToImage2) X(CmdCopyBufferToImage2KHR) X(CmdDraw) \
  X(CmdCopyImage) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdResolveImage) X(CmdClearColorImage)
@@ -101,6 +101,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateSwapchainKHR) X(GetSwapchainImagesKHR) X(DestroySwapchainKHR) \
+ X(CreateSemaphore) X(DestroySemaphore) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(ImportSemaphoreFdKHR) \
  X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
  X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery)
@@ -318,6 +319,7 @@ struct CommandPins {
 };
 uint64_t commandPinsRevision=1; // guarded by TintState::mutex
 uint64_t geometryRevision=1;
+struct ResumedPass;
 struct TintCmd {
  VkCommandPool pool{};VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
  VkPipelineLayout sampledLayout{};std::array<VkDescriptorSet,8> sampledSets{};
@@ -335,6 +337,7 @@ struct TintCmd {
  std::set<VkPipeline> gpuPipelines{};
  std::set<std::shared_ptr<const void>,std::owner_less<std::shared_ptr<const void>>> attachmentPins{};
  attachments::Recording targets{};
+ std::shared_ptr<const ResumedPass> isolatedPass{};
  bool conditionalRendering=false;
  uint32_t openQueries=0;
  bool queryStateUnknown=false;
@@ -357,6 +360,13 @@ struct ResumedPass {
  bool unavailable=false;
  VkFramebuffer framebuffer{};
  std::vector<std::shared_ptr<const void>> views{};
+};
+struct PresentImage {
+ VkImageView view{};
+ VkCommandBuffer command{};
+ VkFence fence{};
+ bool pending=false;
+ TintCmd state{};
 };
 struct TemporaryImage {
  TextureGpu gpu;
@@ -777,9 +787,13 @@ struct TintDevice {
  std::vector<IniGeometryAsset> warmIniBuffers,stagedIniBuffers;
  ShaderPipelines shaders;
  attachments::Catalog targets;
+ std::map<VkSwapchainKHR,std::map<uint32_t,PresentImage>> presentImages;
+ std::set<VkSemaphore> localPresentSemaphores;
+ std::set<std::string> presentWarnings;
  bool transformFeedback=false;
  bool conditionalExtension=false;
  bool trackedBufferWriters=false;
+ bool externalSemaphoreFd=false;
  std::map<ResumeKey,std::shared_ptr<ResumedPass>> resumedPasses;
  std::map<ResumeKey,attachments::ResumePass> resumeRequests;
  std::map<OutputFramebufferKey,std::shared_ptr<ResumedPass>> outputFramebuffers;
@@ -2195,6 +2209,7 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
    const std::string_view ext=c->ppEnabledExtensionNames[i];
    if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
    if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
+   if(ext=="VK_KHR_external_semaphore_fd"){device.externalSemaphoreFd=true;}
    if(ext=="VK_AMD_buffer_marker"||ext=="VK_KHR_device_address_commands"||
       (ext=="VK_KHR_copy_commands2"&&(!gpuCmdCopyBuffer2KHR.load()||!gpuCmdCopyImageToBuffer2KHR.load()))){
     device.trackedBufferWriters=false;
@@ -2672,9 +2687,67 @@ void resourceOnDestroyFramebuffer(VkDevice d,VkFramebuffer framebuffer,const VkA
  }
  return result;
 }
+::VkResult resourceOnCreateSemaphore(VkDevice device,const VkSemaphoreCreateInfo* info,const VkAllocationCallbacks* allocator,VkSemaphore* semaphore){
+ const auto result=gpuCreateSemaphore.load()(device,info,allocator,semaphore);
+ if(result==VK_SUCCESS&&info&&semaphore&&!info->flags&&!info->pNext){
+  tintObserve([&](auto& s){s.devices[device].localPresentSemaphores.insert(*semaphore);});
+ }
+ return result;
+}
+void forgetLocalPresentSemaphore(VkDevice device,VkSemaphore semaphore){
+ if(!semaphore)return;
+ tintObserve([&](auto& s){
+  if(auto found=s.devices.find(device);found!=s.devices.end()){found->second.localPresentSemaphores.erase(semaphore);}
+ });
+}
+void resourceOnDestroySemaphore(VkDevice device,VkSemaphore semaphore,const VkAllocationCallbacks* allocator){
+ forgetLocalPresentSemaphore(device,semaphore);
+ gpuDestroySemaphore.load()(device,semaphore,allocator);
+}
+::VkResult resourceOnAcquireNextImageKHR(VkDevice device,VkSwapchainKHR swapchain,uint64_t timeout,VkSemaphore semaphore,
+                                         VkFence fence,uint32_t* imageIndex){
+ // Android WSI may install a temporary payload on an acquire semaphore.
+ forgetLocalPresentSemaphore(device,semaphore);
+ return gpuAcquireNextImageKHR.load()(device,swapchain,timeout,semaphore,fence,imageIndex);
+}
+::VkResult resourceOnAcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR* info,uint32_t* imageIndex){
+ if(info){forgetLocalPresentSemaphore(device,info->semaphore);}
+ return gpuAcquireNextImage2KHR.load()(device,info,imageIndex);
+}
+::VkResult resourceOnImportSemaphoreFdKHR(VkDevice device,const VkImportSemaphoreFdInfoKHR* info){
+ if(info){forgetLocalPresentSemaphore(device,info->semaphore);}
+ return gpuImportSemaphoreFdKHR.load()(device,info);
+}
+void releasePresentImage(VkDevice device,TintDevice& dev,PresentImage& image){
+ if(image.pending&&upGetFenceStatus.load()(device,image.fence)==VK_NOT_READY){
+  upWaitForFences.load()(device,1,&image.fence,VK_TRUE,UINT64_MAX);
+ }
+ const auto pool=image.state.pool;
+ if(pool){
+  dev.unprotectedPools.erase(pool);
+  dev.families.erase(pool);
+  tintDestroyCommandPool.load()(device,pool,nullptr);
+ }
+ if(image.fence){upDestroyFence.load()(device,image.fence,nullptr);}
+ if(const auto& pass=image.state.isolatedPass){
+  forgetOutputFramebuffers(device,dev,[&](const auto& key){return std::get<1>(key)==pass->framebuffer;});
+  dev.targets.framebuffers.erase(pass->framebuffer);
+  dev.targets.passes.erase(pass->handle);
+  destroyResumedPass(device,*pass);
+ }
+ if(image.view){
+  dev.targets.views.erase(image.view);
+  tintDestroyImageView.load()(device,image.view,nullptr);
+ }
+ image={};
+}
 void resourceOnDestroySwapchainKHR(VkDevice d,VkSwapchainKHR swapchain,const VkAllocationCallbacks* a){
  tintObserve([&](auto& s){
   auto& dev=s.devices[d];auto& catalog=dev.targets;
+  if(const auto pending=dev.presentImages.find(swapchain);pending!=dev.presentImages.end()){
+   for(auto& entry:pending->second){releasePresentImage(d,dev,entry.second);}
+   dev.presentImages.erase(pending);
+  }
   if(const auto at=catalog.swapchains.find(swapchain);at!=catalog.swapchains.end()){
    const auto& images=at->second.images;
    forgetOutputFramebuffers(d,dev,[&](const auto& key){
@@ -3088,6 +3161,7 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
    customShader::release(d,shaderBuildApi(),entry.second.variant);
   }
   if(dev.upload.fence&&upGetFenceStatus.load()(d,dev.upload.fence)!=VK_SUCCESS){upDeviceWaitIdle.load()(d);}
+  for(auto& swap:dev.presentImages)for(auto& entry:swap.second){releasePresentImage(d,dev,entry.second);}
   if(dev.pool)tintDestroyDescriptorPool.load()(d,dev.pool,nullptr);
   for(const auto& sampler:dev.shaders.samplers){tintDestroySampler.load()(d,sampler.second,nullptr);}
   for(auto sampler:dev.ownedSamplers){tintDestroySampler.load()(d,sampler,nullptr);}
@@ -3401,6 +3475,7 @@ bool unknownConditionalRendering(const TintDevice& device){
  return device.conditionalExtension&&(!gpuCmdBeginConditionalRenderingEXT.load()||!gpuCmdEndConditionalRenderingEXT.load());
 }
 const char* transferScopeError(const TintDevice& device,const TintCmd& command){
+ if(command.isolatedPass)return nullptr; // Fresh primary recording owned by the Present backend.
  if(!gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!upCmdPipelineBarrier.load()||
     !gpuCreateRenderPass.load()||!gpuDestroyRenderPass.load()||!gpuCmdBeginQuery.load()||!gpuCmdEndQuery.load()){
   return "设备缺少可安全截获的 Vulkan 渲染通道或传输入口";
@@ -3413,6 +3488,7 @@ const char* transferScopeError(const TintDevice& device,const TintCmd& command){
  return nullptr;
 }
 const char* requestResumePass(TintDevice& device,const TintCmd& command){
+ if(command.isolatedPass)return nullptr;
  const ResumeKey key{command.targets.pass,command.targets.passGeneration};
  if(const auto found=device.resumedPasses.find(key);found!=device.resumedPasses.end()){
   if(!device.targets.resume(command.targets))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
@@ -3555,8 +3631,35 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
  if(T().renderTextures&&renderTextureDraw(c,draw))return;
  gpuCmdDraw.load()(c,n,i,first,instance);
 }
+struct PresentFrame {
+ uint64_t version=0;
+ double seconds=0;
+ std::vector<const migoto::Engine*> handled;
+ VkDevice device{};
+ VkFence submitted{};
+ ::VkResult error=VK_SUCCESS;
+ bool ran(const migoto::Engine& engine)const{
+  return std::find(handled.begin(),handled.end(),&engine)!=handled.end();
+ }
+};
+std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles& textures,const ms::vkcap::Profiles& skins){
+ for(auto profile:textures){
+  if(const auto& original=texturePrograms[profile].original;original&&original->publicIni)return original->publicIni;
+ }
+ for(auto profile:skins){
+  if(sharedSkins[profile].publicIni)return sharedSkins[profile].publicIni;
+ }
+ return {};
+}
+PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
+ const auto pre=runPresentPre(queue,info);
+ if(pre.error!=VK_SUCCESS)return pre.error;
  const auto result=logicQueuePresent.load()(queue,info);
+ if(pre.submitted&&result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR&&result!=VK_ERROR_DEVICE_LOST){
+  // If Present fails before enqueuing, the game may retire the original producer's semaphore immediately.
+  upWaitForFences.load()(pre.device,1,&pre.submitted,VK_TRUE,UINT64_MAX);
+ }
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(!T().routesReady.load(std::memory_order_acquire)||(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR))return result;
  tintObserve([&](auto& state){
@@ -3565,20 +3668,12 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
   if(!device.upload.queued||device.upload.usedFamily!=q->second.second||(T().hotReload&&device.catalogVersion!=T().registryVersion))return;
   T().perf.present();
   ++device.renderFrame;
-  const auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-device.logicEpoch).count();
+  const bool prepared=pre.device==q->second.first&&pre.version==T().registryVersion;
+  const auto seconds=prepared?pre.seconds:std::chrono::duration<double>(std::chrono::steady_clock::now()-device.logicEpoch).count();
   const auto render=std::atomic_load(&T().activeRenderMods);
   const auto active=std::atomic_load(&T().activeSkins);
-  std::shared_ptr<const PublicIni> publicProgram;
-  for(auto profile:*render){
-   if(const auto& original=texturePrograms[profile].original;original&&original->publicIni){
-    publicProgram=original->publicIni;break;
-   }
-  }
-  if(!publicProgram)for(auto profile:*active){
-   if(sharedSkins[profile].publicIni){publicProgram=sharedSkins[profile].publicIni;break;}
-  }
-  const auto shared=publicLogic(device,publicProgram);
-  if(shared){shared->beginFrame(seconds);}
+  const auto shared=publicLogic(device,presentPublicProgram(*render,*active));
+  if(shared&&(!prepared||!pre.ran(*shared))){shared->beginFrame(seconds);}
   std::map<uint64_t,unsigned> textureKeys;
   for(auto profile:*render){
    const auto key=textureKey(profile);textureKeys.emplace(key,profile);
@@ -3592,7 +3687,7 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
     it->second.engine.releasePublicReferences();it=device.textureLogic.erase(it);continue;
    }
    auto& logic=it->second;
-   logic.engine.frame(seconds);
+   logic.engine.frame(seconds,prepared&&pre.ran(logic.engine));
    if(logic.engine.persistDirty){
     auto values=logic.engine.persistent();
     if(!values.empty()){T().rememberLogic(texturePrograms[profile->second].persistFile,{"",std::move(values)},true);}
@@ -3628,7 +3723,7 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
      break;
     }
    }
-   logic.driver.present(seconds);
+   logic.driver.present(seconds,prepared&&pre.ran(logic.driver.core()));
    if(skin.animated){logic.driver.reselect(false);}
    logic.save(skin.logic->mainNs);
    logic.skinPasses.clear();
@@ -4564,7 +4659,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
  }
  const auto scope=[&]{
   return active?AttachmentTransferScope{active->framebuffer,recording.area,active}:
-                AttachmentTransferScope{recording.framebuffer,recording.area,device.resumedPasses.at(key)};
+                AttachmentTransferScope{recording.framebuffer,recording.area,bind.isolatedPass?bind.isolatedPass:device.resumedPasses.at(key)};
  };
  const auto prepareTransfer=[&]()->const char*{
   if(const char* error=transferScopeError(device,bind))return error;
@@ -4586,7 +4681,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
   return {};
  };
  const auto planClear=[&](const migoto::AttachmentClear& op,auto& phase,size_t draw)->std::string{
-  if(!device.unprotectedPools.count(bind.pool)||bind.conditionalRendering||unknownConditionalRendering(device)){
+  if(!device.unprotectedPools.count(bind.pool)||bind.conditionalRendering||(!bind.isolatedPass&&unknownConditionalRendering(device))){
    return "命令池或条件渲染状态不支持安全清理";
   }
   auto slot=op.colorSlot;
@@ -4938,6 +5033,221 @@ void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd
   auto ref=migoto::Ref::game(0);ref.hashKnown=false;ref.buffer=storeBufferRef(*resolved);
   return ref;
  };
+}
+PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const VkPresentInfoKHR& info){
+ const auto swapchain=info.pSwapchains[0];
+ const auto index=info.pImageIndices[0];
+ auto& cached=dev.presentImages[swapchain];
+ if(const auto found=cached.find(index);found!=cached.end())return &found->second;
+ if(!gpuCreateRenderPass.load()||!gpuDestroyRenderPass.load()||!gpuCreateFramebuffer.load()||!gpuDestroyFramebuffer.load()||
+    !gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!upCmdPipelineBarrier.load()||
+    !tintCreateImageView.load()||!tintDestroyImageView.load()||!tintResetCommandPool.load())return nullptr;
+ const auto& swap=dev.targets.swapchains.at(swapchain);
+ PresentImage target;
+ auto pass=std::make_shared<ResumedPass>();
+ target.state.isolatedPass=pass;
+ const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,swap.images[index],VK_IMAGE_VIEW_TYPE_2D,
+                                 swap.format,{}, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+ constexpr auto color=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+ constexpr auto stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+ constexpr auto colorAccess=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+ constexpr auto memory=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+ constexpr auto present=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+ const VkAttachmentDescription description{0,swap.format,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_STORE,
+                                           VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,present,present};
+ const VkAttachmentReference output{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ const VkSubpassDescription subpass{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,1,&output,nullptr,nullptr,0,nullptr};
+ constexpr std::array<VkSubpassDependency,2> dependencies{{
+  {VK_SUBPASS_EXTERNAL,0,stage,color,memory,colorAccess,0},
+  {0,VK_SUBPASS_EXTERNAL,color,stage,colorAccess,memory,0}
+ }};
+ const VkRenderPassCreateInfo renderPass{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,1,&description,1,&subpass,
+                                        uint32_t(dependencies.size()),dependencies.data()};
+ const VkFramebufferCreateInfo frame{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,{},1,&target.view,swap.size.width,swap.size.height,1};
+ const VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,family};
+ const VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};
+ const auto fail=[&]()->PresentImage*{releasePresentImage(device,dev,target);return nullptr;};
+ if(tintCreateImageView.load()(device,&view,nullptr,&target.view)!=VK_SUCCESS){target.view={};return fail();}
+ if(gpuCreateRenderPass.load()(device,&renderPass,nullptr,&pass->handle)!=VK_SUCCESS){pass->handle={};return fail();}
+ auto framebuffer=frame;framebuffer.renderPass=pass->handle;
+ if(gpuCreateFramebuffer.load()(device,&framebuffer,nullptr,&pass->framebuffer)!=VK_SUCCESS){pass->framebuffer={};return fail();}
+ if(upCreateCommandPool.load()(device,&pool,nullptr,&target.state.pool)!=VK_SUCCESS){target.state.pool={};return fail();}
+ const VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,target.state.pool,
+                                             VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+ if(tintAllocateCommandBuffers.load()(device,&allocate,&target.command)!=VK_SUCCESS)return fail();
+ if(upCreateFence.load()(device,&fence,nullptr,&target.fence)!=VK_SUCCESS){target.fence={};return fail();}
+ dev.targets.view(target.view,view);
+ dev.targets.pass(pass->handle,renderPass);
+ dev.targets.framebuffer(pass->framebuffer,framebuffer);
+ const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass->handle,pass->framebuffer,{{0,0},swap.size},0,nullptr};
+ target.state.targets=dev.targets.begin(begin,VK_SUBPASS_CONTENTS_INLINE);
+ if(!target.state.targets.pass)return fail();
+ dev.unprotectedPools.insert(target.state.pool);
+ dev.families.emplace(target.state.pool,family);
+ return &cached.emplace(index,std::move(target)).first->second;
+}
+void retirePresentCommands(VkDevice device,TintDevice& dev){
+ for(auto& swap:dev.presentImages)for(auto& [index,image]:swap.second){
+  if(image.pending&&upGetFenceStatus.load()(device,image.fence)==VK_SUCCESS){
+   image.pending=false;
+   image.state.attachmentPins.clear();
+  }
+ }
+}
+::VkResult submitPresent(VkQueue queue,VkDevice device,const VkPresentInfoKHR& info,PresentImage& target,
+                          const std::vector<AttachmentOperations>& operations){
+ if(target.pending)return VK_NOT_READY;
+ if(const auto status=tintResetCommandPool.load()(device,target.state.pool,0);status!=VK_SUCCESS)return status;
+ if(const auto status=upResetFences.load()(device,1,&target.fence);status!=VK_SUCCESS)return status;
+ const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
+ if(const auto status=upBeginCommandBuffer.load()(target.command,&begin);status!=VK_SUCCESS)return status;
+ const auto& recording=target.state.targets;
+ const AttachmentTransferScope scope{recording.framebuffer,recording.area,target.state.isolatedPass};
+ scope.restore(target.command);
+ for(const auto& batch:operations){
+  size_t before=0,after=0;
+  recordAttachmentOperations(target.command,batch.before,before,0);
+  recordAttachmentOperations(target.command,batch.after,after,0);
+ }
+ gpuCmdEndRenderPass.load()(target.command);
+ if(const auto status=upEndCommandBuffer.load()(target.command);status!=VK_SUCCESS)return status;
+ for(const auto& batch:operations){batch.pin(target.state);}
+ constexpr VkPipelineStageFlags ready=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+ // Consume the original local binary signal, then signal it again after our commands. The game's original
+ // Present and semaphore lifecycle stay intact. The wait and signal are in ordered submission batches.
+ const std::array<VkSubmitInfo,2> submits{{
+  {VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,1,info.pWaitSemaphores,&ready,1,&target.command,0,nullptr},
+  {VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,0,nullptr,1,info.pWaitSemaphores}
+ }};
+ const auto status=upQueueSubmit.load()(queue,uint32_t(submits.size()),submits.data(),target.fence);
+ target.pending=status==VK_SUCCESS;
+ if(!target.pending){target.state.attachmentPins.clear();}
+ return status;
+}
+PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
+ PresentFrame frame;
+ if(!T().routesReady.load(std::memory_order_acquire))return frame;
+ std::shared_lock<std::shared_mutex> registry(T().registryMutex);
+ tintObserve([&](auto& state){
+  const auto found=state.queues.find(queue);if(found==state.queues.end())return;
+  const auto device=found->second.first;
+  const auto family=found->second.second;
+  auto& dev=state.devices.at(device);
+  if(!dev.upload.queued||dev.upload.usedFamily!=family||(T().hotReload&&dev.catalogVersion!=T().registryVersion))return;
+  retirePresentCommands(device,dev);
+  if(!info||info->pNext||info->swapchainCount!=1||!info->pSwapchains||!info->pImageIndices||
+     info->waitSemaphoreCount!=1||!info->pWaitSemaphores||!dev.localPresentSemaphores.count(info->pWaitSemaphores[0])||
+     (dev.externalSemaphoreFd&&!gpuImportSemaphoreFdKHR.load()))return;
+  const auto swap=dev.targets.swapchains.find(info->pSwapchains[0]);
+  if(swap==dev.targets.swapchains.end()||info->pImageIndices[0]>=swap->second.images.size()||
+     swap->second.mode==VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR||swap->second.mode==VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)return;
+  frame.device=device;
+  frame.version=T().registryVersion;
+  frame.seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-dev.logicEpoch).count();
+  const auto render=std::atomic_load(&T().activeRenderMods);
+  const auto active=std::atomic_load(&T().activeSkins);
+  const auto shared=publicLogic(dev,presentPublicProgram(*render,*active));
+  const auto warn=[&](std::string why){
+   if(dev.presentWarnings.size()<32&&dev.presentWarnings.insert(why).second){
+    T().noteTextureEvent("vulkan-present-unsupported",std::move(why));
+   }
+  };
+  PresentImage* target=nullptr;
+  bool tried=false;
+  const auto surface=[&]()->PresentImage*{
+   if(!tried){target=presentImage(device,dev,family,*info);tried=true;}
+   return target;
+  };
+  struct PendingPre {
+   std::vector<std::unique_ptr<migoto::DrawUndo>> undos;
+   std::vector<AttachmentOperations> batches;
+   ~PendingPre(){while(!undos.empty()){undos.pop_back();}}
+  } pending;
+  const auto plan=[&](migoto::Engine& engine,const std::map<std::string,IniGeometryAsset>* packed=nullptr){
+   if(frame.ran(engine))return;
+   engine.setFrameTime(frame.seconds);
+   frame.handled.push_back(&engine);
+   if(!engine.hasPresentPre())return;
+   migoto::DrawInfo input;
+   input.live=true;
+   input.attachmentClears=true;
+   input.attachmentAt=[](const std::string&){return migoto::Ref{migoto::Ref::Null,0,{}};};
+   input.backBufferAt=[&]{
+    const auto* image=surface();
+    const auto view=image?dev.targets.target(image->state.targets,0):std::nullopt;
+    return view?migoto::Ref::attached({gpuHandle(view->view),view->viewGeneration}):migoto::Ref{};
+   };
+   input.renderTargetSize=[]()->std::optional<std::array<uint32_t,2>>{return {};};
+   input.describeAttachment=[&](migoto::AttachmentRef ref)->std::optional<migoto::ImageDimensions>{
+    if(const auto* image=dev.targets.describe(attachmentView(ref),ref.generation)){
+     return migoto::ImageDimensions{image->size.width,image->size.height,image->layers,image->mips};
+    }
+    return {};
+   };
+   input.allocateAttachment=[&](uint64_t scope,const std::string& name,migoto::AttachmentRef ref){
+    if(const auto* image=surface())return requestTemporaryImage(dev,image->state,scope,name,ref);
+    return migoto::AttachmentAllocation{{},"交换链渲染资源尚未就绪"};
+   };
+   input.checkAttachmentCopy=[&](const migoto::Ref& ref){
+    if(const auto* image=surface())return checkAttachmentCopy(dev,image->state,ref);
+    return "交换链渲染资源尚未就绪";
+   };
+   const TintCmd outsidePass;
+   describeDrawBuffers(input,dev,outsidePass,{},engine,packed);
+   if(input.allocateBuffer){input.allocateBuffer=[&](uint64_t scope,const std::string& name,const migoto::Ref& ref){
+    if(const auto* image=surface())return requestTemporaryBuffer(dev,image->state,scope,name,ref);
+    return migoto::ResourceAllocation{{},"交换链渲染资源尚未就绪"};
+   };}
+   auto undo=std::make_unique<migoto::DrawUndo>();
+   const auto planned=engine.planPresentPre(input,*undo);
+   if(planned.unsupported){warn(planned.unsupportedCommands.empty()?"[Present] 命令缺少 Vulkan 资源":planned.unsupportedCommands.front());return;}
+   if(!planned.draws.empty()){warn(planned.draws.front().where+" "+planned.draws.front().line+"：Present 需要独立的 Vulkan 绘制或计算管线");return;}
+   if(planned.skip||!planned.customShaders.empty()){warn("[Present] 没有调用方绘制或可用的 CustomShader 管线");return;}
+   std::array<bool,9> activeOutputs{};
+   for(const auto& op:planned.outputs){activeOutputs.at(op.slot)=op.source.kind!=migoto::Ref::Null;}
+   if(std::any_of(activeOutputs.begin(),activeOutputs.end(),[](bool bound){return bound;})){
+    warn("[Present] 必须恢复临时改绑的输出槽位");return;
+   }
+   // With no issued draws, clear and copy already carry the resolved views. The INI's scoped output bindings
+   // are virtual here; the owned one-attachment pass stays available to clear bb, even without TRANSFER_DST.
+   if(!planned.clears.empty()||!planned.copies.empty()){
+    const auto* image=surface();
+    if(!image){warn("[Present] 无法准备交换链颜色附件");return;}
+    AttachmentOperations batch;
+    if(auto error=prepareAttachmentOperations(dev,image->state,planned.clears,planned.copies,0,0,batch,{},false);!error.empty()){
+     warn(std::move(error));return;
+    }
+    pending.batches.push_back(std::move(batch));
+   }
+   pending.undos.push_back(std::move(undo));
+  };
+  if(shared){plan(*shared);}
+  for(const auto profile:*render){
+   const auto& program=texturePrograms[profile];
+   for(bool original:{true,false}){
+    const auto running=dev.textureLogic.find({textureKey(profile),original});
+    if(running==dev.textureLogic.end())continue;
+    if(original&&program.original){syncTextureLogic(dev,running->second,program,profile,true);}
+    plan(running->second.engine,original&&program.original?&program.original->buffers:nullptr);
+   }
+  }
+  for(const auto profile:*active){
+   const auto& skin=sharedSkins[profile];
+   const auto running=dev.logic.find(skin.logic.get());
+   if(running!=dev.logic.end()){syncSkinLogic(running->second,skin,profile);plan(running->second.driver.core());}
+  }
+  if(!pending.batches.empty()){
+   const auto status=submitPresent(queue,device,*info,*target,pending.batches);
+   if(status!=VK_SUCCESS){
+    if(status==VK_ERROR_DEVICE_LOST){frame.error=status;}
+    else if(status!=VK_NOT_READY){warn("[Present] Vulkan 提交失败 "+std::to_string(status));}
+    return;
+   }
+   frame.submitted=target->fence;
+  }
+  for(auto& undo:pending.undos){undo->commit();}
+ });
+ return frame;
 }
 std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,
         TintDevice& device,const TintCmd& bind,unsigned profile,const std::array<TintSet*,8>& sets,TextureTargets& targets,
