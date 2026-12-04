@@ -78,8 +78,10 @@ jobs:
                   if len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]:
                       raise SystemExit(f"Invalid default GIMI asset: {name}")
               registry = json.loads(apk.read(root + "texture.json"))
-              if {entry["stage"] for entry in registry["gpuShaders"]} != {"vs", "ps"}:
-                  raise SystemExit("Default GIMI shaders missing")
+              required = {"vs", "ps", "cs"}
+              stages = {entry["stage"] for entry in registry["gpuShaders"]}
+              if missing := required - stages:
+                  raise SystemExit(f"Default GIMI shader stages missing: {', '.join(sorted(missing))}")
           PY
       - uses: actions/upload-artifact@v7
         with:
