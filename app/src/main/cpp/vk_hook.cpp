@@ -566,7 +566,7 @@ struct TextureUpload {
  std::map<VkImageView,ResidentImage*> residentViews;
  std::map<ImageKey,Timing> textureTiming;
  VkCommandPool pool{};VkBuffer staging{};VkDeviceMemory stagingMemory{};VkFence fence{};
- std::shared_ptr<const void> attachmentTransition{};
+ std::shared_ptr<const void> initializingResource{};
  uint64_t imageBytes=0;
  uint64_t version=0,clock=0,readVersion=0,nextAttempt=0,meshDemand=0;
  UploadPixels decoded;
@@ -575,7 +575,16 @@ struct TextureUpload {
  std::future<UploadPixels> reading;
 };
 struct SkinBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size=0,allocation=0;uint64_t generation=0;};
-using TemporaryBufferKey=std::tuple<uint64_t,std::string,VkDeviceSize,VkBufferUsageFlags>;
+struct TemporaryBufferKey {
+ uint64_t scope;
+ std::string name;
+ VkDeviceSize size;
+ VkBufferUsageFlags usage;
+ uint32_t stride=0;
+ bool initialize=false;
+ auto key()const{return std::tie(scope,name,size,usage,stride,initialize);}
+ bool operator<(const TemporaryBufferKey& other)const{return key()<other.key();}
+};
 struct TemporaryBuffer {
  SkinBuffer gpu;
  migoto::Ref reference;
@@ -1199,10 +1208,10 @@ void releaseUploadStaging(VkDevice d,TextureUpload& u){
  if(u.staging)upDestroyBuffer.load()(d,u.staging,nullptr);
  if(u.stagingMemory)upFreeMemory.load()(d,u.stagingMemory,nullptr);
  u.fence={};u.pool={};u.staging={};u.stagingMemory={};
- u.attachmentTransition.reset();
+ u.initializingResource.reset();
 }
 template<class Record>
-bool submitImageUpload(VkDevice device,VkQueue queue,uint32_t family,TextureUpload& upload,Record record){
+bool submitUploadCommands(VkDevice device,VkQueue queue,uint32_t family,TextureUpload& upload,Record record){
  const VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,family};
  if(upCreateCommandPool.load()(device,&pc,nullptr,&upload.pool)!=VK_SUCCESS){upload.pool={};return false;}
  const VkCommandBufferAllocateInfo ac{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,upload.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
@@ -1470,7 +1479,7 @@ bool stageSkinImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& u,c
  std::vector<VkImageMemoryBarrier> barriers(regions.size());
  for(size_t i=0;i<barriers.size();i++)barriers[i]={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,
   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,u.images[i].image,{VK_IMAGE_ASPECT_COLOR_BIT,0,lookup[i].first->mips,0,1}};
- if(!submitImageUpload(d,queue,family,u,[&](VkCommandBuffer cmd){
+ if(!submitUploadCommands(d,queue,family,u,[&](VkCommandBuffer cmd){
   auto barrier=upCmdPipelineBarrier.load();
   barrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,uint32_t(barriers.size()),barriers.data());
   for(size_t i=0;i<barriers.size();i++){
@@ -1656,11 +1665,27 @@ void collectTemporaryBuffers(VkDevice device,TintDevice& dev,const CommandPins& 
   it=dev.temporaryBuffers.erase(it);
  }
 }
-void serviceTemporaryBuffers(VkDevice device,TintDevice& dev,const CommandPins& pins){
+void recordBufferFill(VkCommandBuffer command,VkBuffer buffer,VkDeviceSize offset,VkDeviceSize size,uint32_t pattern){
+ constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
+ constexpr auto memory=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+ const auto barrier=upCmdPipelineBarrier.load();
+ VkBufferMemoryBarrier fill{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,memory,VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,buffer,offset,size};
+ barrier(command,all,transfer,0,0,nullptr,1,&fill,0,nullptr);
+ gpuCmdFillBuffer.load()(command,buffer,offset,size,pattern);
+ fill.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;fill.dstAccessMask=memory;
+ barrier(command,transfer,all,0,0,nullptr,1,&fill,0,nullptr);
+}
+void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintDevice& dev,const CommandPins& pins){
  if(dev.temporaryBufferRequests.empty())return;
- auto request=dev.temporaryBufferRequests.extract(dev.temporaryBufferRequests.begin());
+ auto next=dev.temporaryBufferRequests.begin();
+ if(dev.upload.fence){
+  next=std::find_if(next,dev.temporaryBufferRequests.end(),[](const auto& key){return !key.initialize;});
+  if(next==dev.temporaryBufferRequests.end())return;
+ }
+ auto request=dev.temporaryBufferRequests.extract(next);
  auto& entry=dev.temporaryBuffers.at(request.value());
- const auto& [scope,name,size,usage]=request.value();
+ const auto& [scope,name,size,usage,stride,initialize]=request.value();
  if(dev.upload.clock-entry.lastUse>120)return;
  entry.retryAt=dev.upload.clock+8;
  const auto available=[&]{
@@ -1676,10 +1701,18 @@ void serviceTemporaryBuffers(VkDevice device,TintDevice& dev,const CommandPins& 
  if(available()<bytes)return;
  auto lease=std::make_shared<const char>(0);
  if(!makeSkinBuffer(device,dev.upload,entry.gpu,size,usage,nullptr,available(),&entry.required))return;
+ if(initialize){
+  if(!submitUploadCommands(device,queue,family,dev.upload,[&](VkCommandBuffer command){
+   recordBufferFill(command,entry.gpu.buffer,0,entry.gpu.size,0);
+  })){
+   releaseUploadStaging(device,dev.upload);releaseSkinBuffer(device,entry.gpu);return;
+  }
+  dev.upload.initializingResource=lease;
+ }
  entry.usage=usage;
  entry.reference.kind=migoto::Ref::Buffer;
  entry.reference.hashKnown=false;
- entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size};
+ entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size,stride};
  entry.reference.bufferLease=std::move(lease);
  dev.temporaryBuffersByHandle.emplace(entry.gpu.buffer,&entry);
  T().noteTextureEvent("vulkan-ini-temporary-buffer",name+" bytes="+std::to_string(size));
@@ -1856,7 +1889,7 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
  }
  // Defined layout from the first submission, with undefined contents until a write. The same graphics queue
  // subsequently executes every command plan that can use this view.
- if(!submitImageUpload(device,queue,family,dev.upload,[&](VkCommandBuffer command){
+ if(!submitUploadCommands(device,queue,family,dev.upload,[&](VkCommandBuffer command){
   const VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,
    VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,
    VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image.image,spec.range};
@@ -1864,7 +1897,7 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
  })){
   releaseUploadStaging(device,dev.upload);destroyGpuImage(device,image);return;
  }
- dev.upload.attachmentTransition=lease;
+ dev.upload.initializingResource=lease;
  image.bytes=req.size;image.format=ci.format;image.mips=ci.mipLevels;
  dev.targets.image(image.image,ci);
  dev.targets.view(image.view,view);
@@ -2463,8 +2496,8 @@ void serviceUploads(VkQueue queue){
    if(maintenance||staging){collectGpuResources(d,it->second,pins);}
    if(maintenance){collectTemporaryImages(d,dev,false);collectTemporaryBuffers(d,dev,pins,false);collectResumedPasses(d,dev);}
    serviceResumedPasses(d,dev);
+   serviceTemporaryBuffers(d,queue,family,dev,pins);
    serviceTemporaryImages(d,queue,family,dev,pins);
-   serviceTemporaryBuffers(d,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
    const auto interested=selectedProfiles(seen,*std::atomic_load(&T().activeSkins));
@@ -4624,17 +4657,14 @@ std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const m
  return {};
 }
 migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
-                                                   const std::string& name,const migoto::Ref& source){
+                                                   const std::string& name,uint64_t size,VkBufferUsageFlags usage,
+                                                   uint32_t stride,bool initialize){
  if(!device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)){
-  return {{},"copy_desc 需要在已跟踪的非受保护 Vulkan 图形队列中执行"};
+  return {{},"临时 Buffer 需要已跟踪的非受保护 Vulkan 图形队列"};
  }
- const auto sourceUsage=iniBufferView(device,source);
- if(!sourceUsage)return {{},"copy_desc 的 Vulkan Buffer 源范围已失效"};
- constexpr auto bindUses=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
-                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
- const auto usage=(*sourceUsage&bindUses)|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
- if(source.buffer.size>gpuBudget)return {{},"Vulkan Buffer 源范围超过设备预算"};
- TemporaryBufferKey key{scope,name,source.buffer.size,usage};
+ if(!size||size>gpuBudget)return {{},"Vulkan Buffer 字节数超过设备预算"};
+ usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ TemporaryBufferKey key{scope,name,size,usage,stride,initialize};
  auto found=device.temporaryBuffers.find(key);
  if(found==device.temporaryBuffers.end()){
   if(device.temporaryBufferRequests.size()>=32)return {{},"等待排队创建 Vulkan 临时 Buffer"};
@@ -4647,6 +4677,20 @@ migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintC
   device.temporaryBufferRequests.insert(std::move(key));
  }
  return {{},"Vulkan 临时 Buffer 尚未就绪"};
+}
+migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
+                                                   const std::string& name,const migoto::Ref& source){
+ const auto sourceUsage=iniBufferView(device,source);
+ if(!sourceUsage)return {{},"copy_desc 的 Vulkan Buffer 源范围已失效"};
+ constexpr auto bindUses=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
+                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+ return requestTemporaryBuffer(device,command,scope,name,source.buffer.size,*sourceUsage&bindUses,source.buffer.stride,false);
+}
+migoto::ResourceAllocation requestDeclaredBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
+                                                  const std::string& name,const migoto::BufferDeclaration& declaration){
+ if(!gpuCmdFillBuffer.load()||!upCmdPipelineBarrier.load())return {{},"设备缺少初始化声明式 Buffer 的 Vulkan 命令"};
+ return requestTemporaryBuffer(device,command,scope,name,declaration.size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               declaration.stride,true);
 }
 const char* checkBufferCopy(const TintDevice& device,uintptr_t id,const migoto::Ref& source){
  const auto usage=source.kind==migoto::Ref::Game?T().bufferUsage(capturedBuffer(source.buffer),true):iniBufferView(device,source);
@@ -4678,6 +4722,14 @@ struct RecordedBufferCopy {
   barrier(command,transfer,all,0,0,nullptr,1,&written,0,nullptr);
  }
 };
+struct RecordedBufferClear {
+ VkBuffer buffer{};
+ VkDeviceSize offset=0,size=0;
+ uint32_t pattern=0;
+ AttachmentTransferScope scope;
+ std::shared_ptr<const void> lease;
+ void record(VkCommandBuffer command)const{recordBufferFill(command,buffer,offset,size,pattern);}
+};
 struct RecordedTemporaryClear {
  VkImage image{};
  VkImageSubresourceRange range{};
@@ -4703,7 +4755,7 @@ struct RecordedTemporaryClear {
 };
 struct TimedAttachmentOperation {
  size_t beforeDraw,order;
- std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedBufferCopy,RecordedTemporaryClear,RecordedOutputBinding> action;
+ std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedBufferCopy,RecordedBufferClear,RecordedTemporaryClear,RecordedOutputBinding> action;
 };
 struct AttachmentOperations {
  std::vector<TimedAttachmentOperation> before,after;
@@ -4913,6 +4965,18 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
  const auto planClear=[&](const migoto::AttachmentClear& op,auto& phase,size_t draw)->std::string{
   if(!device.unprotectedPools.count(bind.pool)||bind.conditionalRendering||(!bind.isolatedPass&&unknownConditionalRendering(device))){
    return "命令池或条件渲染状态不支持安全清理";
+  }
+  if(op.buffer.buffer){
+   const auto& ref=op.buffer.buffer;
+   const auto usage=iniBufferView(device,op.buffer);
+   if(op.buffer.kind!=migoto::Ref::Buffer||!ref.stride||ref.offset%4||!ref.size||ref.size%4||
+      !usage||!(*usage&VK_BUFFER_USAGE_TRANSFER_DST_BIT)||!graphicsRecordingQueue(device,bind)||!gpuCmdFillBuffer.load()){
+    return "clear 需要有效的受管理 Buffer 和可传输的 4 字节对齐范围";
+   }
+   if(const char* error=prepareTransfer())return error;
+   phase.push_back({draw,op.order,RecordedBufferClear{bufferHandle(ref),ref.offset,ref.size,op.bufferPattern,
+                                                     scope(),op.buffer.bufferLease}});
+   return {};
   }
   auto slot=op.colorSlot;
   if(op.view){
@@ -5336,6 +5400,9 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    if(ref.kind==migoto::Ref::Buffer){
     const auto usage=iniBufferView(device,ref);
     if(!usage||!(*usage&needed)||ref.buffer.offset)return false;
+    if(ref.buffer.stride&&row.resource.structureStride&&ref.buffer.stride!=row.resource.structureStride){
+     reason="Compute StructuredBuffer 的 stride 与 SPIR-V ArrayStride 不符";return false;
+    }
     buffer=bufferHandle(ref.buffer);range=ref.buffer.size;
    }else if(!write&&ref.kind==migoto::Ref::Mod){
     const auto asset=data.buffers.find(ref.resource);
@@ -5408,6 +5475,9 @@ void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd
  draw.validBuffer=[&device](const migoto::Ref& ref){return bool(iniBufferView(device,ref));};
  draw.allocateBuffer=[&device,&bind](uint64_t scope,const std::string& name,const migoto::Ref& source){
   return requestTemporaryBuffer(device,bind,scope,name,source);
+ };
+ draw.declaredBuffer=[&device,&bind](uint64_t scope,const std::string& name,const migoto::BufferDeclaration& spec){
+  return requestDeclaredBuffer(device,bind,scope,name,spec);
  };
  draw.checkBufferCopy=[&device,command](const migoto::Ref& source){
   return checkBufferCopy(device,gpuHandle(command),source);
@@ -5619,6 +5689,10 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    describeDrawBuffers(input,dev,outsidePass,{},engine,packed);
    if(input.allocateBuffer){input.allocateBuffer=[&](uint64_t scope,const std::string& name,const migoto::Ref& ref){
     if(const auto* image=surface())return requestTemporaryBuffer(dev,image->state,scope,name,ref);
+    return migoto::ResourceAllocation{{},"交换链渲染资源尚未就绪"};
+   };}
+   if(input.declaredBuffer){input.declaredBuffer=[&](uint64_t scope,const std::string& name,const migoto::BufferDeclaration& spec){
+    if(const auto* image=surface())return requestDeclaredBuffer(dev,image->state,scope,name,spec);
     return migoto::ResourceAllocation{{},"交换链渲染资源尚未就绪"};
    };}
    auto undo=std::make_unique<migoto::DrawUndo>();
@@ -6242,6 +6316,9 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
        const auto needed=type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
        if(!usage||!(*usage&needed)||ref.buffer.offset||ref.buffer.size<std::max(4u,row.resource.bytes)||
           ref.buffer.size>(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?16384u:1u<<27))return false;
+       if(ref.buffer.stride&&row.resource.structureStride&&ref.buffer.stride!=row.resource.structureStride){
+        reason="CustomShader StructuredBuffer 的 stride 与 SPIR-V ArrayStride 不符";return false;
+       }
        buffer=bufferHandle(ref.buffer);range=ref.buffer.size;bind.pinBuffer(buffer);
        continue;
       }

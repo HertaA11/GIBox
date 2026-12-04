@@ -22,6 +22,7 @@ struct Resource {
  VkDescriptorType type;
  unsigned count,bytes,dimension,depth,arrayed,multisampled,format;
  bool readOnly=false;
+ unsigned structureStride=0;
  bool compatible(const Resource& base)const{
   return type==base.type&&count==base.count&&bytes<=base.bytes&&
          (type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||readOnly||!base.readOnly)&&
@@ -106,6 +107,13 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
                     bool((row.decoration_flags|row.block.decoration_flags)&readOnly)||
                     (row.block.member_count&&std::all_of(row.block.members,row.block.members+row.block.member_count,
                      [=](const auto& member){return bool(member.decoration_flags&readOnly);} ))};
+   if(type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&row.block.member_count==1){
+    const auto& member=row.block.members[0];
+    if(!member.offset&&member.type_description){
+     const auto& array=member.type_description->traits.array;
+     if(array.dims_count==1&&array.dims[0]==SPV_REFLECT_ARRAY_DIM_RUNTIME){binding.structureStride=array.stride;}
+    }
+   }
    require(result.resources.emplace(Interface::Slot{set.set,row.binding},binding).second,
            "Shader 描述符重复，请显式指定 Vulkan set 和 binding");
   }

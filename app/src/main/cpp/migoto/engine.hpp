@@ -18,6 +18,7 @@
 #include <atomic>
 #include <array>
 #include <cfloat>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <set>
 
@@ -44,9 +46,10 @@ struct AttachmentRef {
 struct ImageDimensions {uint32_t width,height,layers,mips;};
 struct BufferRef {
  uint64_t handle=0,generation=0,offset=0,size=0;
+ uint32_t stride=0; // Only set for managed raw or structured Buffer storage.
  explicit operator bool()const{return handle&&generation;}
  bool operator==(const BufferRef& other)const{
-  return std::tie(handle,generation,offset,size)==std::tie(other.handle,other.generation,other.offset,other.size);
+  return std::tie(handle,generation,offset,size,stride)==std::tie(other.handle,other.generation,other.offset,other.size,other.stride);
  }
 };
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
@@ -66,7 +69,45 @@ struct Ref {
 struct ResourceAllocation {Ref ref;const char* error=nullptr;};
 using AttachmentAllocation=ResourceAllocation;
 
-struct ResourceDef {std::string name,shortName,ns,path;std::map<std::string,std::string> values;};   // values: lowercase key -> first value
+struct BufferDeclaration {
+ uint64_t size=0;
+ uint32_t stride=0;
+ const char* error=nullptr;
+};
+struct ResourceDef {
+ std::string name,shortName,ns,path;
+ std::map<std::string,std::string> values;
+ std::optional<BufferDeclaration> buffer{};
+};
+inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& definition){
+ const auto& fields=definition.values;
+ const auto type=fields.find("type");
+ if(type==fields.end()||fields.count("filename")||fields.count("data"))return {};
+ const auto kind=lower(trim(type->second));
+ if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
+ for(const auto& field:fields){
+  const auto& name=field.first;
+  if(name!="type"&&name!="stride"&&name!="array"&&name!="byte_width"){
+   return BufferDeclaration{0,0,"声明式 Vulkan Buffer 含有尚未支持的资源属性"};
+  }
+ }
+ const auto number=[&](const char* key,uint32_t fallback){
+  const auto it=fields.find(key);
+  if(it==fields.end())return fallback;
+  const auto value=trim(it->second);
+  uint32_t out=0;
+  const auto end=value.data()+value.size();
+  const auto result=std::from_chars(value.data(),end,out);
+  return result.ec==std::errc{}&&result.ptr==end?out:0;
+ };
+ const auto stride=number("stride",kind=="rawbuffer"?4:0);
+ const auto length=number("array",0);
+ const uint64_t size=fields.count("byte_width")?number("byte_width",0):uint64_t(stride)*length;
+ if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind=="rawbuffer"&&stride!=4)||!size||size%stride){
+  return BufferDeclaration{0,0,"声明式 Vulkan Buffer 的 stride、array 或 byte_width 无效"};
+ }
+ return BufferDeclaration{size,stride};
+}
 using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
 using CpuBuffers=std::map<std::string,CpuBuffer>;
 inline float storedFloat(const std::vector<uint8_t>& bytes,uint64_t offset){
@@ -93,6 +134,7 @@ struct DrawInfo {
  std::function<Ref(const std::string&)> bufferAt{};
  std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
  std::function<ResourceAllocation(uint64_t,const std::string&,const Ref&)> allocateBuffer{};
+ std::function<ResourceAllocation(uint64_t,const std::string&,const BufferDeclaration&)> declaredBuffer{};
  std::function<const char*(const Ref&)> checkBufferCopy{};
  std::function<bool(const Ref&)> validBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
@@ -128,6 +170,8 @@ struct AttachmentClear {
  bool depthOnly=false,stencilOnly=false,afterCaller=false;
  size_t beforeDraw=0,order=0;
  std::string where;
+ Ref buffer{};
+ uint32_t bufferPattern=0;
 };
 struct ResourceCopy {
  Ref source,destination;
@@ -208,12 +252,13 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
  std::map<unsigned,Ref> outputs;
- std::map<std::pair<uint64_t,uint64_t>,Ref> copiedBufferSources;
+ using BufferContents=std::variant<Ref,uint32_t>;
+ std::map<std::pair<uint64_t,uint64_t>,BufferContents> bufferWrites;
  std::vector<std::string> shaderStack;
- const Ref& bufferCopySource(const Ref& ref)const{
+ BufferContents bufferContents(const Ref& ref)const{
   if(ref.kind==Ref::Buffer){
-   const auto source=copiedBufferSources.find({ref.buffer.handle,ref.buffer.generation});
-   if(source!=copiedBufferSources.end())return source->second;
+   const auto source=bufferWrites.find({ref.buffer.handle,ref.buffer.generation});
+   if(source!=bufferWrites.end())return source->second;
   }
   return ref;
  }
@@ -651,11 +696,21 @@ inline Ref resolveResource(RunState& s,const std::string& source){
   if(s.draw&&s.draw->bufferAt)return s.draw->bufferAt(slot);
   return {};
  }
- const auto& refs=s.e.resourceBindings(source);
+ auto& refs=s.e.resourceBindings(source);
  const auto bound=refs.find(source);
  if(bound!=refs.end())return bound->second;
  if(&refs!=&s.e.customResources&&s.e.publicScope->resources.at(source).values.empty())return Ref{Ref::Null,0,{}};
  if(s.e.preparedCopies.count(source)||s.e.materialResources.count(source))return Ref{Ref::Null,0,{}};
+ const auto* definition=s.e.resourceDefinition(source);
+ if(definition&&definition->buffer&&s.draw&&s.draw->declaredBuffer){
+  const auto& buffer=*definition->buffer;
+  if(buffer.error){resourceUnsupported(s,source,buffer.error);return {};}
+  auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
+  auto allocation=s.draw->declaredBuffer(scope.runtimeResourceScope(),source,buffer);
+  if(allocation.error){resourceUnsupported(s,source,allocation.error);return {};}
+  if(s.undo){s.undo->remember(refs,source);}
+  return refs.emplace(source,std::move(allocation.ref)).first->second;
+ }
  return Ref::mod(source);
 }
 inline bool emptyResource(const Engine& engine,const Ref& ref){
@@ -676,10 +731,19 @@ struct Store:Command {
   // XXMI's offset counts float-sized values across the Buffer, including structured Buffers.
   const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
   std::optional<float> value;
-  const auto& source=s.bufferCopySource(ref);
   if(ref.buffer&&(offset>ref.buffer.size||sizeof(float)>ref.buffer.size-offset)){value=0.f;}
-  if(!value&&source.kind==Ref::Mod){value=s.e.readPackedBuffer(source.resource,offset);}
-  if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(source,offset);}
+  if(!value){
+   const auto contents=s.bufferContents(ref);
+   if(const auto* bits=std::get_if<uint32_t>(&contents)){
+    float decoded=0;
+    std::memcpy(&decoded,bits,sizeof decoded);
+    value=decoded;
+   }else{
+    const auto& source=std::get<Ref>(contents);
+    if(source.kind==Ref::Mod){value=s.e.readPackedBuffer(source.resource,offset);}
+    if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(source,offset);}
+   }
+  }
   if(!value){
    const auto reason=line+"：源 Buffer 缺少当前内容的 CPU 快照，不能同步读取";
    if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+reason);}
@@ -695,15 +759,21 @@ struct ClearAttachment:Command {
  Kind kind()const override{return Kind::Clear;}
  AttachmentClear request;
  std::string target;
+ bool depthStencil=false;
  void run(RunState& s)override{
   const auto& slot=target=="this"?s.thisSlot:target;
   const auto ref=resolveResource(s,slot);
   if(backBufferSlot(slot)&&ref.kind!=Ref::Attachment){unsupported(s,"当前 Vulkan 绘制未确认对应的交换链图像");return;}
   if(emptyResource(s.e,ref))return;
   if(!resourceVisible(s,ref,request.where+" "+line))return;
-  const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment);
+  const bool buffer=ref.kind==Ref::Buffer&&ref.buffer.stride&&!depthStencil;
+  const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment||buffer);
   if(supported&&s.result->clears.size()<128){
    auto op=request;
+   if(buffer){
+    op.buffer=ref;
+    s.bufferWrites.insert_or_assign({ref.buffer.handle,ref.buffer.generation},op.bufferPattern);
+   }
    if(ref.kind==Ref::Attachment){op.view=ref.attachment;op.imageLease=ref.attachmentLease;}
    if(outputSlot(slot)){
     const auto index=outputIndex(slot);
@@ -716,7 +786,7 @@ struct ClearAttachment:Command {
    s.result->clears.push_back(std::move(op));
    return;
   }
-  unsupported(s,supported?"单次绘制的清理次数超出上限":"需要可写的当前 Vulkan 颜色或深度附件");
+  unsupported(s,supported?"单次绘制的清理次数超出上限":"需要可写的 Vulkan 附件或受管理的 RawBuffer / StructuredBuffer");
  }
  void unsupported(RunState& s,const char* why)const{
   const auto message=request.where+"："+why;
@@ -765,8 +835,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(found.error){resourceUnsupported(s,where,found.error);return;}
    if(found.ref.buffer){
     const auto* definition=s.e.resourceDefinition(to);
-    if(!definition||!definition->values.empty()||!s.draw->allocateBuffer){
-     resourceUnsupported(s,where,"Buffer 操作需要由后端分配且未指定描述覆盖的资源段");return;
+    const auto* declared=definition&&definition->buffer?&*definition->buffer:nullptr;
+    if(!definition||(!definition->values.empty()&&!declared)||!s.draw->allocateBuffer){
+     resourceUnsupported(s,where,"Buffer 操作需要可由后端创建的资源定义");return;
+    }
+    if(declared&&(declared->error||!s.draw->declaredBuffer||declared->size!=found.ref.buffer.size)){
+     resourceUnsupported(s,where,declared->error?declared->error:"声明式 Buffer 需要匹配的复制源字节数");return;
     }
     if(!description){
      if(!s.result||!s.draw->checkBufferCopy||s.result->copies.size()>=128){
@@ -775,14 +849,14 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
     }
     auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
-    auto allocation=s.draw->allocateBuffer(scope.runtimeResourceScope(),to,found.ref);
+    auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),to,*declared):
+                             s.draw->allocateBuffer(scope.runtimeResourceScope(),to,found.ref);
     if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
      const auto& target=allocation.ref.buffer;
      // Keep the source at this copy, even if an INI command later overwrites its temporary Buffer.
-     auto source=s.bufferCopySource(found.ref);
-     s.copiedBufferSources.insert_or_assign({target.handle,target.generation},std::move(source));
+     s.bufferWrites.insert_or_assign({target.handle,target.generation},s.bufferContents(found.ref));
      s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
                                  s.result->nextAttachmentOrder(),where});
     }
@@ -856,7 +930,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
   if(type=="dispatch"){
    for(const auto& [slot,ref]:d.bindings){
-    if(startsWith(slot,"cs-u")&&ref.buffer){s.copiedBufferSources.erase({ref.buffer.handle,ref.buffer.generation});}
+    if(startsWith(slot,"cs-u")&&ref.buffer){s.bufferWrites.erase({ref.buffer.handle,ref.buffer.generation});}
    }
   }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
@@ -1152,6 +1226,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   }
   op.depthOnly=depth&&!stencil;op.stencilOnly=stencil&&!depth;
   op.stencil=uint8_t(integers[op.stencilOnly?0:1]);
+  op.bufferPattern=integers[0];command->depthStencil=depth||stencil;
   for(size_t i=std::max(size_t(1),count);i<op.value.size();++i){op.value[i]=op.value[i-1];}
   hasRuntimeResources=true;
   add(command,explicitList,&ls.pre,ls.pre,ls.post);
@@ -1296,7 +1371,8 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
    r.shortName=s.ns.empty()?s.name:std::string(p)+s.name.substr(std::string(p).size()+s.ns.size()+2);
    for(auto& l:s.lines)if(l.hasEquals&&!r.values.count(lower(l.key)))r.values[lower(l.key)]=l.val;
-   resources[kv.first]=r;}
+   if(vulkanShaders){r.buffer=bufferDeclaration(r);hasRuntimeResources|=bool(r.buffer);}
+   resources[kv.first]=std::move(r);}
   else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
    const auto name=lower(s.name);
    if(name.find(".pattern.replace")!=name.npos&&regexNamespaces.insert(lower(s.ns)).second){
@@ -1467,7 +1543,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
-  s.copiedBufferSources=std::move(pre.copiedBufferSources);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
+  s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
   auto after=r.bindings;s.bindings=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);

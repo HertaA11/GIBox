@@ -604,6 +604,68 @@ post cs-u0 = null
  CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
 }
 
+static void declaredBuffers(){
+ const std::string ini=R"ini(
+[Constants]
+global $first = 0
+global $copied = 0
+global $post = 0
+[ResourceTextPosition]
+type = StructuredBuffer
+stride = 16
+array = 4096
+[ResourceSaved]
+type = RawBuffer
+byte_width = 65536
+[TextureOverrideFormat]
+hash = 12345678
+clear = ResourceTextPosition 0x3f800000 0x42c80000
+store = $first, ResourceTextPosition, 16383
+ResourceSaved = copy ResourceTextPosition
+clear = ResourceTextPosition 0x40000000
+store = $copied, ResourceSaved, 0
+post store = $post, ResourceTextPosition, 1
+[TextureOverrideBad]
+hash = 12345679
+clear = ResourceTextPosition depth
+)ini";
+ Engine engine;
+ engine.load({{"",ini}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0x12345678)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ unsigned allocations=0;
+ bool ready=false;
+ const auto lease=std::make_shared<char>(0);
+ draw.declaredBuffer=[&](uint64_t scope,const std::string& name,const BufferDeclaration& spec)->ResourceAllocation{
+  CHECK(scope&&spec.size==65536&&!spec.error);
+  const bool output=name=="resourcetextposition";
+  CHECK(spec.stride==(output?16u:4u));
+  ++allocations;
+  if(!ready)return {{},"等待初始化"};
+  Ref ref;ref.kind=Ref::Buffer;ref.hashKnown=false;ref.buffer={output?1u:2u,1,0,spec.size,spec.stride};ref.bufferLease=lease;
+  return {ref};
+ };
+ draw.allocateBuffer=[](uint64_t,const std::string&,const Ref&)->ResourceAllocation{
+  return {{},"声明式目标应保留自己的存储布局"};
+ };
+ draw.checkBufferCopy=[](const Ref&)->const char*{return nullptr;};
+ CHECK(engine.draw(draw).unsupported&&engine.customResources.empty());
+ ready=true;allocations=0;
+ const auto result=engine.draw(draw);
+ CHECK(!result.unsupported&&result.clears.size()==2&&result.copies.size()==1&&allocations==2);
+ if(result.clears.size()==2&&result.copies.size()==1){
+  CHECK(result.clears[0].bufferPattern==0x3f800000&&result.clears[0].buffer.buffer.handle==1);
+  CHECK(result.clears[0].order<result.copies[0].order&&result.copies[0].order<result.clears[1].order);
+  CHECK(result.copies[0].destination.buffer.stride==4);
+ }
+ CHECK(var(engine,"$first")==1&&var(engine,"$copied")==1&&var(engine,"$post")==2);
+ CHECK(engine.customResources.at("resourcetextposition").bufferLease==lease);
+ draw.bindings.at("ib")=Ref::game(0x12345679);
+ const auto bad=engine.draw(draw);
+ CHECK(bad.unsupported&&bad.clears.empty());
+}
+
 static void attachmentDescriptions(){
  Engine engine;
  engine.load({{"",R"ini(
@@ -1093,7 +1155,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

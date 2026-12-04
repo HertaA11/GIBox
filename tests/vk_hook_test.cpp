@@ -535,6 +535,7 @@ static void defaultLibraryPackTrial(){
   assert(formatText.resources.at({0,113}).type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
   assert(formatText.resources.at({0,114}).readOnly);
   assert(formatText.resources.at({0,256}).type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!formatText.resources.at({0,256}).readOnly);
+  assert(formatText.resources.at({0,256}).structureStride==16);
   assert(pack.manifest.at("gpuPublicAssets").type==ms::Json::Array);
   libraries[1].stamp="host-extension";
   libraries[1].files={
@@ -546,6 +547,9 @@ static void defaultLibraryPackTrial(){
   assert(program==publicIniProgram("fixture/default-public-libraries",libraries));
   TintDevice device;
   auto engine=publicLogic(device,program);
+  const auto* textPosition=engine->resourceDefinition("resource\\gimiv8\\textposition");
+  assert(textPosition&&textPosition->buffer&&textPosition->buffer->stride==16&&textPosition->buffer->size==65536&&
+         !textPosition->buffer->error);
   assert(engine->global("$health","global\\HealthBar")->value==-1.f);
   assert(engine->global("$extra","TestExtension")->value==2.f);
   assert(engine->readPackedBuffer("resource\\gimiv8\\topnotificationparams",0)==-0.25f);
