@@ -1605,6 +1605,30 @@ static void ordinaryTextureTrial(){
                             ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  assert((calls==std::vector<uintptr_t>{545,12,504})&&dev.shaders.pending.size()==2);
+ // Removing a color slot preserves the game's encoding at the other locations and needs a distinct pipeline.
+ recipe->samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ auto target=std::make_shared<customShader::RenderTarget>();
+ target->layout.formats=recipe->attachments;target->layout.formats.color[1]=VK_FORMAT_UNDEFINED;
+ target->pass=fake<VkRenderPass>(554);
+ migoto::ShaderRegexInputs alpha;alpha.params=snapshot;
+ auto patch=[&]{
+  return planShaderRegex(device,dev,bound,alpha,"fixture",[](unsigned,const std::string&)->std::optional<unsigned>{return {};},
+                         false,{},target);
+ };
+ const auto queued=dev.shaders.pending.size();
+ target->layout.formats.color[0]=VK_FORMAT_R8G8B8A8_SRGB;
+ assert(!patch().pipeline&&dev.shaders.pending.size()==queued);
+ target->layout.formats.color[0]=recipe->attachments.color[0];
+ target->layout.samples=VK_SAMPLE_COUNT_4_BIT;
+ assert(!patch().pipeline&&dev.shaders.pending.size()==queued);
+ target->layout.samples=VK_SAMPLE_COUNT_1_BIT;
+ assert(!patch().pipeline&&dev.shaders.pending.size()>queued);
+ const auto& request=dev.shaders.pending.back();
+ assert(request.target==target&&request.shaders.back()->regexEffect==customShader::regex::ScalarCutout);
+ auto& partial=dev.shaders.cached.at(request.key);
+ partial.done=true;partial.variant=combinedPlan.variant;partial.variant.handle=fake<VkPipeline>(555);
+ const auto planned=patch();
+ assert(planned.pipeline==partial.variant.handle&&planned.descriptor.replacement&&bound.gpuPipelines.count(planned.pipeline));
  std::cout<<"Vulkan CustomShader: PASS (background variant, ShaderRegex with nested state, all-pass fallback and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }

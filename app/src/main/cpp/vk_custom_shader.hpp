@@ -541,6 +541,18 @@ inline bool regexHdr(const std::vector<VkFormat>& color){
 inline bool regexGbuffer(const std::vector<VkFormat>& color){
  return color.size()==3&&(color[1]==VK_FORMAT_R8G8B8A8_SRGB||color[1]==VK_FORMAT_B8G8R8A8_SRGB);
 }
+// ShaderRegex edits the game's output at its original location and encoding. Unbound locations discard their writes.
+inline const char* regexTargetError(const Graphics& game,const RenderTargetLayout& target){
+ if(target.samples!=game.samples.rasterizationSamples)return "ShaderRegex 离屏采样数与原版不同";
+ bool retained=false;
+ for(size_t slot=0;slot<target.formats.color.size();++slot){
+  const auto format=target.formats.color[slot];
+  if(format==VK_FORMAT_UNDEFINED)continue;
+  if(slot>=game.attachments.color.size()||format!=game.attachments.color[slot])return "ShaderRegex 离屏颜色槽的格式或位置与原版不同";
+  retained=true;
+ }
+ return retained?nullptr:"ShaderRegex 离屏绘制缺少可核对的颜色输出";
+}
 inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
  if(variant.handle){api.destroyPipeline(device,variant.handle,nullptr);}
  if(variant.layout){api.destroyLayout(device,variant.layout,nullptr);}
@@ -890,7 +902,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   Stage patched;
   unsigned regexChannels=0;
   if(regexEffect){
-   require(!target,"ShaderRegex 尚未验证独立附件的输出语义");
+   if(target){if(const auto* why=regexTargetError(game,target->layout)){throw std::runtime_error(why);}}
    const auto& color=game.attachments.color;
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),

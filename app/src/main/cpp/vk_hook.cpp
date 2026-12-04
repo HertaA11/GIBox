@@ -4673,7 +4673,8 @@ const customShader::ShaderPtr& regexShader(unsigned effect){
 template<class Image>
 RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
                          const std::string& mod,Image image,bool flippedUv=false,
-                         const std::vector<customShader::ShaderPtr>& states={}){
+                         const std::vector<customShader::ShaderPtr>& states={},
+                         const std::shared_ptr<const customShader::RenderTarget>& target={}){
  using namespace customShader::regex;
  if(!input)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
@@ -4695,6 +4696,11 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    T().noteTextureEvent("vulkan-shader-regex",mod+(outlineEffect(effect)?" 描边：":" 材质效果：")+reason);
   }
  };
+ if(target&&recipe!=dev.shaders.originals.end()){
+  if(const auto* error=customShader::regexTargetError(*recipe->second,target->layout)){
+   note(Bloom,error);return {};
+  }
+ }
  const bool hsv=input.hsvEnabled();
  const bool hasMask=input.textures[0].kind==migoto::Ref::Mod;
  const bool hasOutline=input.textures[1].kind==migoto::Ref::Mod;
@@ -4713,7 +4719,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   std::string reason;
   auto combined=states;
   combined.push_back(regexShader(effect));
-  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader);
+  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader,target);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
   const auto channels=variant.regexChannels&activeChannels;
@@ -6663,7 +6669,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     return true;
    };
    auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input,
-                       const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{}){
+                       const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{},
+                       const std::shared_ptr<const customShader::RenderTarget>& target={}){
     if(!input||plan.pipeline)return true;
     const auto result=planShaderRegex(cmd->second.first,device,bind,input,T().renderMods.at(profile),
      [&](unsigned,const std::string& ref)->std::optional<unsigned>{
@@ -6671,7 +6678,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       if(asset==program.original->images.end())return {};
       const auto found=program.images.find(asset->second);
       return found==program.images.end()||found->second.empty()?std::nullopt:std::optional<unsigned>(found->second.front()[0]);
-     },false,states);
+     },false,states,target);
     if(result.pipeline){
      plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
      plan.bindings.push_back(result.descriptor);
@@ -6730,8 +6737,20 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(!replay){reason="绘制参数或几何范围未通过校验";reject(issued.where+" "+issued.line);return;}
     VkPipeline variant{};
     ShaderPipelines::Cached* shader=nullptr;
-    if(target&&issued.shaderRegex){reason="ShaderRegex 尚未验证独立附件的输出语义";reject(issued.where+" "+issued.line);return;}
-    if(target||!issued.shaderStack.empty()){
+    std::vector<customShader::ShaderPtr> regexStates;
+    if(issued.shaderRegex){
+     for(const auto& section:issued.shaderStack){
+      const auto& entry=program.original->customShaders.at(section);
+      if(entry->vertex||entry->fragment||(entry->disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT)))break;
+      regexStates.push_back(entry);
+     }
+    }
+    const bool independentRegex=target&&issued.shaderRegex;
+    if(independentRegex&&regexStates.size()!=issued.shaderStack.size()){
+     reason="离屏 CustomShader 已替换图形阶段，无法复用原版 ShaderRegex";
+     reject(issued.where+" "+issued.line);return;
+    }
+    if(!independentRegex&&(target||!issued.shaderStack.empty())){
      variant=customPipeline(device,bind.pipeline,*program.original,issued.shaderStack,reason,shader,target);
      if(!variant){reject(issued.where+" "+issued.line);return;}
     }
@@ -6749,15 +6768,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     }else{bindings=resolveBindings(issued.bindings,*replay,custom,reason);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
     if(issued.shaderRegex){
-     std::vector<customShader::ShaderPtr> states;
-     for(const auto& section:issued.shaderStack){
-      const auto& shader=program.original->customShaders.at(section);
-      if(shader->vertex||shader->fragment||
-         (shader->disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT)))break;
-      states.push_back(shader);
-     }
-     if(states.size()==issued.shaderStack.size()){
-      if(!applyRegex(*bindings,issued.shaderRegex,states)&&!execution.attachments.empty()){
+     if(regexStates.size()==issued.shaderStack.size()){
+      if(!applyRegex(*bindings,issued.shaderRegex,regexStates,target)&&!execution.attachments.empty()){
        reason="着色器效果尚未就绪";reject(issued.where+" "+issued.line);return;
       }
      }else{
@@ -7022,7 +7034,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
    return {};
   }
  }
- if(auto failure=prepareAttachmentOperations(device,bind,result.clears,result.copies,result.pre,result.total,attachments,result.outputs,result.original);!failure.empty()){
+ if(auto failure=prepareAttachmentOperations(device,bind,result.clears,result.copies,result.pre,result.total,attachments,result.outputs,result.original,true);!failure.empty()){
   report(std::array<std::string,1>{std::move(failure)});
   return {};
  }
@@ -7194,12 +7206,13 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
     pendingLogic->save(profile.logic->mainNs);
    };
-   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,bool flipped,const std::vector<customShader::ShaderPtr>& states={}){
+   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
+                      const std::shared_ptr<const customShader::RenderTarget>& target={}){
     return planShaderRegex(i->second.first,d,state,inputs,T().skinMods[shared.profile],
      [&](unsigned slot,const std::string& ref)->std::optional<unsigned>{
       const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(flipped?":flip":""));
       return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
-     },flipped,states);
+     },flipped,states,target);
    };
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,
@@ -7308,15 +7321,16 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        if(changesGraphicsPipeline(*shader)){states.push_back(shader);}
       }
      }
+     const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(rowIndex);
      if(rowIndex<selection.effects.size()&&selection.effects[rowIndex]){
-      shader=shaderFor(selection.effects[rowIndex],row.flippedUv,states);
+      shader=shaderFor(selection.effects[rowIndex],row.flippedUv,states,target);
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
      }
-     if(!shader.pipeline&&!states.empty()){
+     if(!shader.pipeline&&(target||!states.empty())){
       ShaderPipelines::Cached* cached=nullptr;
       std::string reason;
-      shader.pipeline=queueShaderPipeline(d,state.pipeline,std::move(states),reason,cached);
+      shader.pipeline=queueShaderPipeline(d,state.pipeline,std::move(states),reason,cached,target);
       if(!shader.pipeline){
        if(pendingLogic&&pendingLogic->unsupportedCommands.size()<32&&pendingLogic->unsupportedCommands.insert(reason).second){
         T().noteTextureEvent("vulkan-ini-unsupported",T().skinMods[shared.profile]+"："+reason);
