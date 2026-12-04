@@ -534,7 +534,11 @@ static void defaultLibraryPackTrial(){
   assert((formatText.localSize==std::array<uint32_t,3>{1,1,1}));
   assert(formatText.resources.at({0,113}).type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
   assert(formatText.resources.at({0,113}).sampledScalar==VK_FORMAT_R32_UINT);
+  assert(formatText.resources.at({0,113}).format==SpvImageFormatUnknown);
+  assert(hasBoundedText({'A','G','i',0}));
+  assert(!hasBoundedText({'A','G','i'})&&!hasBoundedText({0}));
   assert(formatText.resources.at({0,114}).readOnly);
+  assert(customShader::iniParamsBinding(120,formatText.resources.at({0,120})));
   assert(formatText.resources.at({0,256}).type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!formatText.resources.at({0,256}).readOnly);
   assert(formatText.resources.at({0,256}).structureStride==16);
   assert(pack.manifest.at("gpuPublicAssets").type==ms::Json::Array);
@@ -551,6 +555,12 @@ static void defaultLibraryPackTrial(){
   assert(std::string(guide->bytes.begin(),guide->bytes.begin()+4)=="Gens");
   const auto& params=program->buffers.at("resource\\gimiv8\\userguideparams").asset;
   assert(!params->texels&&params->bytes.size()==72);
+  const auto& font=program->images.at("resource\\gimiv8\\font").asset;
+  const auto pixels=readSkinImages({font});
+  assert(pixels[0].first==font.decodedPublic&&pixels[0].first->linear(pixels[0].second));
+  assert(font.ref.w==256&&font.ref.h==96&&font.ref.mips==1&&font.ref.len==98304);
+  const auto& rgba=pixels[0].first->pixels;
+  assert(rgba[4*(84*256+241)]==9&&rgba[4*(84*256+247)]==11&&rgba[4*(88*256+249)]==4);
   assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;
   auto engine=publicLogic(device,program);

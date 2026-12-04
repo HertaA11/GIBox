@@ -108,7 +108,8 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
                     bool((row.decoration_flags|row.block.decoration_flags)&readOnly)||
                     (row.block.member_count&&std::all_of(row.block.members,row.block.members+row.block.member_count,
                      [=](const auto& member){return bool(member.decoration_flags&readOnly);} ))};
-   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER&&row.type_description){
+   if((type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER||type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||
+       type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)&&row.type_description){
     const auto& scalar=row.type_description->traits.numeric.scalar;
     const auto flags=row.type_description->type_flags;
     if(scalar.width==32){
@@ -148,10 +149,15 @@ struct ExtraBinding {
  VkShaderStageFlags stages;
  Resource resource;
 };
+inline bool iniParamsBinding(unsigned binding,const Resource& res){
+ // The default XXMI Rendering.ini_params SRV at t120 is a Texture1D<float4>.
+ return binding==120&&res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&res.dimension==SpvDim1D&&
+        res.sampledScalar==VK_FORMAT_R32_SFLOAT&&!res.depth&&!res.arrayed&&!res.multisampled;
+}
 inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
                           unsigned appendSet,std::map<unsigned,ExtraBinding>& extra){
  require(std::all_of(shader.capabilities.begin(),shader.capabilities.end(),[&](auto cap){
-          return cap==SpvCapabilitySampledBuffer||game.capabilities.count(cap);
+          return cap==SpvCapabilitySampledBuffer||cap==SpvCapabilitySampled1D||game.capabilities.count(cap);
          })&&
          std::includes(game.extensions.begin(),game.extensions.end(),shader.extensions.begin(),shader.extensions.end()),
          "Shader 需要原阶段未验证的 SPIR-V 能力或扩展");
@@ -161,7 +167,8 @@ inline void checkBindings(const Interface& shader,const Interface& game,VkShader
    require(res.count==1&&slot.second<1024,"新增描述符只支持独立绑定");
    require(res.type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||res.readOnly,"新增 StorageBuffer 需要只读访问");
    const bool image=res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||res.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-   require(!image||(res.dimension==SpvDim2D&&!res.depth&&!res.arrayed&&!res.multisampled),"新增图像仅支持普通 2D 贴图");
+   require(!image||iniParamsBinding(slot.second,res)||(res.dimension==SpvDim2D&&!res.depth&&!res.arrayed&&!res.multisampled),
+           "新增图像需要普通 2D 贴图或一维 IniParams");
    auto [entry,inserted]=extra.try_emplace(slot.second,ExtraBinding{slot.second,stage,res});
    require(inserted||(res.compatible(entry->second.resource)&&entry->second.resource.compatible(res)),
            "VS 和 PS 的新增描述符类型不同");
@@ -180,6 +187,18 @@ struct Stage {
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };
 using StagePtr=std::shared_ptr<const Stage>;
+inline void useTypedBufferViewFormats(std::vector<uint32_t>& code){
+ for(size_t at=5;at<code.size();){
+  const auto words=code[at]>>16;
+  require(words&&words<=code.size()-at,"SPIR-V 指令长度无效");
+  // HLSL Buffer<T> takes its texel encoding from the SRV. Some glslang versions
+  // declare a 32-bit element format even when the INI binds packed R8 or R16.
+  if((code[at]&0xffff)==SpvOpTypeImage&&words==9&&code[at+3]==SpvDimBuffer&&code[at+7]==1){
+   code[at+8]=SpvImageFormatUnknown;
+  }
+  at+=words;
+ }
+}
 struct Blend {
  struct Factors {VkBlendOp op;VkBlendFactor src,dst;};
  std::optional<Factors> color,alpha;
@@ -208,6 +227,7 @@ struct Shader {
  State state;
  std::string reason;
  unsigned regexEffect=0;
+ bool boundedTextLayout=false;
 };
 using ShaderPtr=std::shared_ptr<const Shader>;
 inline bool boolValue(const std::string& value){
