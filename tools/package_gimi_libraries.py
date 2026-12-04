@@ -215,18 +215,22 @@ def package(output):
             includes.append({"file": name, "path": path})
 
         modules, shader_sources = [], []
+        stages = {"vs": ("vert", "VERTEX_SHADER"), "ps": ("frag", "PIXEL_SHADER"),
+                  "cs": ("comp", "COMPUTE_SHADER")}
         for section, stage, source, deps in shaders(ROOT, entries, locked):
             shader_sources.append({"section": section, "stage": stage,
                                    "source": source.relative_to(ROOT).as_posix(), "includes": deps,
-                                   "status": "spirv" if stage in {"vs", "ps"} else "source-only"})
-            if stage not in {"vs", "ps"}:
+                                   "status": "spirv" if stage in stages else "source-only"})
+            if stage not in stages:
                 continue
             name = f"shaders/{len(modules)}.spv"
             dest = pack / name
             dest.parent.mkdir(exist_ok=True)
-            gl_stage, macro = ("vert", "VERTEX_SHADER") if stage == "vs" else ("frag", "PIXEL_SHADER")
+            gl_stage, macro = stages[stage]
+            bindings = ["--shift-uav-binding", "256", "--shift-ubo-binding", "512",
+                        "--shift-sampler-binding", "768"] if stage == "cs" else []
             subprocess.run([compiler, "-D", "-V", "--target-env", "vulkan1.1", "-e", "main",
-                            "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1",
+                            "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1", *bindings,
                             f"-I{source.parent}", f"-I{ROOT}", "-S", gl_stage, "-o", str(dest), str(source)], check=True)
             subprocess.run([validator, "--target-env", "vulkan1.1", str(dest)], check=True)
             code = dest.read_bytes()

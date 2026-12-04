@@ -530,6 +530,11 @@ static void defaultLibraryPackTrial(){
   assert(pack.namespaces.count("gimiv8")&&pack.namespaces.count("global\\tracking"));
   assert(pack.namespaces.count("global\\region")&&pack.namespaces.count("global\\healthbar"));
   assert(pack.shaders.count({"customshader\\gimiv8\\rendertext","vs"}));
+  const auto& formatText=pack.shaders.at({"customshader\\gimiv8\\formattext","cs"})->bindings;
+  assert((formatText.localSize==std::array<uint32_t,3>{1,1,1}));
+  assert(formatText.resources.at({0,113}).type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+  assert(formatText.resources.at({0,114}).readOnly);
+  assert(formatText.resources.at({0,256}).type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!formatText.resources.at({0,256}).readOnly);
   assert(pack.manifest.at("gpuPublicAssets").type==ms::Json::Array);
   libraries[1].stamp="host-extension";
   libraries[1].files={

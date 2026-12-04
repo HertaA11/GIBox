@@ -526,6 +526,17 @@ ResourceSaved = copy ResourceDescription
 ResourceDescription = copy ps-cb2
 store = $seen, ResourceSaved, 1
 post store = $value, ResourceDescription, 1
+[TextureOverrideBufferDispatch]
+hash = 33445566
+$seen = 1
+ResourceSaved = copy ps-cb0
+run = CustomShaderWrite
+post store = $value, ResourceSaved, 1
+[CustomShaderWrite]
+cs = write.hlsl
+cs-u0 = ResourceSaved
+dispatch = 1, 1, 1
+post cs-u0 = null
 )ini";
  Engine raw;
  raw.load({{"",ini}},true);
@@ -578,6 +589,11 @@ post store = $value, ResourceDescription, 1
  raw.customResources.clear();
  const auto failed=raw.draw(draw);
  CHECK(failed.unsupported&&raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0);
+ rejectPost=false;
+ draw.bindings.at("ib")=Ref::game(0x33445566);
+ const auto gpuWrite=raw.draw(draw);
+ CHECK(gpuWrite.unsupported&&gpuWrite.draws.size()==1&&gpuWrite.draws.front().kind=="dispatch");
+ CHECK(raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0&&var(raw,"$value")==15);
  rejectPost=false;
  draw.bindings["ib"]=Ref::game(0x22334455);
  const auto chained=raw.draw(draw);

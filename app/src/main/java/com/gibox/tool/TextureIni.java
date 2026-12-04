@@ -73,9 +73,10 @@ final class TextureIni {
                 int eq=line.indexOf('=');
                 if(eq>=0&&shaderSection(section)){
                     String key=lower(line.substring(0,eq).trim());
-                    if(!key.equals("vs")&&!key.equals("ps"))continue;
+                    if(!key.equals("vs")&&!key.equals("ps")&&!key.equals("cs"))continue;
                     String resource=qualified(section,ns);
                     String path=line.substring(eq+1).replace("\"","").trim();
+                    if(path.equalsIgnoreCase("null"))continue;
                     Map<String,File> stages=ini.shaders.computeIfAbsent(resource,k->new LinkedHashMap<>());
                     try{
                         File stage=TextureDiag.resolve(ini.root,file.getParentFile(),path);
@@ -228,7 +229,7 @@ final class TextureIni {
                     Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
                     byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
                         directory(bundledIncludes),directory(libraryIncludes),
-                        stage.getKey().equals("vs")?0:1);
+                        stage.getKey().equals("vs")?0:stage.getKey().equals("ps")?1:2);
                     Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
                     String file="shaders/"+stages.size()+".spv";
                     Files.createDirectories(new File(dir,"shaders").toPath());

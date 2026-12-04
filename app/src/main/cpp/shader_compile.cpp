@@ -77,7 +77,7 @@ public:
 };
 std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,2>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
- if(stage!=0&&stage!=1)throw std::runtime_error("只接受图形 VS 和 PS");
+ if(stage<0||stage>2)throw std::runtime_error("只接受 VS、PS 和 CS");
  auto contents=readShader(entry,maxCode);
  if(contents.compare(0,4,"DXBC")==0||contents.compare(0,4,"DXIL")==0)
   throw std::runtime_error("DXBC / DXIL 无法直接转换，请提供 HLSL 源码或 Vulkan SPIR-V");
@@ -91,7 +91,8 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
    throw std::runtime_error("无效的 HLSL 或 SPIR-V 文件");
   static const bool initialized=glslang::InitializeProcess();
   if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
-  const auto language=stage==0?EShLangVertex:EShLangFragment;
+  constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute};
+  const auto language=languages[stage];
   glslang::TShader shader(language);
   const auto path=entry.string();
   const char* name=path.c_str();
@@ -100,12 +101,19 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   shader.setStringsWithLengthsAndNames(&data,&bytes,&name,1);
   shader.setEntryPoint("main");
   shader.setSourceEntryPoint("main");
-  shader.setPreamble(stage==0?"#define VERTEX_SHADER 1\n":"#define PIXEL_SHADER 1\n");
+  constexpr const char* macros[]{"#define VERTEX_SHADER 1\n","#define PIXEL_SHADER 1\n","#define COMPUTE_SHADER 1\n"};
+  shader.setPreamble(macros[stage]);
   shader.setEnvInput(glslang::EShSourceHlsl,language,glslang::EShClientVulkan,100);
   shader.setEnvClient(glslang::EShClientVulkan,glslang::EShTargetVulkan_1_1);
   shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_3);
   shader.setAutoMapLocations(true);
   shader.setHlslIoMapping(true);
+  if(stage==2){
+   // D3D uses separate register spaces for SRV, UAV, constant buffers and samplers.
+   shader.setShiftBinding(glslang::EResUav,256);
+   shader.setShiftBinding(glslang::EResUbo,512);
+   shader.setShiftBinding(glslang::EResSampler,768);
+  }
   ModIncludes includes(root,libraries);
   const auto messages=EShMessages(EShMsgReadHlsl|EShMsgSpvRules|EShMsgVulkanRules);
   if(!shader.parse(GetDefaultResources(),100,false,messages,includes))throw std::runtime_error(shader.getInfoLog());
@@ -119,9 +127,9 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
  std::string error;
  validator.SetMessageConsumer([&](auto,const char*,const spv_position_t&,const char* message){if(error.empty()){error=message;}});
  if(!validator.Validate(code))throw std::runtime_error("SPIR-V 校验失败："+error);
- const uint32_t model=stage==0?spv::ExecutionModelVertex:spv::ExecutionModelFragment;
+ constexpr uint32_t models[]{spv::ExecutionModelVertex,spv::ExecutionModelFragment,spv::ExecutionModelGLCompute};
  for(size_t i=5;i<code.size();i+=code[i]>>16){
-  if((code[i]&0xffff)==spv::OpEntryPoint&&(code[i]>>16)>=5&&code[i+1]==model&&
+  if((code[i]&0xffff)==spv::OpEntryPoint&&(code[i]>>16)>=5&&code[i+1]==models[stage]&&
      std::memcmp(code.data()+i+3,"main",5)==0)return code;
  }
  throw std::runtime_error("缺少对应 Shader 阶段的 main 入口点");

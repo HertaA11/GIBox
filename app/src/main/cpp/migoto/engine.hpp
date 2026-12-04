@@ -813,8 +813,8 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    }
    r=std::move(allocation.ref);
   }else if(r.kind==Ref::Attachment&&(copies()||(!dstResource&&
-           !(live&&(startsWith(to,"ps-t")||startsWith(to,"vs-t"))&&r.attachmentLease)))){
-   resourceUnsupported(s,where+" "+line,"附件采样需要受管理的 Vulkan 临时图像和图形 Shader 纹理槽");
+           !(live&&(startsWith(to,"ps-t")||startsWith(to,"vs-t")||startsWith(to,"cs-t")||startsWith(to,"cs-u"))&&r.attachmentLease)))){
+   resourceUnsupported(s,where+" "+line,"Shader 图像换绑需要受管理的 Vulkan 临时图像");
    return;
   }
   if(!bufferOperation&&live&&r.buffer&&copies()){
@@ -854,6 +854,11 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
+  if(type=="dispatch"){
+   for(const auto& [slot,ref]:d.bindings){
+    if(startsWith(slot,"cs-u")&&ref.buffer){s.copiedBufferSources.erase({ref.buffer.handle,ref.buffer.generation});}
+   }
+  }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 

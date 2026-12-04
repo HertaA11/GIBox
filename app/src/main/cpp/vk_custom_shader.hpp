@@ -36,6 +36,7 @@ struct Interface {
  std::vector<std::pair<unsigned,unsigned>> constants;
  std::set<SpvCapability> capabilities;
  std::set<std::string> extensions;
+ std::array<uint32_t,3> localSize{};
 };
 inline Interface reflect(const std::vector<uint32_t>& code,const std::string& name,VkShaderStageFlagBits stage){
  require(code.size()>=5&&code.size()<=maxModuleBytes/4&&code[0]==0x07230203,"SPIR-V 文件无效");
@@ -50,6 +51,11 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
  const auto* entry=spvReflectGetEntryPoint(&source.module,name.c_str());
  require(entry&&unsigned(entry->shader_stage)==unsigned(stage),"SPIR-V 入口点或 Shader 阶段不匹配");
  Interface result;
+ if(stage==VK_SHADER_STAGE_COMPUTE_BIT){
+  require(entry->execution_mode_count==1&&entry->execution_modes[0]==SpvExecutionModeLocalSize,
+          "Compute Shader 需要固定工作组尺寸");
+  result.localSize={entry->local_size.x,entry->local_size.y,entry->local_size.z};
+ }
  for(unsigned i=0;i<source.module.capability_count;i++){
   result.capabilities.insert(source.module.capabilities[i].value);
  }
@@ -87,6 +93,10 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
     case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+     require(stage==VK_SHADER_STAGE_COMPUTE_BIT,"该描述符类型仅支持 Compute Shader");
+     break;
     default:throw std::runtime_error("Shader 需要暂不支持的描述符类型 "+std::to_string(type));
    }
    require(row.count&&row.count<=256,"不支持无固定长度的 Shader 描述符数组");
@@ -174,6 +184,8 @@ struct State {
 struct Shader {
  uint64_t version=0;
  StagePtr vertex,fragment;
+ StagePtr compute{};
+ VkShaderStageFlags disabledStages=0;
  State state;
  std::string reason;
  unsigned regexEffect=0;
@@ -251,8 +263,8 @@ inline State parseState(const migoto::Section& section){
   if(migoto::customShaderSetting(name)){values.try_emplace(name,migoto::lower(migoto::trim(line.val)));}
  }
  for(const auto& [key,value]:values){
-  if(key=="vs"||key=="ps")continue;
-  if((key=="hs"||key=="ds"||key=="gs"||key=="cs")&&value=="null")continue;
+  if(key=="vs"||key=="ps"||key=="cs")continue;
+  if((key=="hs"||key=="ds"||key=="gs")&&value=="null")continue;
   if(key=="max_executions_per_frame"&&value=="0")continue;
   if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
   else if(key=="depth_stencil_state_merge"){state.depthMerge=boolValue(value);}
@@ -473,6 +485,7 @@ struct BuildApi {
  PFN_vkDestroyPipelineLayout destroyLayout=nullptr;
  PFN_vkGetPhysicalDeviceProperties properties=nullptr;
  const char* descriptorGuard=nullptr;
+ PFN_vkCreateComputePipelines createCompute=nullptr;
 };
 struct Variant {
  VkPipeline handle{};
@@ -496,8 +509,8 @@ inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
 }
 inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vector<VkDescriptorSetLayoutBinding>& extra,
                                      const VkPhysicalDeviceLimits& limits){
- using Counts=std::array<uint64_t,5>; // Samplers, UBOs, SSBOs, sampled images, all resources.
- std::array<Counts,3> counts{};
+ using Counts=std::array<uint64_t,6>; // Samplers, UBOs, SSBOs, sampled images, all resources, storage images.
+ std::array<Counts,4> counts{};
  auto add=[&](const auto& b){
   auto count=[&](Counts& total){
    const auto n=b.descriptorCount;
@@ -507,7 +520,8 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:total[2]+=n;break;
     case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:total[0]+=n;[[fallthrough]];
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:total[3]+=n;break;
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:total[5]+=n;break;
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:break;
     default:throw std::runtime_error("原始描述符类型无法验证设备上限");
    }
    if(b.descriptorType!=VK_DESCRIPTOR_TYPE_SAMPLER){total[4]+=n;}
@@ -515,16 +529,69 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
   count(counts[0]);
   if(b.stageFlags&VK_SHADER_STAGE_VERTEX_BIT){count(counts[1]);}
   if(b.stageFlags&VK_SHADER_STAGE_FRAGMENT_BIT){count(counts[2]);}
+  if(b.stageFlags&VK_SHADER_STAGE_COMPUTE_BIT){count(counts[3]);}
  };
  for(const auto& set:layout.sets){for(const auto& binding:set->bindings){add(binding);}}
  for(const auto& binding:extra){add(binding);}
  const Counts setMax{limits.maxDescriptorSetSamplers,limits.maxDescriptorSetUniformBuffers,
-                     limits.maxDescriptorSetStorageBuffers,limits.maxDescriptorSetSampledImages,UINT64_MAX};
+                     limits.maxDescriptorSetStorageBuffers,limits.maxDescriptorSetSampledImages,UINT64_MAX,
+                     limits.maxDescriptorSetStorageImages};
  const Counts stageMax{limits.maxPerStageDescriptorSamplers,limits.maxPerStageDescriptorUniformBuffers,
-                       limits.maxPerStageDescriptorStorageBuffers,limits.maxPerStageDescriptorSampledImages,limits.maxPerStageResources};
+                       limits.maxPerStageDescriptorStorageBuffers,limits.maxPerStageDescriptorSampledImages,limits.maxPerStageResources,
+                       limits.maxPerStageDescriptorStorageImages};
  for(unsigned i=0;i<counts.size();i++){
   for(unsigned j=0;j<counts[i].size();j++){require(counts[i][j]<=(i?stageMax:setMax)[j],"新增描述符超过设备管线限制");}
  }
+}
+inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Stage& stage,const BuildApi& api){
+ Variant out;
+ VkShaderModule module{};
+ try{
+  require(physical&&api.properties&&api.createCompute&&api.createModule&&api.destroyModule&&
+          api.createLayout&&api.destroyLayout&&api.destroyPipeline,"缺少 Vulkan Compute 管线入口");
+  const auto& reflection=stage.bindings;
+  require(reflection.constants.empty()&&reflection.extensions.empty(),"Compute push constant 或 SPIR-V 扩展尚未支持");
+  for(const auto cap:reflection.capabilities){
+   require(cap==SpvCapabilityShader||cap==SpvCapabilityImageQuery||cap==SpvCapabilitySampledBuffer||
+           cap==SpvCapabilitySampled1D,"Compute SPIR-V 能力未验证 "+std::to_string(cap));
+  }
+  VkPhysicalDeviceProperties props{};api.properties(physical,&props);
+  uint64_t invocations=1;
+  for(unsigned i=0;i<reflection.localSize.size();i++){
+   const auto n=reflection.localSize[i];
+   require(n&&n<=props.limits.maxComputeWorkGroupSize[i]&&
+           invocations<=props.limits.maxComputeWorkGroupInvocations/n,"Compute 工作组尺寸超过设备限制");
+   invocations*=n;
+  }
+  require(reflection.resources.size()<=12,"Compute 描述符数量超过支持范围");
+  std::vector<VkDescriptorSetLayoutBinding> bindings;
+  for(const auto& [slot,resource]:reflection.resources){
+   require(!slot.first&&slot.second<1024&&resource.count==1,"Compute 需要 set 0 中的独立描述符");
+   bindings.push_back({slot.second,resource.type,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+   out.extra.push_back({slot.second,VK_SHADER_STAGE_COMPUTE_BIT,resource});
+  }
+  if(!bindings.empty()){
+   require(!api.descriptorGuard,api.descriptorGuard?api.descriptorGuard:"");
+   require(api.createSetLayout&&api.destroySetLayout,"缺少 Vulkan 描述符布局入口");
+   validateDescriptorLimits(PipelineLayout{},bindings,props.limits);
+   const VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,
+                                              uint32_t(bindings.size()),bindings.data()};
+   require(api.createSetLayout(device,&info,nullptr,&out.setLayout)==VK_SUCCESS,"无法创建 Compute 描述符布局");
+  }
+  const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,out.setLayout?1u:0u,
+                                           out.setLayout?&out.setLayout:nullptr,0,nullptr};
+  require(api.createLayout(device,&layout,nullptr,&out.layout)==VK_SUCCESS,"无法创建 Compute 管线布局");
+  const VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,nullptr,0,stage.code.size()*4,stage.code.data()};
+  require(api.createModule(device,&code,nullptr,&module)==VK_SUCCESS,"Vulkan 拒绝 Compute ShaderModule");
+  const VkPipelineShaderStageCreateInfo entry{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,
+                                              VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};
+  const VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,nullptr,0,entry,out.layout,{},-1};
+  require(api.createCompute(device,{},1,&info,nullptr,&out.handle)==VK_SUCCESS&&out.handle,"Vulkan 拒绝创建 Compute 管线");
+ }catch(const std::exception& ex){
+  release(device,api,out);out=Variant{{},ex.what()};
+ }
+ if(module){api.destroyModule(device,module,nullptr);}
+ return out;
 }
 struct ColorOutput {
  enum Kind { Unknown,Float,Unsigned,Signed } kind=Unknown;
