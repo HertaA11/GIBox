@@ -23,9 +23,10 @@ struct Resource {
  unsigned count,bytes,dimension,depth,arrayed,multisampled,format;
  bool readOnly=false;
  unsigned structureStride=0;
+ VkFormat sampledScalar=VK_FORMAT_UNDEFINED;
  bool compatible(const Resource& base)const{
   return type==base.type&&count==base.count&&bytes<=base.bytes&&
-         (type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||readOnly||!base.readOnly)&&
+         (type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||readOnly||!base.readOnly)&&sampledScalar==base.sampledScalar&&
          std::tie(dimension,depth,arrayed,multisampled,format)==
          std::tie(base.dimension,base.depth,base.arrayed,base.multisampled,base.format);
  }
@@ -93,8 +94,8 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
    switch(type){
     case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:break;
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
     case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
      require(stage==VK_SHADER_STAGE_COMPUTE_BIT,"该描述符类型仅支持 Compute Shader");
      break;
@@ -107,6 +108,14 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
                     bool((row.decoration_flags|row.block.decoration_flags)&readOnly)||
                     (row.block.member_count&&std::all_of(row.block.members,row.block.members+row.block.member_count,
                      [=](const auto& member){return bool(member.decoration_flags&readOnly);} ))};
+   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER&&row.type_description){
+    const auto& scalar=row.type_description->traits.numeric.scalar;
+    const auto flags=row.type_description->type_flags;
+    if(scalar.width==32){
+     if(flags&SPV_REFLECT_TYPE_FLAG_INT){binding.sampledScalar=scalar.signedness?VK_FORMAT_R32_SINT:VK_FORMAT_R32_UINT;}
+     if(flags&SPV_REFLECT_TYPE_FLAG_FLOAT){binding.sampledScalar=VK_FORMAT_R32_SFLOAT;}
+    }
+   }
    if(type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&row.block.member_count==1){
     const auto& member=row.block.members[0];
     if(!member.offset&&member.type_description){
@@ -141,7 +150,9 @@ struct ExtraBinding {
 };
 inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
                           unsigned appendSet,std::map<unsigned,ExtraBinding>& extra){
- require(std::includes(game.capabilities.begin(),game.capabilities.end(),shader.capabilities.begin(),shader.capabilities.end())&&
+ require(std::all_of(shader.capabilities.begin(),shader.capabilities.end(),[&](auto cap){
+          return cap==SpvCapabilitySampledBuffer||game.capabilities.count(cap);
+         })&&
          std::includes(game.extensions.begin(),game.extensions.end(),shader.extensions.begin(),shader.extensions.end()),
          "Shader 需要原阶段未验证的 SPIR-V 能力或扩展");
  for(const auto& [slot,res]:shader.resources){

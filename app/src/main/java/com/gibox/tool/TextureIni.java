@@ -34,6 +34,29 @@ final class TextureIni {
         return lower(filename).matches(".*\\.(ib|vb[0-9]*|buf|bin)");
     }
 
+    private static Set<String> fileBufferSections(String[] lines) {
+        Set<String> sections=new HashSet<>();
+        Set<String> declared=new HashSet<>();
+        String section="";
+        for(String raw:lines){
+            String line=raw.trim();
+            if(line.startsWith("[")){
+                int end=line.indexOf(']');
+                section=end<0?"":lower(line.substring(1,end).trim());
+                if(!section.startsWith("resource")||!sections.add(section))section="";
+                continue;
+            }
+            int eq=line.indexOf('=');
+            if(section.isEmpty()||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("type"))continue;
+            String value=line.substring(eq+1);
+            int comment=value.indexOf(';');
+            if(comment>=0)value=value.substring(0,comment);
+            if(value.trim().equalsIgnoreCase("buffer"))declared.add(section);
+            section="";
+        }
+        return declared;
+    }
+
     static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log) throws Exception {
         return read(root,entry,doc,log,false);
     }
@@ -62,7 +85,9 @@ final class TextureIni {
             String ns=namespace(source.getValue(),primary?"":(component?"Libraries\\":"")+ini.path(file));
             String section="";
             Set<String> seen=new HashSet<>();
-            for(String raw:source.getValue().split("\\R")){
+            String[] lines=source.getValue().split("\\R");
+            Set<String> fileBuffers=fileBufferSections(lines);
+            for(String raw:lines){
                 String line=raw.trim();
                 if(line.startsWith("[")){
                     int end=line.indexOf(']');
@@ -89,7 +114,7 @@ final class TextureIni {
                 }
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
-                boolean geometry=geometryAsset(path);
+                boolean geometry=geometryAsset(path)||fileBuffers.contains(section);
                 if(!geometry&&!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
                 String resource=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
                 try{
@@ -151,6 +176,7 @@ final class TextureIni {
     }
 
     boolean hasGeometry() { return hasOverrides&&!buffers.isEmpty(); }
+    boolean bufferResource(String name) { return buffers.containsKey(name); }
     boolean hasExternalCalls() {
         if(!hasOverrides)return false;
         return sources.values().stream().anyMatch(source->lower(source).matches(

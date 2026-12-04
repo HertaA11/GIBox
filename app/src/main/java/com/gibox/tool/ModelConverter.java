@@ -401,6 +401,7 @@ public final class ModelConverter {
         return textures||(forwarded&&!draws);}
     static boolean independentGeometry(Ini ini){
         boolean vertex=false,typedVertex=false,draw=false,ordinaryIndexed=false,splitSkin=false;
+        Set<String> typedByDeclaration=new HashSet<>(),boundVertices=new HashSet<>();
         for(Section section:ini.sections.values()){
             String name=lower(section.name);
             if(name.startsWith("resource")){
@@ -413,15 +414,18 @@ public final class ModelConverter {
                     if(field[0].equals("type"))type=lower(field[1]);
                 }
                 splitSkin|=filename.contains("position.buf")||filename.contains("blend.buf")||filename.contains("texcoord.buf");
-                boolean typed=type.equals("buffer")&&TextureIni.geometryAsset(filename)&&
+                boolean typed=type.equals("buffer")&&!filename.isEmpty()&&
                     format.matches("r[0-9]+g[0-9]+[a-z0-9]*_[a-z0-9]+");
-                vertex|=typed||filename.matches(".*\\.vb[0-9]*");
-                typedVertex|=typed;
+                if(typed){typedVertex|=TextureIni.geometryAsset(filename);typedByDeclaration.add(name);}
+                vertex|=filename.matches(".*\\.vb[0-9]*");
             }else if(name.startsWith("textureoverride")||name.startsWith("shaderoverride")||name.startsWith("commandlist")){
                 for(String line:section.lines){
                     String[] field=kv(line);
                     if(field!=null){
                         String key=field[0].replaceFirst("^(pre|post)\\s+","");
+                        if(key.matches("vb[0-9]+")){
+                            boundVertices.add(lower(field[1]).replaceFirst("^(ref|reference)\\s+",""));
+                        }
                         draw|=key.equals("draw")||key.equals("drawinstanced")||key.equals("drawindexedinstanced");
                         if(key.equals("drawindexed")){
                             ordinaryIndexed=true;
@@ -432,7 +436,8 @@ public final class ModelConverter {
                 }
             }
         }
-        return vertex&&!splitSkin&&(draw||typedVertex&&ordinaryIndexed);
+        typedVertex|=typedByDeclaration.stream().anyMatch(boundVertices::contains);
+        return (vertex||typedVertex)&&!splitSkin&&(draw||typedVertex&&ordinaryIndexed);
     }
     static boolean standaloneShader(Ini ini){
         boolean shader=false;

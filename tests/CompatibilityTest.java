@@ -274,12 +274,12 @@ public final class CompatibilityTest {
             "keep the original resource program and prepared GPU upload encodings");
         String geometryIni="[TextureOverrideGeometry]\nhash = 12345678\nhandling = skip\n"
             +"vb0 = ref ResourceTriangle\nib = ref ResourceIndices\ndrawindexedinstanced = 3, 2, 1, -1, 3\n"
-            +"[ResourceTriangle]\ntype = Buffer\nfilename = Triangle.vb\nstride = 12\nformat = DXGI_FORMAT_R32G32B32_FLOAT\n"
+            +"[ResourceTriangle]\nfilename = Triangle.dat\ntype = Buffer\nstride = 12\nformat = DXGI_FORMAT_R32G32B32_FLOAT\n"
             +"[ResourceIndices]\ntype = Buffer\nfilename = Indices.ib\nformat = DXGI_FORMAT_R16_UINT\n";
         File geometrySrc=GimiPatternsTest.mod(base,"raw-geometry",geometryIni),geometryOut=new File(base,"raw-geometry-out");
         byte[] vertexBytes=new byte[8*12],indexBytes={0,0,1,0,7,0,2,0};
         vertexBytes[vertexBytes.length-1]=23;
-        GimiPatternsTest.put(geometrySrc,"Triangle.vb",vertexBytes);
+        GimiPatternsTest.put(geometrySrc,"Triangle.dat",vertexBytes);
         GimiPatternsTest.put(geometrySrc,"Indices.ib",indexBytes);
         ModelConverter.convert(geometrySrc,null,geometryOut,Characters.SCENE,new ModelConverter.Options().textureMods(true),DECODE,new StringBuilder());
         Map<String,Object> geometryPack=Json.obj(Json.read(new File(geometryOut,"texture.json"),4L<<20),"direct geometry");

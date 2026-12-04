@@ -91,6 +91,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
 #define UPLOAD_HOOKS(X) X(CreateDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(CreateCommandPool) X(QueueSubmit)
 #define UPLOAD_API(X) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceProperties) \
  X(CreateImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(AllocateMemory) X(FreeMemory) X(CreateBuffer) X(DestroyBuffer) \
+ X(CreateBufferView) X(DestroyBufferView) \
  X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(BeginCommandBuffer) X(EndCommandBuffer) \
  X(CmdCopyBufferToImage) X(CmdPipelineBarrier) X(CreateFence) X(GetFenceStatus) X(ResetFences) X(WaitForFences) X(DestroyFence) X(DeviceWaitIdle)
 #define SKIN_HOOKS(X) X(CreateComputePipelines) X(CmdDispatch) X(CmdBindVertexBuffers)
@@ -422,6 +423,7 @@ struct IniGeometry {
  ms::Bytes bytes;
  unsigned stride=0,indexWidth=0;
  VkFormat typedFormat=VK_FORMAT_UNDEFINED;
+ bool texels=false;
  std::vector<Range> indexBlocks;
  uint32_t index(size_t i)const{
   const auto* p=bytes.data()+i*indexWidth;
@@ -465,6 +467,8 @@ struct PublicIni {
  std::vector<migoto::IniFile> files;
  std::string persistFile;
  std::shared_ptr<const migoto::CpuBuffers> cpuBuffers;
+ struct Buffer {std::string definition;IniGeometryAsset asset;};
+ std::map<std::string,Buffer> buffers;
  std::array<std::unordered_map<uint32_t,std::vector<Observer>>,6> observers;
  std::array<uint32_t,2> observerStages{};
  std::set<std::string> observedSections;
@@ -574,7 +578,14 @@ struct TextureUpload {
  std::vector<unsigned> readingIds;
  std::future<UploadPixels> reading;
 };
-struct SkinBuffer {VkBuffer buffer{};VkDeviceMemory memory{};VkDeviceSize size=0,allocation=0;uint64_t generation=0;};
+struct SkinBuffer {
+ VkBuffer buffer{};
+ VkDeviceMemory memory{};
+ VkDeviceSize size=0,allocation=0;
+ uint64_t generation=0;
+ VkBufferView texelView{};
+ const char* texelError=nullptr;
+};
 struct TemporaryBufferKey {
  uint64_t scope;
  std::string name;
@@ -759,7 +770,7 @@ struct ShaderPipelines {
   customShader::Variant variant;
   uint64_t used=0;
   bool done=false;
-  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout>,tintBindings>;
+  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout,VkBufferView>,tintBindings>;
   std::map<Values,TintSet::Cache> descriptors{};
  };
  struct Request {
@@ -813,6 +824,7 @@ struct TintDevice {
  uint64_t cachedPinsRevision=0;
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
+ std::set<IniGeometryAsset> pendingTexelViews;
  std::map<TemporaryBufferKey,TemporaryBuffer> temporaryBuffers;
  std::set<TemporaryBufferKey> temporaryBufferRequests;
  std::unordered_map<VkBuffer,TemporaryBuffer*> temporaryBuffersByHandle;
@@ -1247,7 +1259,8 @@ bool uploadMemory(VkDevice d,const TextureUpload& u,const VkMemoryRequirements& 
   memory={};}
  return false;
 }
-void releaseSkinBuffer(VkDevice d,SkinBuffer& b){if(b.buffer)upDestroyBuffer.load()(d,b.buffer,nullptr);if(b.memory)upFreeMemory.load()(d,b.memory,nullptr);
+void releaseSkinBuffer(VkDevice d,SkinBuffer& b){if(b.texelView)upDestroyBufferView.load()(d,b.texelView,nullptr);
+ if(b.buffer)upDestroyBuffer.load()(d,b.buffer,nullptr);if(b.memory)upFreeMemory.load()(d,b.memory,nullptr);
  if(b.allocation){++geometryRevision;}
  b={};}
 bool makeSkinBuffer(VkDevice d,const TextureUpload& u,SkinBuffer& b,VkDeviceSize size,VkBufferUsageFlags flags,
@@ -1345,7 +1358,8 @@ void queueIniBuffers(const TextureProgram& program,TintDevice& device,std::vecto
 }
 VkBufferUsageFlags iniBufferUsage(const IniGeometry& asset){
  return VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(asset.indexWidth?VK_BUFFER_USAGE_INDEX_BUFFER_BIT:0);
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(asset.indexWidth?VK_BUFFER_USAGE_INDEX_BUFFER_BIT:0)|
+        (asset.texels?VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT:0);
 }
 void prepareIniBuffer(VkDevice device,TintDevice& dev,std::vector<IniGeometryAsset>& pending){
  while(!pending.empty()&&dev.iniBuffers.count(pending.back())){pending.pop_back();}
@@ -1358,6 +1372,29 @@ void prepareIniBuffer(VkDevice device,TintDevice& dev,std::vector<IniGeometryAss
   T().noteTextureEvent("vulkan-ini-buffer-error","独立几何缓冲区无法分配，保留原版绘制");
  }
  pending.pop_back();
+}
+void prepareTexelView(VkDevice device,TintDevice& dev){
+ if(dev.pendingTexelViews.empty())return;
+ const auto request=dev.pendingTexelViews.extract(dev.pendingTexelViews.begin());
+ const auto& asset=*request.value();
+ auto& buffer=dev.iniBuffers.at(request.value());
+ const auto properties=upGetPhysicalDeviceProperties.load();
+ const auto format=upGetPhysicalDeviceFormatProperties.load();
+ const auto create=upCreateBufferView.load();
+ if(!dev.shaders.physical||!properties||!format||!create||!upDestroyBufferView.load()){
+  buffer.texelError="设备未提供 Vulkan BufferView";return;
+ }
+ VkPhysicalDeviceProperties props{};properties(dev.shaders.physical,&props);
+ VkFormatProperties fmt{};format(dev.shaders.physical,asset.typedFormat,&fmt);
+ if(!(fmt.bufferFeatures&VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)||!asset.stride||
+    buffer.size%asset.stride||buffer.size/asset.stride>props.limits.maxTexelBufferElements){
+  buffer.texelError="类型化 Buffer 格式或元素数量超出设备支持范围";return;
+ }
+ const VkBufferViewCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,nullptr,0,
+                                   buffer.buffer,asset.typedFormat,0,buffer.size};
+ VkBufferView view{};
+ if(create(device,&info,nullptr,&view)!=VK_SUCCESS||!view){buffer.texelError="Vulkan BufferView 创建失败";return;}
+ buffer.texelView=view;
 }
 bool ensureSkinInputs(VkDevice d,TintDevice& device,unsigned profile,bool required=true){
  if(profile>=device.skin.profiles.size()||profile>=sharedSkins.size())return false;
@@ -2161,6 +2198,7 @@ void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins
  }
  for(auto it=dev.iniBuffers.begin();it!=dev.iniBuffers.end();){
   if(it->first.use_count()>1||pins.buffers.count(it->second.buffer)){++it;continue;}
+  invalidateBufferClones(dev,it->second.buffer);
   releaseSkinBuffer(device,it->second);
   it=dev.iniBuffers.erase(it);
  }
@@ -2475,6 +2513,7 @@ void serviceUploads(VkQueue queue){
    const bool staging=staged!=it->second.preparingCatalog||(staged&&!staged->gpuPrepared.load(std::memory_order_acquire));
    if(!maintenance&&!staging&&it->second.measuredGeometryRevision==geometryRevision&&
       seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.warmIniBuffers.empty()&&
+      it->second.pendingTexelViews.empty()&&
       it->second.temporaryRequests.empty()&&it->second.temporaryBufferRequests.empty()&&it->second.resumeRequests.empty()&&
       it->second.outputFramebufferRequests.empty()&&
       u.requested.empty()&&u.warm.empty()&&
@@ -2500,6 +2539,7 @@ void serviceUploads(VkQueue queue){
    serviceTemporaryImages(d,queue,family,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
+   prepareTexelView(d,dev);
    const auto interested=selectedProfiles(seen,*std::atomic_load(&T().activeSkins));
    if(!interested.empty()){
     for(unsigned profile:interested){
@@ -4193,7 +4233,8 @@ bool tintPool(VkDevice device,TintDevice& dev){
  constexpr auto limit=uint32_t(tintSetLimit*tintBindings);
  const VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,limit},
   {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,limit},
-  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,limit},{VK_DESCRIPTOR_TYPE_SAMPLER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,limit}};
+  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,limit},{VK_DESCRIPTOR_TYPE_SAMPLER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,limit},
+  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,limit}};
  const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
                                        uint32_t(tintSetLimit),T().renderTextures?uint32_t(std::size(sizes)):1u,sizes};
  if(tintCreateDescriptorPool.load()(device,&info,nullptr,&dev.pool)==VK_SUCCESS)return true;
@@ -4417,11 +4458,11 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
  std::array<VkWriteDescriptorSet,tintBindings> writes{};
  for(unsigned i=0;i<shader.extra.size();i++){
   const auto& desc=shader.extra[i];
-  const auto [view,sampler,buffer,range,layout]=values[i];
+  const auto& [view,sampler,buffer,range,layout,texels]=values[i];
   clone.views[i]=view;clone.samplers[i]=sampler;clone.buffers[i]=buffer;
   images[i]={sampler,view,layout==VK_IMAGE_LAYOUT_UNDEFINED?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:layout};buffers[i]={buffer,0,range};
   writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,desc.binding,0,1,desc.resource.type,
-             view||sampler?&images[i]:nullptr,buffer?&buffers[i]:nullptr,nullptr};
+             view||sampler?&images[i]:nullptr,buffer&&!texels?&buffers[i]:nullptr,texels?&texels:nullptr};
  }
  tintUpdateDescriptorSets.load()(device,uint32_t(shader.extra.size()),writes.data(),0,nullptr);
  dev.clones.emplace(set,clone);++dev.allocated;
@@ -4548,7 +4589,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
     const auto sampler=samplerFor(binding);
     if(!view){pending=asset?"效果贴图正在上传":"转换包没有对应的效果贴图";break;}
     if(!sampler){pending="原版纹理采样器不可用";break;}
-    values[i]={view,sampler,{},0,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    values[i]={view,sampler,{},0,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,{}};
     continue;
    }
    if(binding!=paramsBinding){pending="无法绑定 ShaderRegex 参数";break;}
@@ -4560,7 +4601,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    const auto params=shaderParameters(dev,std::move(bytes));
    const auto gpu=dev.iniBuffers.find(params);
    if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){pending="INI 参数快照正在上传";break;}
-   values[i]={{},{},gpu->second.buffer,gpu->second.size,VK_IMAGE_LAYOUT_UNDEFINED};
+   values[i]={{},{},gpu->second.buffer,gpu->second.size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
    bind.pinBuffer(gpu->second.buffer);
   }
   if(pending){note(effect,pending);continue;}
@@ -5299,8 +5340,11 @@ unsigned vertexFormatBytes(VkFormat format){
  for(const auto& [first,last,size]:widths){if(format>=first&&format<=last)return size;}
  return 0;
 }
-VkFormat iniVertexFormat(std::string_view format){
+VkFormat iniBufferFormat(std::string_view format){
  static const std::map<std::string_view,VkFormat> formats{
+  {"r8_unorm",VK_FORMAT_R8_UNORM},{"r8_uint",VK_FORMAT_R8_UINT},{"r8_snorm",VK_FORMAT_R8_SNORM},{"r8_sint",VK_FORMAT_R8_SINT},
+  {"61",VK_FORMAT_R8_UNORM},{"62",VK_FORMAT_R8_UINT},{"63",VK_FORMAT_R8_SNORM},{"64",VK_FORMAT_R8_SINT},
+  {"r16_unorm",VK_FORMAT_R16_UNORM},{"r16_snorm",VK_FORMAT_R16_SNORM},{"r16_sint",VK_FORMAT_R16_SINT},{"r32_sint",VK_FORMAT_R32_SINT},
   {"r16_uint",VK_FORMAT_R16_UINT},{"r32_uint",VK_FORMAT_R32_UINT},{"57",VK_FORMAT_R16_UINT},{"42",VK_FORMAT_R32_UINT},
   {"r16_float",VK_FORMAT_R16_SFLOAT},{"r16g16_float",VK_FORMAT_R16G16_SFLOAT},{"r16g16b16a16_float",VK_FORMAT_R16G16B16A16_SFLOAT},
   {"r32_float",VK_FORMAT_R32_SFLOAT},{"r32g32_float",VK_FORMAT_R32G32_SFLOAT},
@@ -5314,6 +5358,29 @@ VkFormat iniVertexFormat(std::string_view format){
  };
  const auto at=formats.find(format);
  return at==formats.end()?VK_FORMAT_UNDEFINED:at->second;
+}
+bool bindTexelBuffer(TintDevice& device,TintCmd& command,const TextureProgram::Original& program,
+                     const migoto::Ref& ref,const customShader::Resource& shader,
+                     VkBuffer& buffer,VkBufferView& view,std::string& reason){
+ const auto found=program.buffers.find(ref.resource);
+ if(ref.kind!=migoto::Ref::Mod||found==program.buffers.end()||!found->second->texels){
+  reason="纹素槽需要指定 format 的只读 INI Buffer";return false;
+ }
+ const auto& asset=found->second;
+ const auto native=customShader::attachmentColor(asset->typedFormat).kind;
+ const auto expected=customShader::attachmentColor(shader.sampledScalar).kind;
+ if(shader.dimension!=SpvDimBuffer||expected==customShader::ColorOutput::Unknown||native!=expected){
+  reason="Buffer 的格式与 SPIR-V 纹素数值类型不符";return false;
+ }
+ const auto ready=device.iniBuffers.find(asset);
+ if(ready==device.iniBuffers.end()||!ready->second.buffer){reason="类型化 Buffer 尚未就绪";return false;}
+ if(ready->second.texelError){reason=ready->second.texelError;return false;}
+ if(!ready->second.texelView){
+  device.pendingTexelViews.insert(asset);reason="Vulkan BufferView 正在准备";return false;
+ }
+ buffer=ready->second.buffer;view=ready->second.texelView;
+ command.pinBuffer(buffer);
+ return true;
 }
 bool validateIniGeometry(const ms::vkcap::RenderDraw& draw,const IniGeometry* index,
                          const std::map<unsigned,VertexFormat>& formats,
@@ -5392,7 +5459,12 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    const auto at=issued.bindings.find(slot);
    return at==issued.bindings.end()?migoto::Ref{}:at->second;
   };
-  auto& [view,sampler,buffer,range,layout]=values[i];
+  auto& [view,sampler,buffer,range,layout,texels]=values[i];
+  if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER){
+   const auto ref=resource("t",0);
+   if(!bindTexelBuffer(device,command,data,ref,row.resource,buffer,texels,reason))return false;
+   continue;
+  }
   if(type==UBO||type==SSBO){
    const auto ref=type==UBO?resource("cb",512):write?resource("u",256):resource("t",0);
    const auto needed=type==UBO?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -6285,8 +6357,13 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       }
       return selected;
      };
-     auto& [view,sampler,buffer,range,layout]=values[i];
+     auto& [view,sampler,buffer,range,layout,texels]=values[i];
      reason="CustomShader set="+std::to_string(variant.set)+" binding="+number+" 未找到兼容的 INI 资源";
+     if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER){
+      const auto ref=resource("t");
+      if(!bindTexelBuffer(device,bind,*program.original,ref,row.resource,buffer,texels,reason))return false;
+      continue;
+     }
      if(type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER||type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE){
       const auto ref=resource("t");
       if(ref.kind==migoto::Ref::Attachment){
@@ -7450,6 +7527,29 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
  return std::make_shared<const std::vector<migoto::IniFile>>(
   std::vector<migoto::IniFile>{{"GIBox\\TexFxEffects.ini",std::move(source),true,true}});
 }
+bool publicBufferFile(const std::string& file,const migoto::ResourceDef& resource,bool inlined){
+ if(inlined){
+  const auto prefix=std::string_view("public-buffers/");
+  if(!resource.values.count("data")||file.size()<=prefix.size()+4||file.compare(0,prefix.size(),prefix))return false;
+  const auto number=std::string_view(file).substr(prefix.size(),file.size()-prefix.size()-4);
+  return file.compare(file.size()-4,4,".bin")==0&&number.find_first_not_of("0123456789")==number.npos;
+ }
+ const auto filename=resource.values.find("filename");
+ if(filename==resource.values.end()||!migoto::startsWith(file,"sources/")||file.find_first_of("\\:")!=file.npos)return false;
+ const auto path=std::filesystem::path(file);
+ if(path.lexically_normal().generic_string()!=file||
+    std::any_of(path.begin(),path.end(),[](const auto& segment){return segment==".."||segment==".";}))return false;
+ auto source=migoto::trim(filename->second," \t\"");
+ auto definition=resource.path;
+ std::replace(source.begin(),source.end(),'\\','/');
+ std::replace(definition.begin(),definition.end(),'\\','/');
+ if(source.empty()||source.front()=='/'||source.find(':')!=source.npos)return false;
+ const auto relative=migoto::lower(file.substr(8));
+ const auto matches=[&](const std::filesystem::path& name){
+  return migoto::lower(name.lexically_normal().generic_string())==relative;
+ };
+ return matches(std::filesystem::path(definition).parent_path()/source)||matches(source);
+}
 std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,const LibraryPacks& libraries){
  const auto key=std::make_tuple(shared,libraries[0].stamp,libraries[1].stamp);
  static thread_local std::tuple<std::string,std::string,std::string> cachedKey;
@@ -7485,27 +7585,37 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  for(const auto& pack:libraries){
   if(!pack.storage||pack.manifest.at("gpuComponent").number!=2)continue;
   for(const auto& item:pack.manifest.at("gpuPublicAssets").array){
-   const auto& inlineData=item.at("inline");
-   if(texdiag::str(item,"kind")!="buffer"||inlineData.type!=Json::Bool||!inlineData.boolean)continue;
+   if(texdiag::str(item,"kind")!="buffer")continue;
+   const bool inlined=item.at("inline").type==Json::Bool&&item.at("inline").boolean;
    const auto name=migoto::lower(texdiag::str(item,"resource"));
    const auto* resource=program->prepared->resourceDefinition(name);
-   if(!resource||!resource->values.count("data")||cpuBuffers->count(name))continue;
+   if(!resource||program->buffers.count(name))continue;
    auto definition=texdiag::str(item,"definition");
    std::replace(definition.begin(),definition.end(),'/','\\');
    if(migoto::lower(definition)!=migoto::lower(resource->path)||
       std::none_of(pack.files.begin(),pack.files.end(),[&](const auto& file){return migoto::lower(file.ini.path)==migoto::lower(definition);}))continue;
    const auto file=texdiag::str(item,"file");
    const auto size=texdiag::num(item,"bytes",0);
-   constexpr auto prefix=std::string_view("public-buffers/");
-   const auto number=std::string_view(file).substr(std::min(prefix.size(),file.size()));
-   if(!migoto::startsWith(file,"public-buffers/")||number.size()<5||
-      number.substr(number.size()-4)!=".bin"||number.substr(0,number.size()-4).find_first_not_of("0123456789")!=number.npos||
-      size<=0||size>65536||bufferBytes+size>256u<<10)continue;
+   if(!publicBufferFile(file,*resource,inlined)||size<=0||size>65536||bufferBytes+size>256u<<10)continue;
    try{
-    auto bytes=read(pack.storage->dir+"/"+file,size_t(size));
-    require(bytes.size()==size_t(size),"公共 Buffer 快照大小变化");
-    bufferBytes+=bytes.size();
-    cpuBuffers->emplace(name,std::make_shared<const Bytes>(std::move(bytes)));
+    auto asset=std::make_shared<IniGeometry>();
+    const auto root=std::filesystem::canonical(pack.storage->dir);
+    const auto payload=std::filesystem::canonical(root/file);
+    const auto relative=payload.lexically_relative(root);
+    require(!relative.empty()&&*relative.begin()!="..","公共 Buffer 文件超出共享组件目录");
+    asset->bytes=read(payload.string(),size_t(size));
+    require(asset->bytes.size()==size_t(size),"公共 Buffer 快照大小变化");
+    const auto type=resource->values.find("type");
+    if(type==resource->values.end()||migoto::lower(type->second)=="buffer"){
+     auto format=migoto::lower(texdiag::str(item,"format"));
+     if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
+     asset->typedFormat=iniBufferFormat(format);
+     asset->stride=vertexFormatBytes(asset->typedFormat);
+     asset->texels=asset->stride&&size%asset->stride==0;
+    }
+    bufferBytes+=asset->bytes.size();
+    cpuBuffers->emplace(name,std::shared_ptr<const Bytes>(asset,&asset->bytes));
+    program->buffers.emplace(name,PublicIni::Buffer{std::move(definition),std::move(asset)});
    }catch(const std::exception& ex){program->prepared->diag.add(migoto::Diagnostic::Notice,name,ex.what());}
   }
  }
@@ -7902,7 +8012,7 @@ struct TextureImport {
       if(format=="r16_uint"||format=="57"){geometry->indexWidth=2;}
       if(format=="r32_uint"||format=="42"){geometry->indexWidth=4;}
       if(!format.empty()&&format!="unknown"&&format!="0"){
-       geometry->typedFormat=iniVertexFormat(format);
+       geometry->typedFormat=iniBufferFormat(format);
        require(geometry->typedFormat!=VK_FORMAT_UNDEFINED,"资源格式尚无已验证的 Vulkan 对应");
       }
       const auto stride=value("stride");
@@ -7911,6 +8021,7 @@ struct TextureImport {
        require(parsed.ec==std::errc{}&&parsed.ptr==stride.data()+stride.size()&&geometry->stride>0&&geometry->stride<=2048,
                "顶点 stride 无效");
       }else{geometry->stride=vertexFormatBytes(geometry->typedFormat);}
+      geometry->texels=geometry->stride&&geometry->stride==vertexFormatBytes(geometry->typedFormat);
       require(!geometry->indexWidth||geometry->indexWidth==geometry->stride,
               "缺少已验证的 stride 或 R16_UINT / R32_UINT");
       const auto size=texdiag::num(row,"bytes",0);
@@ -7948,6 +8059,13 @@ struct TextureImport {
    for(const auto& pack:libraries){
     if(std::any_of(componentPaths.begin(),componentPaths.end(),[&](const auto& entry){return entry.second==&pack;})){
      addResources(pack.manifest,pack.parsed,pack.storage,&pack);
+    }
+   }
+   if(original.publicIni)for(const auto& [name,buffer]:original.publicIni->buffers){
+    const auto definition=resource(name);
+    if(definition!=verifier.resources.end()&&componentPaths.count(definition->second.path)&&
+       migoto::lower(definition->second.path)==migoto::lower(buffer.definition)){
+     original.buffers.emplace(definition->first,buffer.asset);
     }
    }
    require(!needed.empty()||!original.images.empty()||!original.buffers.empty()||!original.customShaders.empty(),"没有可用的 INI 资源文件");

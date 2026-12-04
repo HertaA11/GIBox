@@ -135,7 +135,8 @@ final class TextureMod {
             for (Object raw : (List<?>) doc.get("resources")) {
                 if(textures.size()==256){log.append("转换包已达到 256 张贴图，其余贴图未导入\n");break;}
                 @SuppressWarnings("unchecked") Map<String, Object> r = (Map<String, Object>) raw; String name = (String) r.get("name");
-                if(r.get("file") instanceof String&&TextureIni.geometryAsset((String)r.get("file")))continue;
+                if((ini!=null&&ini.bufferResource(name))||
+                   (r.get("file") instanceof String&&TextureIni.geometryAsset((String)r.get("file"))))continue;
                 if (!Boolean.TRUE.equals(r.get("exists"))) { log.append("贴图 ").append(name).append(" 没有文件").append(r.get("error") == null ? "" : "：" + r.get("error")).append("，跳过引用它的规则\n"); continue; }
                 try {
                     File f = ini!=null&&ini.files.containsKey(name)?ini.files.get(name):TextureDiag.resolve(base, (String) r.get("file"));

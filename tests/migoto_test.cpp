@@ -274,10 +274,15 @@ static void publicComponents(){
   {"Libraries\\One.ini","namespace = Public\n[CommandListFirst]\nrun = CustomShaderPass\n"
     "[CustomShaderPass]\nx70 = 1\ndraw = 3,0\nx70 = 2\ndraw = 3,0\n"
     "[CommandListFilter]\nx70 = ps\ndraw = 3,0\n",true},
-  {"Libraries\\Two.ini","namespace = Public\n[CommandListCopy]\nhandling = skip\nrun = BuiltInCommandListMissing\n",true}
+  {"Libraries\\Two.ini","namespace = Public\n[Constants]\nglobal $enabled = 0\n"
+     "[KeyReady]\nkey = x\ntype = toggle\n$enabled = 1\n"
+     "[KeyMissingHost]\nkey = y\ntype = cycle\n$enabled = 0,1\n$pc_master = 0,1\n"
+     "[CommandListCopy]\nhandling = skip\nrun = BuiltInCommandListMissing\n",true}
  };
  Engine e;e.load(files,true);e.start();
  CHECK_EQ(e.diag.count(Diagnostic::Limitation),size_t(0));
+ CHECK_EQ(e.diag.count(Diagnostic::Warning),size_t(0));
+ CHECK_EQ(e.keys.size(),size_t(1));
  auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});
  draw.shaderParams=true;draw.live=true;
  const auto result=e.draw(draw);

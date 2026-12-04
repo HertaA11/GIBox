@@ -533,6 +533,7 @@ static void defaultLibraryPackTrial(){
   const auto& formatText=pack.shaders.at({"customshader\\gimiv8\\formattext","cs"})->bindings;
   assert((formatText.localSize==std::array<uint32_t,3>{1,1,1}));
   assert(formatText.resources.at({0,113}).type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+  assert(formatText.resources.at({0,113}).sampledScalar==VK_FORMAT_R32_UINT);
   assert(formatText.resources.at({0,114}).readOnly);
   assert(formatText.resources.at({0,256}).type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!formatText.resources.at({0,256}).readOnly);
   assert(formatText.resources.at({0,256}).structureStride==16);
@@ -545,6 +546,12 @@ static void defaultLibraryPackTrial(){
   };
   const auto program=publicIniProgram("fixture/default-public-libraries",libraries);
   assert(program==publicIniProgram("fixture/default-public-libraries",libraries));
+  const auto& guide=program->buffers.at("resource\\gimiv8\\userguide").asset;
+  assert(guide->texels&&guide->typedFormat==VK_FORMAT_R8_UINT&&guide->stride==1&&guide->bytes.size()>=4);
+  assert(std::string(guide->bytes.begin(),guide->bytes.begin()+4)=="Gens");
+  const auto& params=program->buffers.at("resource\\gimiv8\\userguideparams").asset;
+  assert(!params->texels&&params->bytes.size()==72);
+  assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;
   auto engine=publicLogic(device,program);
   const auto* textPosition=engine->resourceDefinition("resource\\gimiv8\\textposition");

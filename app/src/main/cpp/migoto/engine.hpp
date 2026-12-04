@@ -1417,7 +1417,17 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
   }
  }
  for(auto& kv:overrides)std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return a.priority!=b.priority?a.priority<b.priority:a.name<b.name;});
- for(auto* s:ini.withPrefix("Key"))parseKey(*s);}
+ for(auto* section:ini.withPrefix("Key")){
+  const auto first=diag.list.size(),keyCount=keys.size();
+  parseKey(*section);
+  if(!libraryPaths.count(section->path))continue;
+  // Public libraries can include PC-only hotkeys. Keep their unrelated commands and resources available.
+  const auto diagnostics=diag.list.begin()+first;
+  if(std::any_of(diagnostics,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;})){
+   keys.resize(keyCount);
+   for(auto it=diagnostics;it!=diag.list.end();++it){it->level=Diagnostic::Notice;}
+  }
+ }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
  for(auto& kv:globals)kv.second.value=initial[kv.first];
