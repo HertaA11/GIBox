@@ -404,6 +404,7 @@ public:
 
  // ---- loading
  bool referenceOnly=false;
+ bool executeShaderLists=false;
  bool hasRuntimeResources=false;
  bool hasStoreCommands=false;
  std::array<ListSection*,2> texFxDrawLists{};
@@ -411,7 +412,12 @@ public:
  Var* texFxOutlineOverride=nullptr;
  std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
  std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
- void load(const std::vector<IniFile>& files,bool vulkanShaders=false);
+ void readSections(const std::vector<IniFile>& files);
+ enum class LoadMode { Legacy, ModelGeometry, Vulkan };
+ void load(const std::vector<IniFile>& files,LoadMode mode);
+ void load(const std::vector<IniFile>& files,bool vulkanShaders=false){
+  load(files,vulkanShaders?LoadMode::Vulkan:LoadMode::Legacy);
+ }
  ShaderRegexInputs regexInputs(const std::map<std::string,Ref>& bindings)const{
   ShaderRegexInputs result;
   for(size_t i=0;i<result.textures.size();i++){
@@ -1143,7 +1149,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
  if(key=="run"){
   if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->where=where;c->line=line.raw;
-   if(!referenceOnly){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
+   if(!executeShaderLists){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
    else{c->target=listSection(val,ns);}
    add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){
@@ -1347,16 +1353,23 @@ inline void Engine::parseKey(const Section& s){
    parseCondition(p,at(cond,i));parseRun(p,at(run,i));k.presets.push_back(std::move(p));}}
  keys.push_back(std::move(k));}
 
-inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
- referenceOnly=vulkanShaders;
+inline void Engine::readSections(const std::vector<IniFile>& files){
  ini.diag=&diag;
- for(auto& f:files)ini.add(f,[this](const std::string& cond,const std::string& ns){bool ok;float v=staticValue(lower(cond),ns,"include 条件",ok);return ok&&v!=0;});
+ for(const auto& file:files){
+  ini.add(file,[this](const std::string& cond,const std::string& ns){bool ok;float v=staticValue(lower(cond),ns,"include 条件",ok);return ok&&v!=0;});
+ }
+}
+inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
+ const bool vulkanShaders=mode==LoadMode::Vulkan;
+ executeShaderLists=mode!=LoadMode::Legacy;
+ referenceOnly=vulkanShaders;
+ readSections(files);
  std::set<std::string> libraryPaths,regexNamespaces;
  if(vulkanShaders){for(const auto& file:files){if(file.library){libraryPaths.insert(file.path);}}}
  std::vector<Line> constants;parseConstantsGlobals(constants);
  // Every command list section exists before any is parsed, so a run may name one defined later.
  for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||
-  (!vulkanShaders&&(istarts(s.name,"ShaderOverride")||customShaderSection(s.name)))||istarts(s.name,"ShaderRegex")||istarts(s.name,"Clear"))continue;
+  (!vulkanShaders&&istarts(s.name,"ShaderOverride"))||(!executeShaderLists&&customShaderSection(s.name))||istarts(s.name,"ShaderRegex")||istarts(s.name,"Clear"))continue;
   auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;lists[kv.first]=std::move(ls);}
  for(const auto& file:files)if(file.texFxLifecycle){
   const auto projected=[&](const char* name)->ListSection*{
@@ -1404,6 +1417,10 @@ inline void Engine::load(const std::vector<IniFile>& files,bool vulkanShaders){
   const auto before=diag.list.size();
   parseList(ls,s->lines,texture||shader?overrideKeys():std::set<std::string>());
   if(texture)parseTextureOverride(*s,ls);
+  if(executeShaderLists&&customShaderSection(s->name)&&diag.list.size()>before){
+   const auto problem=std::find_if(diag.list.begin()+before,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;});
+   if(problem!=diag.list.end()){ls.pre.unavailable=ls.post.unavailable=problem->where+"："+problem->message;}
+  }
   if(libraryPaths.count(s->path)){
    const auto problem=std::find_if(diag.list.begin()+before,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;});
    if(problem!=diag.list.end()){

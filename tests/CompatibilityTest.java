@@ -192,6 +192,17 @@ public final class CompatibilityTest {
         long ic=0,id=0;for(Object x:Json.arr(Json.obj(Json.read(new File(c,"model.json"),4L<<20),"m").get("parts"),"parts",1,4))ic+=Fixtures.number(Json.obj(x,"p"),"indices");
         for(Object x:Json.arr(Json.obj(Json.read(new File(d,"model.json"),4L<<20),"m").get("parts"),"parts",1,4))id+=Fixtures.number(Json.obj(x,"p"),"indices");
         ok(both.toString().contains("与转换器自己的求值不同，按 3dm 后端转换")&&both.toString().contains("3dm 后端有、旧求值没有：CitlaliBody count=auto start=0 ib=CitlaliBody.ib")&&ic==id+6,"the IB-level auto draw is drawn for the part too, as on PC: "+ic+" vs "+id+"\n"+both);
+        String nested=text.replace("drawindexed = auto", "run = CustomShaderOuter")
+            +"\n[CustomShaderOuter]\ncull = none\nrun = CustomShaderInner\n"
+            +"[CustomShaderInner]\nblend = add one one\npost drawindexed = auto\n";
+        File nestedSrc=GimiPatternsTest.mod(base,"nested-shader",nested),nestedOut=new File(base,"nested-shader-out");
+        StringBuilder nestedLog=new StringBuilder();
+        ModelConverter.convert(nestedSrc,null,nestedOut,10000107,new ModelConverter.Options().core(core),DECODE,nestedLog);
+        Map<String,Object> nestedModel=Json.obj(Json.read(new File(nestedOut,"model.json"),4L<<20),"nested model");
+        ok(nestedLog.toString().contains("由逻辑核心按 XXMI")&&nestedModel.containsKey("logic")&&
+            String.valueOf(pa).equals(String.valueOf(nestedModel.get("parts")))&&
+            Arrays.equals(Files.readAllBytes(new File(a,"model.bin").toPath()),Files.readAllBytes(new File(nestedOut,"model.bin").toPath())),
+            "the converter must retain nested shader geometry and live INI: "+nestedLog);
         // An outfit model (every outfit) and a frame animation (every frame): the same model either way, and the
         // logic data the game side matches against.
         String outfit=GimiPatternsTest.ini("global $look = 0\n","if $look == 1\nvb0 = ResourceNextPosition\nendif\n","","")+"[ResourceNextPosition]\nstride = 40\nfilename = Next.buf\n[KeyLook]\nkey = 1\ntype = cycle\n$look = 0,1\n";

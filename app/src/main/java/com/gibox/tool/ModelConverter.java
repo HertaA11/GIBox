@@ -106,7 +106,7 @@ public final class ModelConverter {
         Section section(String n) { Section s=sections.get(lower(n));check(s!=null,"缺少段："+n);return s; }
         final LinkedHashSet<String> external=new LinkedHashSet<>();
         /** External calls cannot bind this mod's buffers. Known texture-reference conventions are handled below. */
-        Section run(String n) { Section s=sections.get(lower(n.trim()));if(s==null){check(lower(n.trim()).startsWith("commandlist"),"缺少段："+n);external.add(n.trim());}return s; }
+        Section run(String n) { Section s=sections.get(lower(n.trim()));if(s==null){check(lower(n.trim()).startsWith("commandlist")||customShaderName(n)&&n.contains("\\"),"缺少段："+n);external.add(n.trim());}return s; }
         /** if / else / endif lines 3DMigoto does not act on (CommandList.cpp): an endif, else or else if with no open
          *  if ("endif missing if": the line is dropped), and an if that never gets its endif with its else lines ("if
          *  missing endif": a no-op, the lines after it stay in the list and always run). */
@@ -172,6 +172,17 @@ public final class ModelConverter {
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
     private static boolean unbound(String name){return name==null||name.equalsIgnoreCase("null");}
     private static boolean nnFix(String name){return lower(name.trim()).equals("commandlist\\global\\orfix\\nnfix");}
+    private static boolean customShaderName(String name){
+        String key=lower(name.trim());
+        return key.startsWith("customshader")||key.startsWith("builtincustomshader");
+    }
+    private static boolean callsShader(Ini ini){
+        for(Section section:ini.sections.values())for(String line:section.lines){
+            String[] entry=kv(line);
+            if(entry!=null&&(entry[0].equals("run")||entry[0].equals("pre run")||entry[0].equals("post run"))&&customShaderName(entry[1]))return true;
+        }
+        return false;
+    }
     private static boolean texFxComponent(String name){return lower(name.trim()).matches("commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?");}
     private static boolean texFxArgument(String key){return key.matches("\\$\\\\texfx\\\\_[123]");}
     private static void componentDraw(Map<String,String> bindings,List<Draw> draws,String part){
@@ -243,7 +254,17 @@ public final class ModelConverter {
     /** A drawindexed argument: a number or an expression of the variables, as 3DMigoto takes them. */
     private static int drawArgument(String text,Map<String,Integer> vars){long n=new Expr(text.trim(),vars).eval();check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);return (int)n;}
     private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
-        check(depth<16,"CommandList 递归过深");for(String l:ini.active(s,vars)){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
+        check(depth<16,"CommandList 递归过深");
+        List<String> lines=ini.active(s,vars);
+        if(customShaderName(s.name)){
+            List<String> ordered=new ArrayList<>(lines.size()),post=new ArrayList<>();
+            for(String line:lines){
+                if(lower(line).startsWith("post "))post.add(line.substring(5).trim());
+                else ordered.add(lower(line).startsWith("pre ")?line.substring(4).trim():line);
+            }
+            ordered.addAll(post);lines=ordered;
+        }
+        for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
             else if(k.startsWith("resource\\gimi\\"))namedMaterialRef(bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
             else if(texFxArgument(k)){long n=new Expr(v,vars).eval();check(n>=0&&n<=Integer.MAX_VALUE,"TexFx 绘制参数越界");bindings.put(k,Long.toString(n));}
@@ -279,7 +300,9 @@ public final class ModelConverter {
     private static Resource stream(Map<String,Resource> rs,Map<String,String> bindings,int kind){Resource r=localStream(rs,bindings,kind);if(r==null&&(kind==0||kind==2))r=localStream(rs,bindings,3);check(r!=null,"缺少 "+streamName(kind)+" 顶点流");return r;}
     private static boolean declaresDraw(Ini ini,Section s,Set<String> visited){
         if(!visited.add(lower(s.name)))return false;
-        for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("drawindexed"))return true;if(a[0].equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
+        for(String l:s.lines){String[] a=kv(l);if(a==null)continue;String command=a[0];
+            if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
+            if(command.equals("drawindexed"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
         return false;
     }
     static final class Evaluated {
@@ -1678,8 +1701,11 @@ public final class ModelConverter {
                 else if(MATERIAL_CALLS.containsKey(call))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap 按名称对应颜色、光照和法线贴图（").append(x).append(" 由 GIMI 提供）\n");
                 else if(call.equals("commandlist\\texfx\\t")||call.equals("commandlist\\texfx\\transparency"))
                     log.append("TexFx 命令由 Vulkan 实时 INI 处理：").append(x).append('\n');
+                else if(call.contains("\\")&&!texFxComponent(x))log.append("外部命令由实时 INI 查找公共组件：").append(x).append('\n');
                 else if(!texFxComponent(x))log.append("已忽略外部 CommandList：").append(x).append('\n');
             }
+            boolean localShaderCalls=callsShader(ini);
+            boolean shaderLogic=localShaderCalls||ini.external.stream().anyMatch(call->call.contains("\\")&&!MATERIAL_CALLS.containsKey(lower(call)));
             ini.external.clear();
             for(String note:ini.compatibility)log.append(note).append('\n');
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
@@ -1699,7 +1725,8 @@ public final class ModelConverter {
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
                 log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换；打开实验开关“逻辑核心驱动”时，进游戏由逻辑核心按真实时间和 App 里的按键选择款式；关闭时按款式表手动切换。原因：").append(driven).append('\n');}
-            if(!shown.isEmpty()||!effectAssets.isEmpty()){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+                else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
             if(replaceWhen!=null){manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质；此模型需要支持格式 3 的 GIBox\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

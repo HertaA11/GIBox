@@ -460,7 +460,9 @@ struct IniGeometry {
  }
 };
 using IniGeometryAsset=std::shared_ptr<const IniGeometry>;
+using ModelShaderStates=std::map<std::string,customShader::ShaderPtr>;
 struct PublicIni {
+ ModelShaderStates modelStates;
  struct Observer {
   std::string section;
   std::vector<ms::vkcap::ResourceMatch> terms;
@@ -684,6 +686,18 @@ struct SharedSkin {
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
  std::map<std::string,unsigned> effectImages;
+ std::shared_ptr<const ModelShaderStates> modelStates;
+ customShader::ShaderPtr modelShader(const std::string& name)const{
+  if(modelStates){
+   auto found=modelStates->find(name);
+   if(found!=modelStates->end())return found->second;
+  }
+  if(publicIni){
+   auto found=publicIni->modelStates.find(name);
+   if(found!=publicIni->modelStates.end())return found->second;
+  }
+  return {};
+ }
  std::string persistFile;
  std::vector<SkinLogicPass> logicPasses;
  std::optional<std::pair<uint32_t,uint32_t>> pcSkinInputs;
@@ -705,7 +719,7 @@ struct SkinLogic {
  std::set<std::string> unsupportedCommands;
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
            const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={},
-           ms::LogicDriver::Source source=ms::LogicDriver::Source::Live,
+           ms::LogicDriver::Source source=ms::LogicDriver::Source::VulkanModel,
            std::shared_ptr<migoto::Engine> publicScope={}):
   SkinLogic(spec,file,effects,source,T().logicState(file,spec->mainNs),std::move(publicScope)){}
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
@@ -2445,6 +2459,10 @@ ShaderPipelines::Cached* queueComputePipeline(TintDevice& device,const TexturePr
  reason="Compute 管线正在后台准备";
  return nullptr;
 }
+bool changesGraphicsPipeline(const customShader::Shader& shader){
+ const auto& state=shader.state;
+ return shader.vertex||shader.fragment||state.blendTouched||state.depthTouched||state.rasterTouched||state.topology;
+}
 VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TextureProgram::Original& program,
                           const std::vector<std::string>& stack,std::string& reason,ShaderPipelines::Cached*& selected,
                           const std::shared_ptr<const customShader::RenderTarget>& target={}){
@@ -2456,8 +2474,7 @@ VkPipeline customPipeline(TintDevice& device,VkPipeline original,const TexturePr
   disabled|=shader->disabledStages;
   if(shader->vertex){disabled&=~VK_SHADER_STAGE_VERTEX_BIT;}
   if(shader->fragment){disabled&=~VK_SHADER_STAGE_FRAGMENT_BIT;}
-  needsPipeline|=bool(shader->vertex||shader->fragment||shader->state.blendTouched||shader->state.depthTouched||
-                      shader->state.rasterTouched||shader->state.topology);
+  needsPipeline|=changesGraphicsPipeline(*shader);
   shaders.push_back(shader);
  }
  if(disabled&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT)){
@@ -4038,7 +4055,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
    const auto& name=T().skinMods[profile];
    if(running==device.logic.end()){
     if(std::none_of(keys.begin(),keys.end(),[&](const auto& key){return key.mod==name;}))continue;
-    const auto source=skin.animated?ms::LogicDriver::Source::Replay:ms::LogicDriver::Source::Live;
+    const auto source=skin.animated?ms::LogicDriver::Source::Replay:ms::LogicDriver::Source::VulkanModel;
     running=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,source,
                                      publicLogic(device,skin.publicIni)).first;
    }
@@ -6936,7 +6953,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  const auto hash=hit.iniHash?hit.iniHash:match.alias;
  if(!hash)return {};
  auto& logic=device.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile,profile.effectLibraries,
-                                     ms::LogicDriver::Source::Live,publicLogic(device,profile.publicIni)).first->second;
+                                     ms::LogicDriver::Source::VulkanModel,publicLogic(device,profile.publicIni)).first->second;
  syncSkinLogic(logic,profile,hit.profile);
  pendingLogic=&logic;
  auto& driver=logic.driver;
@@ -6998,6 +7015,13 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw,&undo);
+ for(const auto& name:result.shaderCalls){
+  const auto shader=profile.modelShader(name);
+  if(!shader||!shader->reason.empty()){
+   report(std::array<std::string,1>{name+"："+(shader?shader->reason:"蒙皮绘制缺少 CustomShader 定义")});
+   return {};
+  }
+ }
  if(auto failure=prepareAttachmentOperations(device,bind,result.clears,result.copies,result.pre,result.total,attachments,result.outputs,result.original);!failure.empty()){
   report(std::array<std::string,1>{std::move(failure)});
   return {};
@@ -7060,7 +7084,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(regexPlanned&&T().skinActive(shared.profile)){
     auto& reported=d.shaders.regexDrawReports;
     for(auto& pass:plan.draws){
-     if(pass.shader.pipeline&&reported.size()<256){
+     if(pass.shader.descriptor.replacement&&reported.size()<256){
       const auto key=std::make_tuple(pass.shader.pipeline,shared.profile,pass.range.start,pass.shader.channels);
       if(reported.find(key)==reported.end()){reported.insert(key);pass.shader.report=true;}
      }
@@ -7170,12 +7194,12 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
     pendingLogic->save(profile.logic->mainNs);
    };
-   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,bool flipped){
+   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,bool flipped,const std::vector<customShader::ShaderPtr>& states={}){
     return planShaderRegex(i->second.first,d,state,inputs,T().skinMods[shared.profile],
      [&](unsigned slot,const std::string& ref)->std::optional<unsigned>{
       const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(flipped?":flip":""));
       return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
-     },flipped);
+     },flipped,states);
    };
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,
@@ -7277,10 +7301,29 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      }
      if(!set&&overlay){plan.overlayUsed=true;}
      RegexDraw shader;
+     std::vector<customShader::ShaderPtr> states;
+     if(!selection.shaderStacks.empty()){
+      for(const auto& name:selection.shaderStacks[rowIndex]){
+       const auto shader=profile.modelShader(name);
+       if(changesGraphicsPipeline(*shader)){states.push_back(shader);}
+      }
+     }
      if(rowIndex<selection.effects.size()&&selection.effects[rowIndex]){
-      shader=shaderFor(selection.effects[rowIndex],row.flippedUv);
+      shader=shaderFor(selection.effects[rowIndex],row.flippedUv,states);
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
+     }
+     if(!shader.pipeline&&!states.empty()){
+      ShaderPipelines::Cached* cached=nullptr;
+      std::string reason;
+      shader.pipeline=queueShaderPipeline(d,state.pipeline,std::move(states),reason,cached);
+      if(!shader.pipeline){
+       if(pendingLogic&&pendingLogic->unsupportedCommands.size()<32&&pendingLogic->unsupportedCommands.insert(reason).second){
+        T().noteTextureEvent("vulkan-ini-unsupported",T().skinMods[shared.profile]+"："+reason);
+       }
+       return;
+      }
+      state.pinPipeline(shader.pipeline);
      }
      plan.draws.push_back({row.range,set?set:originalMaterial,shader});
     }
@@ -7402,7 +7445,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
     if(shader.pipeline){
      const auto& descriptor=shader.descriptor;
      tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,shader.pipeline);
-     bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,descriptor.extraLayout,descriptor.index,1,&descriptor.replacement,0,nullptr);
+     if(descriptor.replacement){bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,descriptor.extraLayout,descriptor.index,1,&descriptor.replacement,0,nullptr);}
     }
     draw(c,indices,instances,start,base,firstInstance);
     if(shader.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
@@ -7811,6 +7854,25 @@ Bytes readPublicAsset(const SkinImageFile& storage,const std::string& file,size_
  require(bytes.size()==size,"公共资源快照大小变化");
  return bytes;
 }
+ModelShaderStates modelShaderStates(const migoto::IniSet& ini){
+ ModelShaderStates states;
+ for(const auto& [key,section]:ini.sections){
+  if(!migoto::customShaderSection(key))continue;
+  auto shader=std::make_shared<customShader::Shader>();
+  shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
+  try{
+   shader->state=customShader::parseState(section);
+   for(const auto& line:section.lines){
+    const auto stage=migoto::lower(line.key);
+    if(stage=="vs"||stage=="ps"||stage=="cs"){
+     throw std::runtime_error("蒙皮绘制尚未接入该着色器阶段："+line.raw);
+    }
+   }
+  }catch(const std::exception& error){shader->reason=error.what();}
+  states.emplace(key,std::move(shader));
+ }
+ return states;
+}
 std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,const LibraryPacks& libraries){
  const auto key=std::make_tuple(shared,libraries[0].stamp,libraries[1].stamp);
  static thread_local std::tuple<std::string,std::string,std::string> cachedKey;
@@ -7841,6 +7903,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  if(program->files.empty())return {};
  program->prepared=std::make_shared<migoto::Engine>();
  program->prepared->load(program->files,true);
+ program->modelStates=modelShaderStates(program->prepared->ini);
  auto cpuBuffers=std::make_shared<migoto::CpuBuffers>();
  size_t bufferBytes=0,imageBytes=0;
  for(const auto& pack:libraries){
@@ -8691,8 +8754,16 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
      ?std::make_shared<const LogicSpec>(model.logic):nullptr;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
  std::shared_ptr<const PublicIni> publicIni;
+ std::shared_ptr<const ModelShaderStates> modelStates;
  std::map<std::string,unsigned> effectImages;
  if(logic){
+  if(std::any_of(logic->files.begin(),logic->files.end(),[](const auto& f){return migoto::lower(f.text).find("customshader")!=std::string::npos;})){
+   std::vector<migoto::IniFile> files;
+   for(const auto& file:logic->files){files.push_back({file.ns,file.text});}
+   migoto::Engine definitions;
+   definitions.readSections(files);
+   modelStates=std::make_shared<const ModelShaderStates>(modelShaderStates(definitions.ini));
+  }
   const auto shared=std::filesystem::path(dir).parent_path().parent_path().string();
   const auto& libraries=loadIniLibraries(shared,libraryStamp(shared));
   const bool effects=!model.shaderTextures.empty()||
@@ -8730,7 +8801,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    for(const auto& rule:source){skin.logicPasses[rule.slot]=findSkinLogicPass(*logic,rule);}
    if(std::any_of(skin.logicPasses.begin(),skin.logicPasses.end(),[](const auto& pass){return pass.pass!=nullptr;})){
     skin.logic=logic;skin.persistFile=persistFile;
-    skin.publicIni=publicIni;
+    skin.publicIni=publicIni;skin.modelStates=modelStates;
     skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }

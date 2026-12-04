@@ -949,6 +949,7 @@ static void tintTrial(){
  std::string ini=R"ini(
 [Constants]
 global $ready = 0
+global $scope = 0
 global persist $mode = 0
 [Present]
 $ready = 1
@@ -963,8 +964,24 @@ $mode = 1
 [CommandListReplacement]
 ResourceGame = ref ib
 ib = ResourceMod
-drawindexed = 6, 0, 0
+if $scope == 1
+ run = CustomShaderOuter
+else if $scope == 2
+ run = CustomShaderStage
+else
+ drawindexed = 6, 0, 0
+endif
 ib = ResourceGame
+[CustomShaderOuter]
+cull = none
+run = CustomShaderInner
+[CustomShaderInner]
+blend = add one one
+post drawindexed = 6, 0, 0
+[CustomShaderStage]
+ps = Other.hlsl
+$mode = 1
+drawindexed = 6, 0, 0
 [CommandListAfter]
 ib = ResourceMod
 if $mode == 1
@@ -1029,6 +1046,32 @@ endif
  logicOnQueuePresent(queue,nullptr);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,14,101,200,201,26226,204,204,2000,23,101,200,201}));
+ // The live model draws with both nested states, restores the caller pipeline, and issues its post draw.
+ auto& driver=dev.logic.at(logic.get()).driver;
+ profile.modelStates=std::make_shared<const ModelShaderStates>(ms::vkhook::modelShaderStates(driver.core().ini));
+ const auto outer=profile.modelShader("customshaderouter"),inner=profile.modelShader("customshaderinner");
+ assert(outer&&inner&&outer->state.rasterTouched&&inner->state.blendTouched);
+ auto recipe=std::make_shared<customShader::Graphics>();
+ dev.shaders.originals[p]=recipe;
+ assert(driver.set("$scope",1));
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226})&&!dev.shaders.pending.empty());
+ const auto& requested=dev.shaders.pending.back();
+ assert((requested.shaders==std::vector<customShader::ShaderPtr>{outer,inner}));
+ auto& cached=dev.shaders.cached.at(requested.key);
+ cached.done=true;cached.variant.handle=fake<VkPipeline>(551);
+ tintCmdBindPipeline=+[](VkCommandBuffer,VkPipelineBindPoint point,VkPipeline pipeline){
+  assert(point==VK_PIPELINE_BIND_POINT_GRAPHICS);call.push_back(gpuHandle(pipeline));
+ };
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{204,204,2000,551,14,3,101,200,201,26226,204,204,2000,23,101,200,201}));
+ assert(state.gpuPipelines.count(fake<VkPipeline>(551)));
+ assert(driver.set("$scope",2));call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ const auto warnings=T().takeTextureEvents();
+ assert(std::any_of(warnings.begin(),warnings.end(),[](const auto& event){
+  return event.first=="vulkan-ini-unsupported"&&event.second.find("ps = Other.hlsl")!=std::string::npos;
+ }));
  std::cout<<"Vulkan draw replacement: PASS (scoped textures, skinned vertex and index rebind, queue ownership, restoration and master switch)\n";
 }
 static void ordinaryTextureTrial(){

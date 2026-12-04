@@ -73,8 +73,9 @@ inline std::string logicPersistText(const std::string& main,const std::map<std::
 
 class LogicDriver {
 public:
- enum class Source {Replay,Live};
+ enum class Source {Replay,Live,VulkanModel};
  struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
+                  std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};};
  using Bindings=std::map<std::string,migoto::Ref>;
@@ -89,7 +90,7 @@ public:
   std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
   files.insert(files.end(),libraries.begin(),libraries.end());
   engine.linkPublic(std::move(publicScope));
-  engine.materialCalls=spec.materialCalls;engine.load(files);engine.start(persisted);
+  engine.materialCalls=spec.materialCalls;engine.load(files,source==Source::VulkanModel);engine.start(persisted);
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
@@ -101,8 +102,9 @@ public:
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
  RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
   auto r=engine.draw(d,undo);
-  if(!r.customShaders.empty()||!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()||r.unsupported){
+  if(!r.customShaders.empty()||!r.shaderCalls.empty()||!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()||r.unsupported){
    auto problems=std::move(r.unsupportedCommands);
+   for(const auto& shader:r.shaderCalls){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}
    for(const auto& shader:r.customShaders){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}
    if(!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()){problems.push_back("蒙皮关联阶段无法操作绘制附件");}
    if(problems.empty()){problems.push_back("蒙皮关联的 INI 命令无法执行");}
@@ -138,11 +140,16 @@ public:
    };
    return same(result.bindings,d.bindings)&&same(d.bindings,result.bindings);
   };
-  if(!result.customShaders.empty()||(!result.skip&&!sameBindings()))return {};
+  if(!result.customShaders.empty()){
+   LiveDraw fallback;
+   for(const auto& name:result.customShaders){fallback.unsupported.push_back("run = "+name+"：无法执行该 CustomShader 段");}
+   return fallback;
+  }
+  if(!result.skip&&!sameBindings())return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
-  LiveDraw plan;plan.original=!result.skip;
+  LiveDraw plan;plan.original=!result.skip;plan.shaderCalls=std::move(result.shaderCalls);
   std::vector<size_t> precedingDraws;
   if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()){precedingDraws.resize(result.draws.size()+1);}
   for(size_t i=0;i<result.draws.size();i++){
@@ -162,6 +169,7 @@ public:
    }
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
+   if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(std::move(result.draws[i].shaderStack));}
    if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
   }
   if(!precedingDraws.empty()){

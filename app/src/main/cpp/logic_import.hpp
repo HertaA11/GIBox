@@ -57,7 +57,7 @@ inline std::string drawsJson(const std::string& request){
   // parsing the whole INI again).
   // The INIs are loaded once; before each assignment the engine is put back to what start() left: every global and
   // ini param, the slots set outside a draw, and nothing pending (transitions, saves, post lists, notes).
-  migoto::Engine e;e.materialCalls=materialCallsOf(j.at("materialCalls"));e.load(files);e.start();
+  migoto::Engine e;e.materialCalls=materialCallsOf(j.at("materialCalls"));e.load(files,migoto::Engine::LoadMode::ModelGeometry);e.start();
   const auto globals0=e.globals;const auto params0=e.params;const auto context0=e.contextBindings;const auto custom0=e.customResources;const auto notes0=e.diag.list;
   auto one=[&](const Json& vars){
    for(auto& kv:e.globals){auto it=globals0.find(kv.first);if(it!=globals0.end())kv.second=it->second;}
