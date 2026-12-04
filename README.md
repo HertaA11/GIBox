@@ -41,6 +41,8 @@ Buffer 的 `copy_desc` 按源视图的大小创建独立资源，`copy` 将源�
 
 `oN = ref ResourceName` 与 `oD = ref ResourceName` 可以切换到规格兼容的临时附件。规则内保存的原引用可用于恢复，且必须在返回游戏绘制流程前恢复所有输出槽位。`BuiltInCommandListUnbindAllRenderTargets` 可以作为换绑的中间步骤，实际绘制时的槽位布局仍需与管线兼容。原始 INI 和 `model.json` 执行路径都支持这一流程。同一个原版绘制命中独立 INI 换绑计划时，该计划负责这次绘制。
 
+原始 INI 的 `CustomShader` 在执行完 pre 和 post 后恢复调用前的颜色及深度附件，嵌套调用逐层恢复。兼容的单采样临时颜色附件解除输出绑定后，可作为 CustomShader 的独立纹理描述符参与后续合成。规划时会拒绝同一绘制对同一图像的采样与附件写入，相关资源由命令缓冲持有至录制状态释放。此项支持沿用现有离线 SPIR-V 转换包。
+
 `bb`、`SwapChain` 和 `RealSwapChain` 可引用当前子通道唯一的活动交换链颜色附件。在单交换链和可跟踪的本地二进制信号量提交中，`[Present]` 的 pre 列表也能引用即将提交的图像，按 INI 顺序清理或复制。复制要求源图像具备 `TRANSFER_SRC`。交换链销毁会使旧引用失效。
 
 `[Present]` pre 的图形绘制、计算调度、viewport 修改和 `FakeSwapChain` 目前会触发回退。规划失败时原画面照常提交，当前列表中的变量和资源引用一并回滚。现有转换包可以直接使用已支持的指令。

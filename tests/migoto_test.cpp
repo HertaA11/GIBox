@@ -124,6 +124,59 @@ static void customShaders(){
  CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
  CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
 }
+static void customShaderOutputs(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceOuter]
+[ResourceInner]
+[TextureOverrideDraw]
+hash = 33333333
+handling = skip
+run = CustomShaderOuter
+draw = 9, 0
+[CustomShaderOuter]
+o0 = ref ResourceOuter
+draw = 3, 0
+pre run = CustomShaderInner
+post ps-t12 = ref ResourceInner
+post draw = 4, 0
+post ps-t12 = null
+[CustomShaderInner]
+o0 = ref ResourceInner
+draw = 5, 0
+post clear = o0 0.5
+post draw = 6, 0
+)ini"}},true);
+ e.start();
+ const auto game=Ref::attached({7,1});
+ auto outer=Ref::attached({8,2}),inner=Ref::attached({9,3});
+ outer.attachmentLease=std::make_shared<int>(0);
+ inner.attachmentLease=std::make_shared<int>(0);
+ e.customResources={{"resourceouter",outer},{"resourceinner",inner}};
+ auto draw=drawOf({{"ib",Ref::game(0x33333333)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?game:Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](auto view)->std::optional<ImageDimensions>{
+  if(view==game.attachment||view==outer.attachment||view==inner.attachment)return ImageDimensions{32,16,1,1};
+  return {};
+ };
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.clears.size()==1&&result.outputs.size()==4&&result.draws.size()==5);
+ if(result.draws.size()!=5||result.outputs.size()!=4||result.clears.size()!=1)return;
+ const auto& ops=result.outputs;
+ CHECK(ops[0].source==outer&&ops[0].beforeDraw==0&&ops[1].source==inner&&ops[1].beforeDraw==1);
+ CHECK(ops[2].source==outer&&ops[2].beforeDraw==3&&ops[3].source==game&&ops[3].beforeDraw==4);
+ CHECK(result.clears.front().view==inner.attachment&&result.clears.front().order<ops[2].order);
+ const auto& sampled=result.draws.at(3);
+ CHECK(sampled.bindings.at("ps-t12")==inner);
+ CHECK(sampled.outputs.at(0)==outer);
+ CHECK(result.draws.at(4).shaderStack.empty()&&result.draws.at(4).bindings.at("ps-t12").kind==Ref::Null);
+ draw.attachmentAt=[](const std::string&){return Ref{};};
+ const auto missing=e.draw(draw);
+ CHECK(missing.unsupported&&std::any_of(missing.unsupportedCommands.begin(),missing.unsupportedCommands.end(),[](const auto& reason){
+  return reason.find("无法恢复 CustomShader")!=std::string::npos;
+ }));
+}
 static void shaderRegexSnapshots(){
  Engine e;
  e.load({{"",R"ini(
@@ -1024,7 +1077,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

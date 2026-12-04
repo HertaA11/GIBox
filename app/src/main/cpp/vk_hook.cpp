@@ -734,7 +734,7 @@ struct ShaderPipelines {
   customShader::Variant variant;
   uint64_t used=0;
   bool done=false;
-  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize>,tintBindings>;
+  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout>,tintBindings>;
   std::map<Values,TintSet::Cache> descriptors{};
  };
  struct Request {Key key;std::vector<customShader::ShaderPtr> shaders;};
@@ -800,6 +800,7 @@ struct TintDevice {
  std::map<OutputFramebufferKey,attachments::ResumePass> outputFramebufferRequests;
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
  std::set<TemporaryImageKey> temporaryRequests;
+ std::set<VkFormat> filterableTemporaryAttachments;
  uint64_t temporaryImageBytes=0;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
@@ -1603,6 +1604,9 @@ void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_
  }
 }
 void releaseTemporaryImage(VkDevice device,TintDevice& dev,const TextureGpu& image){
+ for(auto& [set,clone]:dev.clones){
+  if(std::find(clone.views.begin(),clone.views.end(),image.view)!=clone.views.end()){clone.valid=false;}
+ }
  dev.targets.views.erase(image.view);
  dev.targets.images.erase(image.image);
  dev.temporaryImageBytes-=image.bytes;
@@ -1723,9 +1727,13 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
   pass.framebuffer={};destroyResumedPass(device,pass);pass.handle={};pass.unavailable=true;
  }
 }
+bool graphicsRecordingQueue(const TintDevice& device,const TintCmd& command){
+ const auto pool=device.families.find(command.pool);
+ return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
+}
 migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,migoto::AttachmentRef source){
- if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands){
+ if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands||!graphicsRecordingQueue(dev,command)){
   return {{},"copy_desc 缺少可验证的非受保护 Vulkan 绘制上下文"};
  }
  const auto spec=dev.targets.temporarySpec(reinterpret_cast<VkImageView>(uintptr_t(source.view)),source.generation);
@@ -1807,6 +1815,12 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
  target.gpu=image;
  target.reference=migoto::Ref::attached({gpuHandle(image.view),captured.generation});
  target.reference.attachmentLease=lease;
+ if(spec.range.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&spec.samples==VK_SAMPLE_COUNT_1_BIT){
+  VkFormatProperties format{};
+  if(const auto query=upGetPhysicalDeviceFormatProperties.load()){query(dev.shaders.physical,spec.format,&format);}
+  constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  if((format.optimalTilingFeatures&required)==required){dev.filterableTemporaryAttachments.insert(spec.format);}
+ }
  dev.temporaryImageBytes+=req.size;
  T().noteTextureEvent("vulkan-ini-temporary-attachment",std::get<1>(job.value())+" "+std::to_string(ci.extent.width)+"x"+
                       std::to_string(ci.extent.height)+" format="+std::to_string(ci.format)+" bytes="+std::to_string(req.size));
@@ -3482,7 +3496,8 @@ const char* transferScopeError(const TintDevice& device,const TintCmd& command){
  }
  if(device.transformFeedback)return "当前设备启用了 Vulkan Transform Feedback，通道状态未跟踪";
  if(unknownConditionalRendering(device))return "当前设备的 Vulkan 条件渲染命令未跟踪";
- if(!device.unprotectedPools.count(command.pool)||command.conditionalRendering||command.openQueries||command.queryStateUnknown){
+ if(!device.unprotectedPools.count(command.pool)||command.conditionalRendering||command.openQueries||command.queryStateUnknown||
+    !graphicsRecordingQueue(device,command)){
   return "当前命令池、查询或条件绘制状态不能拆分渲染通道";
  }
  return nullptr;
@@ -4233,9 +4248,9 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
  std::array<VkWriteDescriptorSet,tintBindings> writes{};
  for(unsigned i=0;i<shader.extra.size();i++){
   const auto& desc=shader.extra[i];
-  const auto [view,sampler,buffer,range]=values[i];
+  const auto [view,sampler,buffer,range,layout]=values[i];
   clone.views[i]=view;clone.samplers[i]=sampler;clone.buffers[i]=buffer;
-  images[i]={sampler,view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};buffers[i]={buffer,0,range};
+  images[i]={sampler,view,layout==VK_IMAGE_LAYOUT_UNDEFINED?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:layout};buffers[i]={buffer,0,range};
   writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,desc.binding,0,1,desc.resource.type,
              view||sampler?&images[i]:nullptr,buffer?&buffers[i]:nullptr,nullptr};
  }
@@ -4364,7 +4379,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
     const auto sampler=samplerFor(binding);
     if(!view){pending=asset?"效果贴图正在上传":"转换包没有对应的效果贴图";break;}
     if(!sampler){pending="原版纹理采样器不可用";break;}
-    values[i]={view,sampler,{},0};
+    values[i]={view,sampler,{},0,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     continue;
    }
    if(binding!=paramsBinding){pending="无法绑定 ShaderRegex 参数";break;}
@@ -4376,7 +4391,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    const auto params=shaderParameters(dev,std::move(bytes));
    const auto gpu=dev.iniBuffers.find(params);
    if(gpu==dev.iniBuffers.end()||!gpu->second.buffer){pending="INI 参数快照正在上传";break;}
-   values[i]={{},{},gpu->second.buffer,gpu->second.size};
+   values[i]={{},{},gpu->second.buffer,gpu->second.size,VK_IMAGE_LAYOUT_UNDEFINED};
    bind.pinBuffer(gpu->second.buffer);
   }
   if(pending){note(effect,pending);continue;}
@@ -4472,13 +4487,9 @@ std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const m
  }
  return {};
 }
-bool bufferRecordingFamily(const TintDevice& device,const TintCmd& command){
- const auto pool=device.families.find(command.pool);
- return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
-}
 migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                    const std::string& name,const migoto::Ref& source){
- if(!device.unprotectedPools.count(command.pool)||!bufferRecordingFamily(device,command)){
+ if(!device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)){
   return {{},"copy_desc 需要在已跟踪的非受保护 Vulkan 图形队列中执行"};
  }
  const auto sourceUsage=iniBufferView(device,source);
@@ -4741,7 +4752,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
    const auto destination=iniBufferView(device,op.destination);
    if(!source||!(*source&VK_BUFFER_USAGE_TRANSFER_SRC_BIT)||!destination||
       !(*destination&VK_BUFFER_USAGE_TRANSFER_DST_BIT)||op.destination.kind!=migoto::Ref::Buffer||
-      src.handle==dst.handle||src.size!=dst.size||!bufferRecordingFamily(device,bind)||!cmdCopyBuffer.load()){
+      src.handle==dst.handle||src.size!=dst.size||!graphicsRecordingQueue(device,bind)||!cmdCopyBuffer.load()){
     return "Vulkan Buffer 复制的来源、目标范围或传输队列已失效";
    }
    if(const char* error=prepareTransfer())return error;
@@ -4977,6 +4988,28 @@ VkShaderStageFlags descriptorStages(const TintSet& set,unsigned binding){
 }
 migoto::BufferRef storeBufferRef(const ResourceBinding& binding){
  return {binding.handle,binding.generation,binding.offset,binding.size};
+}
+const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,const migoto::IssuedDraw& draw,
+                                      const migoto::Ref& ref,VkImageView& view){
+ const auto handle=attachmentView(ref.attachment);
+ const auto* layout=device.targets.describe(handle,ref.attachment.generation);
+ if(!ref.attachmentLease||!layout||!(layout->usage&VK_IMAGE_USAGE_SAMPLED_BIT)||
+    layout->samples!=VK_SAMPLE_COUNT_1_BIT||!graphicsRecordingQueue(device,command)||
+    !device.filterableTemporaryAttachments.count(layout->format)){
+  return "临时图像缺少当前图形队列可采样的 Vulkan 视图或格式";
+ }
+ const auto& sampled=device.targets.views.at(handle);
+ if(sampled.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)return "临时采样仅支持颜色视图";
+ for(const auto& [slot,output]:draw.outputs){
+  if(output.kind!=migoto::Ref::Attachment)continue;
+  const auto target=device.targets.views.find(attachmentView(output.attachment));
+  if(target!=device.targets.views.end()&&sampled.image==target->second.image){
+   return "同一图像不能同时作为 CustomShader 采样输入和活动附件";
+  }
+ }
+ view=handle;
+ command.attachmentPins.insert(ref.attachmentLease);
+ return nullptr;
 }
 void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
                          const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr){
@@ -5558,13 +5591,17 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      noteUnsupportedIni(logic,profile,name+"："+reason);result.passthrough=true;return;
     }
    }
-   const bool strict=selected.skip||!selected.draws.empty()||!selected.clears.empty()||!selected.copies.empty()||!selected.outputs.empty();
+   const bool strict=selected.skip||!selected.draws.empty()||!selected.clears.empty()||!selected.copies.empty()||!selected.outputs.empty()||
+                     std::any_of(selected.bindings.begin(),selected.bindings.end(),[](const auto& binding){
+                      return binding.second.kind==migoto::Ref::Attachment;
+                     });
    auto independent=[&](const auto& bindings){
     return original&&!program.original->buffers.empty()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
      return (entry.first=="ib"||migoto::startsWith(entry.first,"vb"))&&entry.second.kind==migoto::Ref::Mod&&
             program.original->buffers.count(entry.second.resource);
     });
    };
+   std::set<std::string> injectedDescriptorSlots;
    auto resolveBindings=[&](const std::map<std::string,migoto::Ref>& bindings,const ms::vkcap::RenderDraw& pass,
                             bool ownGeometry,
                             std::string& reason)->std::optional<TextureDraw>{
@@ -5583,6 +5620,10 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(!original&&ref.kind!=migoto::Ref::Mod)continue;
      if(original&&program.original->shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))continue;
      const auto target=targets.find(slot);
+     if(target==targets.end()&&ref.kind==migoto::Ref::Null&&injectedDescriptorSlots.count(slot))continue;
+     if(ref.kind==migoto::Ref::Attachment){
+      reason=slot+"：临时颜色图像需要 CustomShader 的独立纹理描述符";return {};
+     }
      if(original&&gimiTextureSlot(slot)){
       if(!strict&&target==targets.end())continue;
       if(target!=targets.end()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
@@ -5766,36 +5807,46 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      const auto type=row.resource.type;
      const auto number=std::to_string(row.binding);
      auto resource=[&](const char* suffix){
-      std::string name;
+      migoto::Ref selected;
       for(const auto& [stage,prefix]:std::array<std::pair<VkShaderStageFlagBits,const char*>,2>{{
            {VK_SHADER_STAGE_VERTEX_BIT,"vs-"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ps-"}}}){
        if(!(row.stages&stage))continue;
        const auto slot=std::string(prefix)+suffix+number;
        const auto at=remaining.find(slot);
        if(at==remaining.end())continue;
-       if(at->second.kind!=migoto::Ref::Mod||(!name.empty()&&name!=at->second.resource))return std::string{};
-       name=at->second.resource;remaining.erase(at);
+       if(at->second.kind==migoto::Ref::None||(selected.kind!=migoto::Ref::None&&selected!=at->second))return migoto::Ref{};
+       selected=at->second;remaining.erase(at);
+       injectedDescriptorSlots.insert(slot);
       }
-      return name;
+      return selected;
      };
-     auto& [view,sampler,buffer,range]=values[i];
+     auto& [view,sampler,buffer,range,layout]=values[i];
      reason="CustomShader set="+std::to_string(variant.set)+" binding="+number+" 未找到兼容的 INI 资源";
      if(type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER||type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE){
-      const auto imported=program.original->images.find(resource("t"));
-      if(imported==program.original->images.end())return false;
-      const auto id=program.images.at(imported->second).front()[0];
-      observeTextureMatch(device.upload,id,variant.set,row.binding,extra.firstImages);
-      view=skinImage(device.upload,id);
-      if(!view){reason="CustomShader 贴图尚未就绪";return false;}
+      const auto ref=resource("t");
+      if(ref.kind==migoto::Ref::Attachment){
+       if(const auto* failure=sampleTemporaryAttachment(device,bind,draw,ref,view)){reason=failure;return false;}
+       layout=VK_IMAGE_LAYOUT_GENERAL;
+      }else{
+       const auto imported=program.original->images.find(ref.resource);
+       if(ref.kind!=migoto::Ref::Mod||imported==program.original->images.end())return false;
+       const auto id=program.images.at(imported->second).front()[0];
+       observeTextureMatch(device.upload,id,variant.set,row.binding,extra.firstImages);
+       view=skinImage(device.upload,id);
+       if(!view){reason="CustomShader 贴图尚未就绪";return false;}
+      }
      }
      if(type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER||type==VK_DESCRIPTOR_TYPE_SAMPLER){
-      const auto imported=program.original->shaderSamplers.find(resource("s"));
-      if(imported==program.original->shaderSamplers.end())return false;
+      const auto ref=resource("s");
+      const auto imported=program.original->shaderSamplers.find(ref.resource);
+      if(ref.kind!=migoto::Ref::Mod||imported==program.original->shaderSamplers.end())return false;
       sampler=iniSampler(cmd->second.first,device.shaders,imported->second);
       if(!sampler)return false;
      }
      if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER||type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER){
-      const auto name=resource(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?"cb":"u");
+      const auto ref=resource(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?"cb":"u");
+      const auto& name=ref.resource;
+      if(ref.kind!=migoto::Ref::Mod)return false;
       IniGeometryAsset asset;
       if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&program.original->parameterBuffers.count(name)){
        const auto size=row.resource.bytes;

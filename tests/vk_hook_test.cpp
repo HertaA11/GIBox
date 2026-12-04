@@ -1360,6 +1360,36 @@ static void ordinaryTextureTrial(){
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
  assert((calls==std::vector<uintptr_t>{533,536,6,504,533,536,6,504}));
  assert(tintState().commands.at(command).second.gpuSets.count(fake<VkDescriptorSet>(536)));
+ // A detached color attachment is sampled with its tracked layout, and its lease survives INI rollback or reload.
+ const auto temporaryImage=fake<VkImage>(540);
+ const auto temporaryView=fake<VkImageView>(541);
+ VkImageCreateInfo temp{};
+ temp.imageType=VK_IMAGE_TYPE_2D;temp.format=VK_FORMAT_R8G8B8A8_UNORM;temp.extent={16,16,1};
+ temp.samples=VK_SAMPLE_COUNT_1_BIT;temp.mipLevels=temp.arrayLayers=1;
+ temp.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+ dev.targets.image(temporaryImage,temp);
+ const VkImageViewCreateInfo tv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,temporaryImage,VK_IMAGE_VIEW_TYPE_2D,
+                               temp.format,{}, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+ dev.targets.view(temporaryView,tv);
+ dev.filterableTemporaryAttachments.insert(temp.format);
+ auto sampledAttachment=migoto::Ref::attached({gpuHandle(temporaryView),dev.targets.views.at(temporaryView).generation});
+ sampledAttachment.attachmentLease=std::make_shared<char>(0);
+ auto& iniState=dev.textureLogic.at({textureKey(0),true}).engine;
+ iniState.customResources["resourcecolor"]=sampledAttachment;
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){
+  *out=fake<VkDescriptorSet>(542);return VK_SUCCESS;
+ };
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==1&&writes[0].dstBinding==24&&writes[0].pImageInfo->imageView==fake<VkImageView>(541));
+  assert(writes[0].pImageInfo->imageLayout==VK_IMAGE_LAYOUT_GENERAL);
+ };
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{533,542,6,504,533,542,6,504}));
+ assert(commandState.attachmentPins.count(sampledAttachment.attachmentLease));
+ migoto::IssuedDraw feedback;
+ feedback.outputs.emplace(0,sampledAttachment);
+ VkImageView rejectedView{};
+ assert(sampleTemporaryAttachment(dev,commandState,feedback,sampledAttachment,rejectedView)&&!rejectedView);
  // An already bound game set past the original layout prefix prevents any takeover.
  tintState().commands.at(command).second.graphicsSetsUsed=3;
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);

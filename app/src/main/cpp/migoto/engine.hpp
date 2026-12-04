@@ -115,6 +115,7 @@ struct ShaderRegexInputs {
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  std::vector<std::string> shaderStack{};
+ std::map<unsigned,Ref> outputs{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
 };
@@ -582,24 +583,7 @@ struct CustomShaderRun:Command {
  Kind kind()const override{return Kind::CustomShader;}
  std::string name,where;
  ListSection* target=nullptr;
- void run(RunState& s)override{
-  if(!s.result||!target){
-   s.e.note(Event::Unported,where,"run = "+name);
-   if(s.result){s.result->customShaders.push_back(name);}
-   return;
-  }
-  if(s.shaderStack.size()>=32){
-   s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+"：CustomShader 嵌套超过上限");return;
-  }
-  const auto id=lower(target->name);
-  s.result->shaderCalls.push_back(id);
-  s.shaderStack.push_back(id);
-  s.e.note(Event::Run,where,target->name);
-  const bool saved=s.post;
-  s.post=false;s.e.runList(target->pre,s);
-  s.post=true;s.e.runList(target->post,s);
-  s.post=saved;s.shaderStack.pop_back();
- }
+ void run(RunState& s)override;
 };
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
 inline std::optional<unsigned> outputIndex(const std::string& slot){
@@ -613,6 +597,36 @@ inline void bindOutput(RunState& s,unsigned slot,const Ref& ref,const std::strin
  if(s.result->outputs.size()>=128){resourceUnsupported(s,where,"单次绘制的附件换绑次数超出上限");return;}
  s.result->outputs.push_back({slot,ref,s.afterCaller,s.result->draws.size(),s.result->nextAttachmentOrder(),where});
  s.outputs.insert_or_assign(slot,ref);
+}
+inline void CustomShaderRun::run(RunState& s){
+ if(!s.result||!target){
+  s.e.note(Event::Unported,where,"run = "+name);
+  if(s.result){s.result->customShaders.push_back(name);}
+  return;
+ }
+ if(s.shaderStack.size()>=32){
+  resourceUnsupported(s,where,"CustomShader 嵌套超过上限");return;
+ }
+ const auto id=lower(target->name);
+ s.result->shaderCalls.push_back(id);
+ s.shaderStack.push_back(id);
+ s.e.note(Event::Run,where,target->name);
+ auto savedOutputs=s.outputs;
+ const bool savedPost=s.post;
+ s.post=false;s.e.runList(target->pre,s);
+ s.post=true;s.e.runList(target->post,s);
+ s.post=savedPost;s.shaderStack.pop_back();
+ // RunCustomShaderCommand restores its saved output-merger bindings after both lists.
+ for(const auto& [slot,current]:s.outputs){
+  const auto prior=savedOutputs.find(slot);
+  const auto saved=prior!=savedOutputs.end()?prior->second:s.draw->attachmentAt(slot==8?"od":"o"+std::to_string(slot));
+  if(saved==current)continue;
+  if(saved.kind!=Ref::Null&&saved.kind!=Ref::Attachment){
+   resourceUnsupported(s,where,"无法恢复 CustomShader 调用前的 Vulkan 附件");continue;
+  }
+  bindOutput(s,slot,saved,where);
+ }
+ s.outputs=std::move(savedOutputs);
 }
 struct UnbindOutputs:Command {
  std::string where;
@@ -798,8 +812,9 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
                                 s.result->nextAttachmentOrder(),where});
    }
    r=std::move(allocation.ref);
-  }else if(r.kind==Ref::Attachment&&(copies()||!dstResource)){
-   resourceUnsupported(s,where+" "+line,"当前 Vulkan 附件只支持引用和活动视图清理，复制与换绑需要渲染通道同步");
+  }else if(r.kind==Ref::Attachment&&(copies()||(!dstResource&&
+           !(live&&(startsWith(to,"ps-t")||startsWith(to,"vs-t"))&&r.attachmentLease)))){
+   resourceUnsupported(s,where+" "+line,"附件采样需要受管理的 Vulkan 临时图像和图形 Shader 纹理槽");
    return;
   }
   if(!bufferOperation&&live&&r.buffer&&copies()){
@@ -834,6 +849,9 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
+  if(std::any_of(d.bindings.begin(),d.bindings.end(),[](const auto& binding){return binding.second.kind==Ref::Attachment;})){
+   d.outputs=s.outputs;
+  }
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
