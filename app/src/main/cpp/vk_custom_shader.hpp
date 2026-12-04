@@ -1,6 +1,7 @@
 #pragma once
 #include "model.hpp"
 #include "migoto/engine.hpp"
+#include "vk_attachments.hpp"
 #include "vk_shader_regex.hpp"
 #include <vulkan/vulkan_core.h>
 #include <spirv_reflect.h>
@@ -319,6 +320,16 @@ struct Attachments {
  std::vector<VkFormat> color;
  VkFormat depth=VK_FORMAT_UNDEFINED,stencil=VK_FORMAT_UNDEFINED;
 };
+struct RenderTargetLayout {
+ Attachments formats;
+ VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
+ auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples);}
+ bool operator<(const RenderTargetLayout& other)const{return key()<other.key();}
+};
+struct RenderTarget {
+ RenderTargetLayout layout;
+ VkRenderPass pass{};
+};
 struct GraphicsStage {
  VkPipelineShaderStageCreateInfo state{};
  StagePtr module;
@@ -515,8 +526,74 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
   for(unsigned j=0;j<counts[i].size();j++){require(counts[i][j]<=(i?stageMax:setMax)[j],"新增描述符超过设备管线限制");}
  }
 }
+struct ColorOutput {
+ enum Kind { Unknown,Float,Unsigned,Signed } kind=Unknown;
+ unsigned components=0;
+};
+inline ColorOutput attachmentColor(VkFormat format){
+ struct Family {VkFormat first,last;unsigned components,unsignedOffset;};
+ // Core format families with equal channel widths have adjacent UINT / SINT entries.
+ constexpr Family families[]={
+  {VK_FORMAT_R8_UNORM,VK_FORMAT_R8_SRGB,1,4},{VK_FORMAT_R8G8_UNORM,VK_FORMAT_R8G8_SRGB,2,4},
+  {VK_FORMAT_R8G8B8_UNORM,VK_FORMAT_R8G8B8_SRGB,3,4},{VK_FORMAT_B8G8R8_UNORM,VK_FORMAT_B8G8R8_SRGB,3,4},
+  {VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SRGB,4,4},{VK_FORMAT_B8G8R8A8_UNORM,VK_FORMAT_B8G8R8A8_SRGB,4,4},
+  {VK_FORMAT_A8B8G8R8_UNORM_PACK32,VK_FORMAT_A8B8G8R8_SRGB_PACK32,4,4},
+  {VK_FORMAT_A2R10G10B10_UNORM_PACK32,VK_FORMAT_A2R10G10B10_SINT_PACK32,4,4},
+  {VK_FORMAT_A2B10G10R10_UNORM_PACK32,VK_FORMAT_A2B10G10R10_SINT_PACK32,4,4},
+  {VK_FORMAT_R16_UNORM,VK_FORMAT_R16_SFLOAT,1,4},{VK_FORMAT_R16G16_UNORM,VK_FORMAT_R16G16_SFLOAT,2,4},
+  {VK_FORMAT_R16G16B16_UNORM,VK_FORMAT_R16G16B16_SFLOAT,3,4},{VK_FORMAT_R16G16B16A16_UNORM,VK_FORMAT_R16G16B16A16_SFLOAT,4,4},
+  {VK_FORMAT_R32_UINT,VK_FORMAT_R32_SFLOAT,1,0},{VK_FORMAT_R32G32_UINT,VK_FORMAT_R32G32_SFLOAT,2,0},
+  {VK_FORMAT_R32G32B32_UINT,VK_FORMAT_R32G32B32_SFLOAT,3,0},{VK_FORMAT_R32G32B32A32_UINT,VK_FORMAT_R32G32B32A32_SFLOAT,4,0}
+ };
+ for(const auto& family:families){
+  if(format<family.first||format>family.last)continue;
+  const auto offset=unsigned(format-family.first);
+  const auto kind=offset==family.unsignedOffset?ColorOutput::Unsigned:
+                  offset==family.unsignedOffset+1?ColorOutput::Signed:ColorOutput::Float;
+  return {kind,family.components};
+ }
+ if(format==VK_FORMAT_B10G11R11_UFLOAT_PACK32||format==VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)return {ColorOutput::Float,3};
+ return {};
+}
+inline void validateIndependentColor(const RenderTargetLayout& target,const Interface& fragment,
+                                     const std::vector<VkPipelineColorBlendAttachmentState>& blends,bool coverage){
+ std::array<unsigned,8> written{};
+ for(const auto& [slot,type]:fragment.output){
+  if(slot.first>=target.formats.color.size()||target.formats.color[slot.first]==VK_FORMAT_UNDEFINED)continue;
+  const auto shader=attachmentColor(type);
+  const auto attachment=attachmentColor(target.formats.color[slot.first]);
+  require(shader.kind!=ColorOutput::Unknown&&shader.kind==attachment.kind&&slot.second<4&&slot.second+shader.components<=4,
+          "CustomShader 片元数值类型与离屏颜色附件不兼容");
+  const auto mask=((1u<<shader.components)-1)<<slot.second;
+  require(!(written[slot.first]&mask),"CustomShader 片元输出分量重叠");
+  written[slot.first]|=mask;
+ }
+ const auto srcAlpha=[](VkBlendFactor factor){
+  return factor==VK_BLEND_FACTOR_SRC_ALPHA||factor==VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA||
+         factor==VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+ };
+ for(size_t i=0;i<target.formats.color.size();++i){
+  if(target.formats.color[i]==VK_FORMAT_UNDEFINED)continue;
+  const auto shape=attachmentColor(target.formats.color[i]);
+  require(shape.kind!=ColorOutput::Unknown,"离屏颜色附件的数值类型未验证");
+  const auto& blend=blends.at(i);
+  auto mask=unsigned(blend.colorWriteMask)&((1u<<shape.components)-1);
+  if(blend.blendEnable&&(srcAlpha(blend.srcColorBlendFactor)||srcAlpha(blend.dstColorBlendFactor))){
+   mask|=VK_COLOR_COMPONENT_A_BIT;
+  }
+  require((mask&written[i])==mask,"CustomShader 未为离屏颜色附件写入所需分量");
+ }
+ if(coverage){
+  const auto alpha=std::find_if(fragment.output.begin(),fragment.output.end(),[](const auto& output){
+   const auto& [slot,type]=output;
+   const auto shape=attachmentColor(type);
+   return slot.first==0&&slot.second+shape.components==4&&shape.kind==ColorOutput::Float;
+  });
+  require(alpha!=fragment.output.end(),"离屏 alpha-to-coverage 需要位置 0 的 Alpha 输出");
+ }
+}
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
-                      const std::vector<ShaderPtr>& stack,const BuildApi& api){
+                      const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr){
  try{
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
   const Stage* vertex=nullptr;
@@ -533,6 +610,9 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    VK_FALSE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ZERO,VK_BLEND_OP_ADD,
    VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ZERO,VK_BLEND_OP_ADD,15
   };
+  const auto& formats=target?target->layout.formats:game.attachments;
+  const bool hasDepth=formats.depth!=VK_FORMAT_UNDEFINED,hasStencil=formats.stencil!=VK_FORMAT_UNDEFINED;
+  const bool depthState=target?(hasDepth||hasStencil):game.depthPresent;
   bool blendOverride=false;
   bool depthOverride=false;
   const auto dynamic=[&](std::initializer_list<VkDynamicState> states){
@@ -549,6 +629,26 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
            state!=VK_DYNAMIC_STATE_STENCIL_REFERENCE;
    });
   };
+  if(target){
+   require(target->pass&&physical&&api.properties&&api.format&&!game.dynamicRendering&&!extendedDynamic(),
+           "独立离屏管线无法验证设备能力或继承的动态状态");
+   VkPhysicalDeviceProperties properties{};api.properties(physical,&properties);
+   const auto& limit=properties.limits;
+   require(formats.color.size()<=8&&formats.color.size()<=limit.maxColorAttachments&&
+           formats.color.size()<=limit.maxFragmentOutputAttachments,"离屏颜色槽超过设备限制");
+   const auto count=target->layout.samples;
+   require(count&&(!hasDepth||(limit.framebufferDepthSampleCounts&count))&&
+           (!hasStencil||(limit.framebufferStencilSampleCounts&count)),"离屏深度或模板采样数不受支持");
+   for(auto format:{formats.depth,formats.stencil}){
+    if(format==VK_FORMAT_UNDEFINED)continue;
+    VkFormatProperties support{};api.format(physical,format,&support);
+    require(support.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,"离屏格式不支持深度模板附件");
+   }
+   require(samples.rasterizationSamples==count||sampleMask.empty(),"原管线的采样遮罩不适用于离屏采样数");
+   samples.rasterizationSamples=count;
+   blends.resize(formats.color.size(),defaultBlend);
+   depth.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+  }
   for(const auto& shader:stack){
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
@@ -575,7 +675,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
    if(s.depthTouched){
     depthOverride=true;
-    require(game.depthPresent&&!extendedDynamic(),"深度或模板覆盖与游戏管线不兼容");
+    require((target||game.depthPresent)&&!extendedDynamic(),"深度或模板覆盖与游戏管线不兼容");
     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                       VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板覆盖需要已知固定的 mask 和 reference");
     if(!s.depthMerge){
@@ -633,7 +733,20 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     }
    }
   }
-  if(blendOverride){
+  if(target&&!independentBlend){
+   for(auto& entry:blends){
+    if(entry.blendEnable)continue;
+    const auto mask=entry.colorWriteMask;
+    entry=defaultBlend;entry.colorWriteMask=mask;
+   }
+   // Unused color slots consume no blend state, but Vulkan still compares the entries without independentBlend.
+   const auto first=std::find_if(formats.color.begin(),formats.color.end(),[](auto format){return format!=VK_FORMAT_UNDEFINED;});
+   if(first!=formats.color.end()){
+    const auto state=blends.at(size_t(first-formats.color.begin()));
+    for(size_t i=0;i<blends.size();++i){if(formats.color[i]==VK_FORMAT_UNDEFINED){blends[i]=state;}}
+   }
+  }
+  if(blendOverride||target){
    if(!independentBlend&&!blends.empty()){
     const auto& first=blends.front();
     require(std::all_of(blends.begin(),blends.end(),[&](const auto& other){
@@ -644,14 +757,25 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     }),"设备未启用 independentBlend");
    }
    for(unsigned i=0;i<blends.size();i++){
-    if(!blends[i].blendEnable||game.blends[i].blendEnable)continue;
-    require(physical&&api.format&&i<game.attachments.color.size(),"无法验证附件是否支持 Blend");
+    if(target&&formats.color[i]==VK_FORMAT_UNDEFINED)continue;
+    if(!target&&(!blends[i].blendEnable||game.blends[i].blendEnable))continue;
+    require(physical&&api.format&&i<formats.color.size(),"无法验证附件是否支持 Blend");
     VkFormatProperties properties{};
-    api.format(physical,game.attachments.color[i],&properties);
-    require(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT,"附件格式不支持 Blend");
+    api.format(physical,formats.color[i],&properties);
+    if(target)require(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,"离屏格式不支持颜色附件");
+    if(blends[i].blendEnable)require(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT,"附件格式不支持 Blend");
    }
   }
-  if(depthOverride){
+  if(target){
+   if(!hasDepth){
+    require(!depthOverride||(!depth.depthTestEnable&&!depth.depthWriteEnable&&!depth.depthBoundsTestEnable),"离屏深度操作缺少深度附件");
+    depth.depthTestEnable=depth.depthWriteEnable=depth.depthBoundsTestEnable=VK_FALSE;
+   }
+   if(!hasStencil){
+    require(!depthOverride||!depth.stencilTestEnable,"离屏模板操作缺少模板附件");
+    depth.stencilTestEnable=VK_FALSE;
+   }
+  }else if(depthOverride){
    require(game.depth.depthTestEnable||!depth.depthTestEnable||game.attachments.depth!=VK_FORMAT_UNDEFINED,"深度附件无法确认");
    require(game.depth.stencilTestEnable||!depth.stencilTestEnable||game.attachments.stencil!=VK_FORMAT_UNDEFINED,"模板附件无法确认");
   }
@@ -660,6 +784,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   Stage patched;
   unsigned regexChannels=0;
   if(regexEffect){
+   require(!target,"ShaderRegex 尚未验证独立附件的输出语义");
    const auto& color=game.attachments.color;
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
@@ -670,7 +795,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }
-  if(vertex||fragment){
+  if(vertex||fragment||target){
    const auto& oldVS=game.stages[0].bindings();
    const auto& oldPS=game.stages[1].bindings();
    if(vertex){
@@ -678,12 +803,13 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     checkBindings(vertex->bindings,oldVS,VK_SHADER_STAGE_VERTEX_BIT,appendSet,extra);
    }
    if(fragment){
-    require(fragment->bindings.output==oldPS.output,"PS 输出与原始颜色附件不兼容");
+    if(!target)require(fragment->bindings.output==oldPS.output,"PS 输出与原始颜色附件不兼容");
     checkBindings(fragment->bindings,oldPS,VK_SHADER_STAGE_FRAGMENT_BIT,appendSet,extra);
    }
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
    require(subset(ps.input,vs.output),"VS / PS 阶段接口不兼容");
+   if(target)validateIndependentColor(target->layout,ps,blends,samples.alphaToCoverageEnable);
   }
   struct LayoutOwner {
    VkDevice device;
@@ -743,6 +869,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   auto state=game.state;
   if(added.setup.layout){state.layout=added.setup.layout;}
+  if(target){state.renderPass=target->pass;state.subpass=0;}
   auto rendering=game.rendering;
   if(game.dynamicRendering){
    rendering.pColorAttachmentFormats=game.attachments.color.empty()?nullptr:game.attachments.color.data();
@@ -753,10 +880,11 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   viewport.pScissors=game.scissors.empty()?nullptr:game.scissors.data();
   auto dyn=game.dynamic;dyn.pDynamicStates=game.dynamicStates.data();
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();
+  blend.attachmentCount=uint32_t(blends.size());
   blend.pAttachments=blends.empty()?nullptr:blends.data();
   state.stageCount=stages.size();state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
   state.pViewportState=&viewport;state.pRasterizationState=&raster;state.pMultisampleState=&samples;
-  state.pDepthStencilState=game.depthPresent?&depth:nullptr;state.pColorBlendState=&blend;
+  state.pDepthStencilState=depthState?&depth:nullptr;state.pColorBlendState=&blend;
   state.pDynamicState=game.dynamicStates.empty()?nullptr:&dyn;
   VkPipeline result{};
   const auto status=api.createPipeline(device,{},1,&state,nullptr,&result);

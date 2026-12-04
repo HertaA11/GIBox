@@ -96,12 +96,18 @@ struct ResumePass {
  std::array<VkAttachmentReference,8> color{};
  VkAttachmentReference depth{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_UNDEFINED};
  uint32_t colorCount=0;
+ VkSubpassDescription subpass()const{
+  return {0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,colorCount,color.data(),nullptr,
+          depth.attachment==VK_ATTACHMENT_UNUSED?nullptr:&depth,0,nullptr};
+ }
+ VkRenderPassCreateInfo info(const VkSubpassDescription& sub)const{
+  return {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,uint32_t(definitions.size()),definitions.data(),
+          1,&sub,uint32_t(dependencies.size()),dependencies.data()};
+ }
  VkResult create(VkDevice device,PFN_vkCreateRenderPass createPass,VkRenderPass& pass)const{
-  const VkSubpassDescription sub{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,colorCount,color.data(),nullptr,
-                                 depth.attachment==VK_ATTACHMENT_UNUSED?nullptr:&depth,0,nullptr};
-  const VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,uint32_t(definitions.size()),
-                                     definitions.data(),1,&sub,uint32_t(dependencies.size()),dependencies.data()};
-  return createPass(device,&info,nullptr,&pass);
+  const auto sub=subpass();
+  const auto definition=info(sub);
+  return createPass(device,&definition,nullptr,&pass);
  }
 };
 struct Clear {

@@ -178,6 +178,77 @@ static void attachmentTargetTrial(){
  assert(dev.targets.resume(bind.targets,&resume)&&resume.colorCount==1);
  assert(resume.definitions[0].loadOp==VK_ATTACHMENT_LOAD_OP_LOAD&&resume.definitions[0].initialLayout==color.layout);
  assert(resume.definitions[1].stencilLoadOp==VK_ATTACHMENT_LOAD_OP_LOAD&&resume.definitions[1].initialLayout==depth.layout);
+ OutputBindings outputs{};
+ for(auto& output:outputs){output.kind=migoto::Ref::Null;}
+ outputs[3]=migoto::Ref::attached({gpuHandle(live->view),live->viewGeneration});
+ attachments::ResumePass offscreen;
+ customShader::RenderTargetLayout offscreenLayout;
+ const auto& frame=dev.targets.framebuffers.at(framebuffer);
+ assert(!independentOutputRecipe(dev.targets,bind.targets,frame,outputs,offscreen,offscreenLayout));
+ assert(offscreen.definitions.size()==1&&offscreen.colorCount==4&&offscreen.color[0].attachment==VK_ATTACHMENT_UNUSED&&
+        offscreen.color[3].attachment==0&&offscreen.depth.attachment==VK_ATTACHMENT_UNUSED);
+ assert(offscreenLayout.formats.color[3]==formats[0]&&offscreenLayout.formats.depth==VK_FORMAT_UNDEFINED);
+ customShader::Interface fragment;
+ fragment.output[{3,0}]=VK_FORMAT_R32G32B32A32_SFLOAT;
+ std::vector<VkPipelineColorBlendAttachmentState> writes(4);
+ writes[3].colorWriteMask=15;
+ customShader::validateIndependentColor(offscreenLayout,fragment,writes,false);
+ fragment.output[{3,0}]=VK_FORMAT_R32G32B32A32_UINT;
+ bool rejectedOutput=false;
+ try{customShader::validateIndependentColor(offscreenLayout,fragment,writes,false);}
+ catch(const std::runtime_error&){rejectedOutput=true;}
+ assert(rejectedOutput);
+ customShader::Graphics sourcePipeline;
+ sourcePipeline.attachments.color={formats[0]};
+ sourcePipeline.blends.resize(1);
+ sourcePipeline.blends[0].colorWriteMask=15;
+ sourcePipeline.blend.attachmentCount=1;
+ sourcePipeline.samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ auto module=std::make_shared<customShader::Stage>();
+ module->code={0x07230203u};
+ for(auto& stage:sourcePipeline.stages){
+  stage.module=module;stage.entry="main";
+  std::call_once(stage.reflectionOnce,[]{});
+ }
+ auto replacement=std::make_shared<customShader::Stage>();
+ replacement->code=module->code;
+ replacement->bindings.output[{3,0}]=VK_FORMAT_R32G32B32A32_SFLOAT;
+ auto shader=std::make_shared<customShader::Shader>();
+ shader->fragment=replacement;
+ const customShader::RenderTarget targetLayout{offscreenLayout,fake<VkRenderPass>(9674)};
+ customShader::BuildApi builder;
+ builder.properties=+[](VkPhysicalDevice,VkPhysicalDeviceProperties* properties){
+  properties->limits.maxColorAttachments=properties->limits.maxFragmentOutputAttachments=8;
+ };
+ builder.format=+[](VkPhysicalDevice,VkFormat,VkFormatProperties* properties){
+  properties->optimalTilingFeatures=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+ };
+ builder.createModule=+[](VkDevice,const VkShaderModuleCreateInfo*,const VkAllocationCallbacks*,VkShaderModule* out){
+  *out=fake<VkShaderModule>(9675);return VK_SUCCESS;
+ };
+ builder.destroyModule=+[](VkDevice,VkShaderModule,const VkAllocationCallbacks*){};
+ builder.createPipeline=+[](VkDevice,VkPipelineCache,uint32_t count,const VkGraphicsPipelineCreateInfo* info,
+                              const VkAllocationCallbacks*,VkPipeline* out){
+  assert(count==1&&info->renderPass==fake<VkRenderPass>(9674)&&info->subpass==0);
+  assert(info->pColorBlendState->attachmentCount==4&&info->pColorBlendState->pAttachments[3].colorWriteMask==15);
+  assert(!info->pDepthStencilState);
+  *out=fake<VkPipeline>(9676);return VK_SUCCESS;
+ };
+ builder.destroyPipeline=+[](VkDevice,VkPipeline,const VkAllocationCallbacks*){};
+ const auto pipeline=customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);
+ assert(pipeline.handle==fake<VkPipeline>(9676)&&pipeline.reason.empty());
+ const auto extraImage=fake<VkImage>(9668);
+ const auto extraView=fake<VkImageView>(9669);
+ auto extra=infos[0];extra.samples=VK_SAMPLE_COUNT_4_BIT;extra.mipLevels=1;
+ dev.targets.image(extraImage,extra);
+ const VkImageViewCreateInfo external{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,extraImage,VK_IMAGE_VIEW_TYPE_2D,
+                                      extra.format,{}, {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+ dev.targets.view(extraView,external);
+ outputs[4]=migoto::Ref::attached({gpuHandle(extraView),dev.targets.views.at(extraView).generation});
+ outputs[4].attachmentLease=std::make_shared<char>(0);
+ attachments::ResumePass mixedSamples;
+ customShader::RenderTargetLayout mixedLayout;
+ assert(independentOutputRecipe(dev.targets,bind.targets,frame,outputs,mixedSamples,mixedLayout));
  dev.targets.passes.at(pass).attachments[1].stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
  assert(!dev.targets.resume(bind.targets));
  dev.targets.passes.at(pass).attachments[1].stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE;
