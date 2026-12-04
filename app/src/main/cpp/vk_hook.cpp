@@ -4655,7 +4655,8 @@ const customShader::ShaderPtr& regexShader(unsigned effect){
 }
 template<class Image>
 RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
-                         const std::string& mod,Image image,bool flippedUv=false){
+                         const std::string& mod,Image image,bool flippedUv=false,
+                         const std::vector<customShader::ShaderPtr>& states={}){
  using namespace customShader::regex;
  if(!input)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
@@ -4693,7 +4694,9 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   if(hdr&&(isOutline||!(activeChannels&(emissiveChannel|hsvChannel|cutoutChannel))))continue;
   ShaderPipelines::Cached* shader=nullptr;
   std::string reason;
-  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,{regexShader(effect)},reason,shader);
+  auto combined=states;
+  combined.push_back(regexShader(effect));
+  const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
   const auto channels=variant.regexChannels&activeChannels;
@@ -6642,7 +6645,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     extra.bindings.push_back({variant.set,{},set,{},{},{},variant.layout});
     return true;
    };
-   auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input){
+   auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input,
+                       const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{}){
     if(!input||plan.pipeline)return true;
     const auto result=planShaderRegex(cmd->second.first,device,bind,input,T().renderMods.at(profile),
      [&](unsigned,const std::string& ref)->std::optional<unsigned>{
@@ -6650,7 +6654,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       if(asset==program.original->images.end())return {};
       const auto found=program.images.find(asset->second);
       return found==program.images.end()||found->second.empty()?std::nullopt:std::optional<unsigned>(found->second.front()[0]);
-     });
+     },false,states);
     if(result.pipeline){
      plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
      plan.bindings.push_back(result.descriptor);
@@ -6727,10 +6731,23 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      }
     }else{bindings=resolveBindings(issued.bindings,*replay,custom,reason);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
-    if(variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
-    if(issued.shaderStack.empty()&&!applyRegex(*bindings,issued.shaderRegex)&&!execution.attachments.empty()){
-     reason="着色器效果尚未就绪";reject(issued.where+" "+issued.line);return;
+    if(issued.shaderRegex){
+     std::vector<customShader::ShaderPtr> states;
+     for(const auto& section:issued.shaderStack){
+      const auto& shader=program.original->customShaders.at(section);
+      if(shader->vertex||shader->fragment||
+         (shader->disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT)))break;
+      states.push_back(shader);
+     }
+     if(states.size()==issued.shaderStack.size()){
+      if(!applyRegex(*bindings,issued.shaderRegex,states)&&!execution.attachments.empty()){
+       reason="着色器效果尚未就绪";reject(issued.where+" "+issued.line);return;
+      }
+     }else{
+      noteUnsupportedIni(logic,profile,issued.where+"：当前 CustomShader 的图形阶段与原版 ShaderRegex 尚未验证兼容");
+     }
     }
+    if(!bindings->pipeline&&variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
     TextureExecution::Graphics graphics{*replay,std::move(*bindings),{}};
     if(graphics.bindings.parameters){
      auto& scope=graphics.parameterScope.emplace();

@@ -1512,7 +1512,57 @@ static void ordinaryTextureTrial(){
  dev.shaders.layouts[layout]=incompatible;
  tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,many,0,nullptr);
  assert(bound.graphicsSetsUsed==1);
- std::cout<<"Vulkan CustomShader: PASS (background variant, all-pass fallback, repeated binds and restoration)\n";
+
+ // INI render-state lists leave the original shaders active, so they can share one pipeline with a ShaderRegex patch.
+ tintOnCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,1,&original,0,nullptr);
+ ini.shaderRegex=true;
+ ini.files={{"","[TextureOverrideShader]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 12\nhandling = skip\n"
+   "w69 = 1\nrun = CustomShaderScoped\n[CustomShaderScoped]\ncull = none\nrun = CustomShaderInner\n"
+   "[CustomShaderInner]\nblend = add one one\ndraw = from_caller\n"}};
+ auto inner=std::make_shared<customShader::Shader>();
+ inner->version=2;inner->state.blendTouched=true;
+ ini.customShaders.emplace("customshaderinner",inner);
+ indexTextureHashes();dev.textureLogic.clear();
+ recipe->attachments.color={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SRGB,VK_FORMAT_R8G8B8A8_SRGB};
+ const auto stateOnly=fake<VkPipeline>(545),combined=fake<VkPipeline>(546);
+ const auto statePair=std::vector<uint64_t>{effect->version,inner->version};
+ dev.shaders.cached.emplace(ShaderPipelines::Key{other,statePair,{}},
+                            ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
+ const auto draw=ms::vkcap::RenderDraw{false,12,1,0,0,0};
+ const auto waiting=planTextureDraw(command,draw);
+ assert(waiting&&waiting->skip&&waiting->before.size()==1);
+ assert(dev.shaders.pending.size()==2);
+ const auto& requested=dev.shaders.pending.back();
+ assert(requested.shaders.size()==3&&requested.shaders[0]==effect&&requested.shaders[1]==inner&&
+        requested.shaders.back()->regexEffect==customShader::regex::ScalarCutout);
+ auto& combinedPlan=dev.shaders.cached.at(requested.key);
+ combinedPlan.done=true;combinedPlan.variant.handle=combined;
+ combinedPlan.variant.set=2;combinedPlan.variant.layout=fake<VkPipelineLayout>(547);
+ combinedPlan.variant.setLayout=fake<VkDescriptorSetLayout>(548);
+ combinedPlan.variant.regexChannels=customShader::regex::cutoutChannel;
+ combinedPlan.variant.extra={{customShader::regex::paramsBinding,VK_SHADER_STAGE_FRAGMENT_BIT,
+                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,32,0,0,0,0,0}}};
+ const std::array<float,8> snapshot{0,1,1,1,0,0,0,0};
+ ms::Bytes values(sizeof snapshot);std::memcpy(values.data(),snapshot.data(),values.size());
+ dev.iniBuffers[shaderParameters(dev,values)]={fake<VkBuffer>(549),{},32,32};
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo* info,VkDescriptorSet* out){
+  assert(*info->pSetLayouts==fake<VkDescriptorSetLayout>(548));*out=fake<VkDescriptorSet>(550);return VK_SUCCESS;
+ };
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==1&&writes[0].dstBinding==customShader::regex::paramsBinding&&writes[0].pBufferInfo->buffer==fake<VkBuffer>(549));
+ };
+ tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout pipelineLayout,uint32_t first,uint32_t n,
+                               const VkDescriptorSet* sets,uint32_t offsets,const uint32_t*){
+  assert(pipelineLayout==fake<VkPipelineLayout>(547)&&first==2&&n==1&&!offsets);calls.push_back(gpuHandle(*sets));
+ };
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{546,550,12,504}));
+ inner->version=3;inner->fragment=module;
+ dev.shaders.cached.emplace(ShaderPipelines::Key{other,{effect->version,inner->version},{}},
+                            ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
+ calls.clear();resourceOnCmdDraw(command,12,1,0,0);
+ assert((calls==std::vector<uintptr_t>{545,12,504})&&dev.shaders.pending.size()==2);
+ std::cout<<"Vulkan CustomShader: PASS (background variant, ShaderRegex with nested state, all-pass fallback and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
 static void registryReloadTrial(){
