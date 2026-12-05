@@ -434,6 +434,7 @@ struct Graphics {
  bool dynamicRendering=false;
  bool reportedRegexAttachments=false; // accessed under the command tracker lock
  std::optional<bool> texFxOutline;
+ std::optional<bool> readOnlySceneShaders;
  std::atomic<bool> alive{true};
  std::shared_ptr<const PipelineLayout> layout;
  Attachments attachments;

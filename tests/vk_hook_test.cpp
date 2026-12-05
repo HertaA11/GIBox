@@ -232,9 +232,25 @@ static void texFxCompositionRecordingTrial(){
  tintBegin(command);
  const auto reused=reserveCompositionUniform(device,otherBind);
  assert(reused.buffer==held.buffer&&reused.serial!=held.serial&&!findCompositionUniform(otherBind,held));
- finishComposition(otherBind,reused);
+ auto finishScene=[&](CompositionToken token){
+  otherBind.deferred=std::make_unique<DeferredRecording>();
+  otherBind.deferred->setPass(DeferredRecording::Pass::Lighting);
+  otherBind.deferred->sky=otherBind.deferred->compositeRecorded=true;
+  otherBind.deferred->transparency=token;
+ };
+ finishScene(reused);
+ observeDeferredPass(device,otherBind,false);
  assert(mapped[0]==0.f&&tintOnEndCommandBuffer(other)==VK_SUCCESS&&mapped[0]==1.f);
  assert(!reserveCompositionUniform(device,otherBind)&&pendingCompositionRecordings.load()==0);
+ tintBegin(other);
+ otherBind.targets.inlineCommands=true;
+ const auto invalidated=reserveCompositionUniform(device,otherBind);
+ assert(invalidated&&mapped[0]==0.f);
+ finishScene(invalidated);
+ invalidateSceneCommands(other);
+ assert(!otherBind.deferred);
+ observeDeferredPass(device,otherBind,false);
+ assert(tintOnEndCommandBuffer(other)==VK_SUCCESS&&mapped[0]==0.f);
  tintBegin(other);
  otherBind.targets.inlineCommands=true;
  const auto failed=reserveCompositionUniform(device,otherBind);
@@ -1174,11 +1190,13 @@ $\TexFx\sat = -0.25
 $\TexFx\val = 0.375
 run = CommandList\TexFx\FO.E
 run = CommandList\TexFx\T
+run = CommandList\TexFx\BFT.E
 ps-t69 = ResourceMask
 ps-t70 = ResourceOutline
 drawindexed = 3, 0, 0
 ps-t69 = null
 run = CommandList\TexFx\ForceOutline.Disable
+run = CommandList\TexFx\BackFaceTransparency.Disable
 drawindexed = 3, 3, 0
 ib = ref ResourceCallerIB
 post ib = ResourceIB
@@ -1256,6 +1274,8 @@ drawindexed = 3, 0, 0
   for(size_t i=0;i<raw.draws.size();i++){
    assert(packed.effects[i].params==raw.draws[i].shaderRegex.params);
    assert(packed.effects[i].textures==raw.draws[i].shaderRegex.textures);
+   assert(packed.effects[i].transparency==raw.draws[i].shaderRegex.transparency);
+   assert(packed.effects[i].backFace==raw.draws[i].shaderRegex.backFace);
   }
   undo.commit();
   return packed;
@@ -1266,13 +1286,16 @@ drawindexed = 3, 0, 0
   const auto& first=a.effects.front();
   const std::array<float,8> expected{42,0.5f,0.75f,1,0,0.125f,-0.25f,0.375f};
   assert(first.params==expected&&first.hsvEnabled());
+  assert(first.transparency&&first.backFace);
   assert(first.textures[0]==migoto::Ref::mod("resourcemask")&&first.textures[1]==migoto::Ref::mod("resourceoutline"));
   for(size_t i:{1u,2u}){
    assert(a.effects[i].params[0]==34&&a.effects[i].params[3]==1);
+   assert(a.effects[i].transparency&&!a.effects[i].backFace);
    assert(a.effects[i].textures[0].kind==migoto::Ref::None&&a.effects[i].textures[1]==first.textures[1]);
   }
   const auto b=draw(0x11223345,!outline);
-  assert(!b.effects.front()&&b.effects.front().params[3]==0&&!b.effects.front().hsvEnabled());
+  assert(!b.effects.front()&&b.effects.front().params[3]==0&&!b.effects.front().hsvEnabled()&&
+         !b.effects.front().transparency&&!b.effects.front().backFace);
   const auto c=draw(0x11223346,!outline);
   assert(c.effects.front().params[0]==42&&c.effects.front().params[1]==1&&c.effects.front().params[2]==1);
   assert(!c.effects.front().hsvEnabled());
@@ -1344,6 +1367,8 @@ static void defaultLibraryPackTrial(){
   };
   const auto program=publicIniProgram("fixture/default-public-libraries",libraries);
   assert(program==publicIniProgram("fixture/default-public-libraries",libraries));
+  assert(program->texFxComposite&&program->texFxComposite->reason.empty()&&
+         program->texFxComposite->vertex&&program->texFxComposite->fragment);
   const auto& guide=program->buffers.at("resource\\gimiv8\\userguide").asset;
   assert(guide->texels&&guide->typedFormat==VK_FORMAT_R8_UINT&&guide->stride==1&&guide->bytes.size()>=4);
   assert(std::string(guide->bytes.begin(),guide->bytes.begin()+4)=="Gens");

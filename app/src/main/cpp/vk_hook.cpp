@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
+#include <utility>
 #include <variant>
 #include <vector>
 #if (defined(__ANDROID__) && !defined(GIBOX_HOST_TEST)) || defined(GIBOX_VK_TINT_TEST)
@@ -108,7 +109,9 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
  X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery) \
- X(CmdSetStencilReference) X(CmdSetScissor)
+ X(CmdSetStencilReference) X(CmdSetScissor) X(CmdClearAttachments) X(CmdClearDepthStencilImage) \
+ X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdDrawIndirectCount) X(CmdDrawIndexedIndirectCount) \
+ X(CmdDrawIndirectCountKHR) X(CmdDrawIndexedIndirectCountKHR) X(CmdBeginRendering) X(CmdBeginRenderingKHR)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CmdSetViewportWithCount)
@@ -131,8 +134,6 @@ ATTACHMENT_HOOKS(RESOURCE_DECLARE)
 #undef RESOURCE_DECLARE
 using BindIndexRange=void (VKAPI_PTR *)(VkCommandBuffer,VkBuffer,VkDeviceSize,VkDeviceSize,VkIndexType);
 std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffer2KHR{nullptr};
-std::atomic<PFN_vkCmdClearAttachments> gpuCmdClearAttachments{nullptr};
-std::atomic<PFN_vkCmdClearDepthStencilImage> gpuCmdClearDepthStencilImage{nullptr};
 std::atomic<PFN_vkCmdSetScissorWithCount> gpuCmdSetScissorWithCount{nullptr};
 std::atomic<PFN_vkCmdSetScissorWithCountEXT> gpuCmdSetScissorWithCountEXT{nullptr};
 using ms::vkcap::ResourceKind;
@@ -162,6 +163,7 @@ std::array<unsigned,3> imageBlock(VkFormat format){
  }
 }
 void captureAttachmentImage(VkDevice device,VkImage image,const VkImageCreateInfo& info);
+void invalidateSceneImageWrite(VkCommandBuffer command,VkImage image);
 ::VkResult resourceOnCreateImage(VkDevice d,const VkImageCreateInfo* p,const VkAllocationCallbacks* a,VkImage* out){
  const auto result=gpuCreateImage.load()(d,p,a,out);
  constexpr auto attachment=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -173,6 +175,7 @@ void captureAttachmentImage(VkDevice device,VkImage image,const VkImageCreateInf
  return result;
 }
 template<class R>void resourceImageCopies(VkCommandBuffer c,VkBuffer b,VkImage image,unsigned n,const R* copies){
+ if(n&&copies){invalidateSceneImageWrite(c,image);}
  if(!copies||!T().gpuEnabled())return;
  for(unsigned i=0;i<n;i++){
   const auto& r=copies[i];const auto& sub=r.imageSubresource;
@@ -219,11 +222,13 @@ void resourceOnCmdCopyQueryPoolResults(VkCommandBuffer c,VkQueryPool pool,uint32
 bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw);
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance);
 template<class R>void resourceImageWrites(VkCommandBuffer c,VkImage dst,uint32_t n,const R* regions){
+ if(n&&regions){invalidateSceneImageWrite(c,dst);}
  if(regions&&T().gpuEnabled())for(uint32_t i=0;i<n;i++){
   const auto& r=regions[i].dstSubresource;T().imageChanged(gpuHandle(c),gpuHandle(dst),r.mipLevel,1,r.baseArrayLayer,r.layerCount);
  }
 }
 template<class R>void resourceCopyImages(VkCommandBuffer c,VkImage s,VkImage d,uint32_t n,const R* p){
+ if(n&&p){invalidateSceneImageWrite(c,d);}
  if(p&&T().gpuEnabled())for(uint32_t i=0;i<n;i++){
   const auto& r=p[i];
   auto copy=[&](const VkImageSubresourceLayers& sub,const VkOffset3D& offset,unsigned layer){
@@ -254,6 +259,7 @@ void resourceOnCmdResolveImage(VkCommandBuffer c,VkImage s,VkImageLayout sl,VkIm
  resourceImageWrites(c,d,n,p);gpuCmdResolveImage.load()(c,s,sl,d,dl,n,p);
 }
 void resourceOnCmdClearColorImage(VkCommandBuffer c,VkImage i,VkImageLayout l,const VkClearColorValue* v,uint32_t n,const VkImageSubresourceRange* p){
+ if(n&&p){invalidateSceneImageWrite(c,i);}
  if(p&&T().gpuEnabled())for(uint32_t j=0;j<n;j++)T().imageChanged(gpuHandle(c),gpuHandle(i),p[j].baseMipLevel,p[j].levelCount,p[j].baseArrayLayer,p[j].layerCount);
  gpuCmdClearColorImage.load()(c,i,l,v,n,p);
 }
@@ -397,7 +403,7 @@ struct TextureGpu {
 };
 using TemporaryImageKey=std::tuple<uint64_t,std::string,attachments::ImageSpec>;
 using ResumeKey=std::pair<VkRenderPass,uint64_t>;
-using OutputFramebufferKey=std::tuple<ResumeKey,VkFramebuffer,uint64_t,std::vector<std::pair<VkImageView,uint64_t>>,std::optional<uint16_t>>;
+using OutputFramebufferKey=std::tuple<ResumeKey,VkFramebuffer,uint64_t,std::vector<std::pair<VkImageView,uint64_t>>,std::optional<uint16_t>,bool>;
 struct OwnedRenderTarget : customShader::RenderTarget {
  VkDevice device{};
  PFN_vkDestroyRenderPass destroy=nullptr;
@@ -525,6 +531,7 @@ struct ShaderResourceAssets {
 };
 struct PublicIni {
  ModelShaderStates modelStates;
+ customShader::ShaderPtr texFxComposite;
  ShaderResourceAssets graphicsAssets;
  struct Observer {
   std::string section;
@@ -725,6 +732,12 @@ struct NativeSceneDraw {
  std::optional<std::array<uint32_t,2>> stencil;
  std::optional<RecordedFragmentRate> rate;
 };
+struct DeferredLayer {
+ std::array<migoto::Ref,4> material;
+ migoto::Ref depth,depthSample;
+ std::array<migoto::Ref,2> lighting;
+ bool recorded=false;
+};
 // A loader can return a trampoline or the device's extension entry. Keep a
 // distinct wrapper for each original so even an untracked command is forwarded.
 std::array<std::atomic<PFN_vkCmdSetFragmentShadingRateKHR>,4> fragmentRateEntries{};
@@ -745,6 +758,11 @@ struct DeferredRecording {
  std::optional<NativeSceneDraw> skyState;
  std::vector<NativeSceneDraw> lights;
  bool replayStateMissing=false;
+ std::array<DeferredLayer,2> layers;
+ CompositionToken transparency{};
+ customShader::ShaderPtr compositor;
+ bool diagnostics=true;
+ bool compositeRecorded=false;
  DeferredRecording()=default;
  ~DeferredRecording(){setPass(Pass::Between);}
  bool observingDraws()const{return pass==Pass::DepthCopy||pass==Pass::Lighting;}
@@ -2160,7 +2178,7 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
  }
  if(dev.outputFramebufferRequests.empty())return;
  auto request=dev.outputFramebufferRequests.extract(dev.outputFramebufferRequests.begin());
- const auto& [key,frame,generation,views,slots]=request.key();
+ const auto& [key,frame,generation,views,slots,fullscreen]=request.key();
  auto& pass=*dev.outputFramebuffers.at(request.key());
  const auto parent=dev.targets.framebuffers.find(frame);
  const auto original=dev.targets.passes.find(key.first);
@@ -2206,7 +2224,7 @@ bool graphicsRecordingQueue(const TintDevice& device,const TintCmd& command){
  const auto pool=device.families.find(command.pool);
  return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
 }
-[[maybe_unused]] CompositionToken reserveCompositionUniform(TintDevice& device,TintCmd& command){
+CompositionToken reserveCompositionUniform(TintDevice& device,TintCmd& command){
  if(command.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||!command.targets.inlineCommands||
     !device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)||
     (command.composition&&command.composition->sealed))return {};
@@ -2229,7 +2247,7 @@ CompositionUniform* findCompositionUniform(const TintCmd& command,CompositionTok
  }
  return nullptr;
 }
-[[maybe_unused]] void finishComposition(TintCmd& command,CompositionToken token){
+void finishComposition(TintCmd& command,CompositionToken token){
  if(auto* flag=findCompositionUniform(command,token)){flag->composed=true;}
 }
 void serviceCompositionUniform(VkDevice device,TintDevice& dev){
@@ -3423,6 +3441,65 @@ SceneImage sceneImage(const attachments::Catalog& catalog,const attachments::Tar
 bool sceneExtent(const VkRect2D& area,VkExtent2D extent){
  return !area.offset.x&&!area.offset.y&&area.extent.width==extent.width&&area.extent.height==extent.height;
 }
+void invalidateSceneImageWrite(VkCommandBuffer command,VkImage image){
+ if(!pendingCompositionRecordings.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& scene=found->second.second.deferred;
+  if(!scene||!scene->transparency)return;
+  if(image==scene->depth.image||image==scene->copiedDepth.image||image==scene->depthOutput.image||
+     std::any_of(scene->colors.begin(),scene->colors.end(),[&](const auto& color){return color.image==image;})){
+   scene.reset();
+  }
+ });
+}
+void invalidateSceneCommands(VkCommandBuffer command,bool anyScope=false){
+ if(!pendingCompositionRecordings.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& scene=found->second.second.deferred;
+  if(scene&&scene->transparency&&(anyScope||scene->pass!=DeferredRecording::Pass::Between)){scene.reset();}
+ });
+}
+void resourceOnCmdClearAttachments(VkCommandBuffer c,uint32_t n,const VkClearAttachment* clear,
+                                   uint32_t count,const VkClearRect* rects){
+ if(n&&count){invalidateSceneCommands(c);}
+ gpuCmdClearAttachments.load()(c,n,clear,count,rects);
+}
+void resourceOnCmdClearDepthStencilImage(VkCommandBuffer c,VkImage image,VkImageLayout layout,
+                                         const VkClearDepthStencilValue* clear,uint32_t n,const VkImageSubresourceRange* ranges){
+ if(n){invalidateSceneImageWrite(c,image);}
+ gpuCmdClearDepthStencilImage.load()(c,image,layout,clear,n,ranges);
+}
+#define DEFERRED_INDIRECT_DRAW(name) \
+void resourceOn##name(VkCommandBuffer c,VkBuffer buffer,VkDeviceSize offset,uint32_t count,uint32_t stride){ \
+ if(count){invalidateSceneCommands(c);} \
+ gpu##name.load()(c,buffer,offset,count,stride); \
+}
+DEFERRED_INDIRECT_DRAW(CmdDrawIndirect)
+DEFERRED_INDIRECT_DRAW(CmdDrawIndexedIndirect)
+#undef DEFERRED_INDIRECT_DRAW
+#define DEFERRED_INDIRECT_COUNT(name) \
+void resourceOn##name(VkCommandBuffer c,VkBuffer buffer,VkDeviceSize offset,VkBuffer countBuffer, \
+                       VkDeviceSize countOffset,uint32_t maxCount,uint32_t stride){ \
+ if(maxCount){invalidateSceneCommands(c);} \
+ gpu##name.load()(c,buffer,offset,countBuffer,countOffset,maxCount,stride); \
+}
+DEFERRED_INDIRECT_COUNT(CmdDrawIndirectCount)
+DEFERRED_INDIRECT_COUNT(CmdDrawIndexedIndirectCount)
+DEFERRED_INDIRECT_COUNT(CmdDrawIndirectCountKHR)
+DEFERRED_INDIRECT_COUNT(CmdDrawIndexedIndirectCountKHR)
+#undef DEFERRED_INDIRECT_COUNT
+void resourceOnCmdBeginRendering(VkCommandBuffer c,const VkRenderingInfo* info){
+ invalidateSceneCommands(c,true);
+ gpuCmdBeginRendering.load()(c,info);
+}
+void resourceOnCmdBeginRenderingKHR(VkCommandBuffer c,const VkRenderingInfo* info){
+ invalidateSceneCommands(c,true);
+ gpuCmdBeginRenderingKHR.load()(c,info);
+}
 const char* transferScopeError(const TintDevice& device,const TintCmd& command);
 void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
  if(!command.deferred)return;
@@ -3430,6 +3507,7 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
  using Pass=DeferredRecording::Pass;
  if(!begin){
   if(scene.pass==Pass::Lighting){
+   if(scene.sky&&scene.compositeRecorded){finishComposition(command,scene.transparency);}
    if(scene.sky&&device.deferredRoutes.size()<16&&device.deferredRoutes.emplace(scene.directional,scene.local).second){
     T().noteTextureEvent("vulkan-texfx-scene","识别到同一录制的原生深度副本、延迟光照和天空，方向光绘制 "+
                          std::to_string(scene.directional)+"，局部光绘制 "+std::to_string(scene.local)+
@@ -3437,6 +3515,8 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
    }
    command.deferred.reset();
   }else{
+   if(scene.pass==Pass::Geometry&&!scene.diagnostics&&
+      !scene.layers[0].recorded&&!scene.layers[1].recorded){command.deferred.reset();return;}
    if(scene.pass==Pass::DepthCopy&&scene.depthDraws==1){scene.copiedDepth=scene.depthOutput;}
    scene.setPass(Pass::Between);
   }
@@ -3454,7 +3534,7 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
  const auto depth=catalog.target(scope,std::nullopt);
  const auto& subpass=pass->second.subpasses.front();
  if(depth&&depth->format==VK_FORMAT_D24_UNORM_S8_UINT&&depth->samples==VK_SAMPLE_COUNT_1_BIT&&
-    sceneExtent(scope.area,scene.size)&&sceneExtent(scope.area,depth->size)){
+    !(depth->usage&VK_IMAGE_USAGE_STORAGE_BIT)&&sceneExtent(scope.area,scene.size)&&sceneExtent(scope.area,depth->size)){
   const auto identity=sceneImage(catalog,*depth);
   if(identity==scene.depth&&scene.copiedDepth&&subpass.colorCount==2){
    const auto mainColor=catalog.target(scope,0),secondaryColor=catalog.target(scope,1);
@@ -3482,9 +3562,9 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
   }
  }
 }
-void requestDeferredObservation(TintDevice& device,TintCmd& command){
+void requestDeferredObservation(TintDevice& device,TintCmd& command,bool transparency=false){
  const auto& scope=command.targets;
- if(device.upload.clock<device.nextDeferredProbe||command.deferred||command.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
+ if((!transparency&&device.upload.clock<device.nextDeferredProbe)||command.deferred||command.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
     !scope.legacy||!scope.inlineCommands||
     transferScopeError(device,command)||!gpuCmdSetStencilReference.load())return;
  const auto& catalog=device.targets;
@@ -3494,12 +3574,12 @@ void requestDeferredObservation(TintDevice& device,TintCmd& command){
  const auto depth=catalog.target(scope,std::nullopt);
  constexpr auto depthStencil=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
  if(!depth||depth->format!=VK_FORMAT_D24_UNORM_S8_UINT||depth->range.aspectMask!=depthStencil||
-    depth->samples!=VK_SAMPLE_COUNT_1_BIT||!sceneExtent(scope.area,depth->size))return;
+    depth->samples!=VK_SAMPLE_COUNT_1_BIT||(depth->usage&VK_IMAGE_USAGE_STORAGE_BIT)||!sceneExtent(scope.area,depth->size))return;
  std::array<SceneImage,3> colors{};
  for(unsigned slot=0;slot<colors.size();++slot){
   const auto color=catalog.target(scope,slot);
   if(!color||color->format!=(slot?VK_FORMAT_R8G8B8A8_SRGB:VK_FORMAT_R8G8B8A8_UNORM)||
-     color->samples!=VK_SAMPLE_COUNT_1_BIT||!(color->usage&VK_IMAGE_USAGE_SAMPLED_BIT)||
+     color->samples!=VK_SAMPLE_COUNT_1_BIT||!(color->usage&VK_IMAGE_USAGE_SAMPLED_BIT)||(color->usage&VK_IMAGE_USAGE_STORAGE_BIT)||
      !sceneExtent(scope.area,color->size)||
      pass->second.attachments[color->attachmentIndex].storeOp!=VK_ATTACHMENT_STORE_OP_STORE)return;
   colors[slot]=sceneImage(catalog,*color);
@@ -3508,6 +3588,7 @@ void requestDeferredObservation(TintDevice& device,TintCmd& command){
  command.deferred=std::make_unique<DeferredRecording>();
  command.deferred->size=depth->size;command.deferred->depth=sceneImage(catalog,*depth);
  command.deferred->colors=colors;
+ command.deferred->diagnostics=!transparency;
  device.nextDeferredProbe=device.upload.clock+120;
 }
 VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
@@ -4870,22 +4951,31 @@ bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::Ren
  }
  return false;
 }
-void observeDeferredDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
- if(!deferredDrawScopes.load(std::memory_order_relaxed))return;
+bool observeDeferredDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
+ if(!deferredDrawScopes.load(std::memory_order_relaxed))return false;
+ bool afterSky=false;
  tintObserve([&](auto& state){
   const auto found=state.commands.find(command);
   if(found==state.commands.end())return;
   auto& [device,bind]=found->second;
-  if(bind.deferred&&!acceptDeferredDraw(state.devices.at(device),bind,draw)){bind.deferred.reset();}
+  if(!bind.deferred)return;
+  const bool beforeSky=!bind.deferred->sky;
+  if(!acceptDeferredDraw(state.devices.at(device),bind,draw)){bind.deferred.reset();return;}
+  afterSky=beforeSky&&bind.deferred->sky&&bind.deferred->transparency&&
+   (bind.deferred->layers[0].recorded||bind.deferred->layers[1].recorded);
  });
+ return afterSky;
 }
+void compositeTransparency(VkCommandBuffer command);
 struct DeferredNativeCall {
  VkCommandBuffer command;
  bool pending=deferredDrawScopes.load(std::memory_order_relaxed)!=0;
+ bool afterSky=false;
  void native(const ms::vkcap::RenderDraw& draw){
-  if(pending){observeDeferredDraw(command,draw);pending=false;}
+  if(pending){afterSky=observeDeferredDraw(command,draw);pending=false;}
  }
  ~DeferredNativeCall(){
+  if(afterSky){compositeTransparency(command);}
   if(!pending)return;
   tintObserve([&](auto& state){
    const auto at=state.commands.find(command);
@@ -5516,6 +5606,7 @@ struct ShaderViewports {
   else{tintCmdSetViewport.load()(command,0,n,views.data());}
  }
 };
+struct TransparencyDraw;
 struct TextureDraw {
  struct Binding {
   uint32_t index;VkDescriptorSet original,replacement;TintViews views;TintSamplers samplers;TintBuffers buffers;
@@ -5538,6 +5629,7 @@ struct TextureDraw {
  std::vector<FirstImage> firstImages;
  std::optional<ParameterUpdate> parameters{};
  ShaderViewports viewports{};
+ std::shared_ptr<const TransparencyDraw> transparency{};
  unsigned profile=0,ui=0;
  bool skip=false,originalIni=false;
 };
@@ -5602,6 +5694,7 @@ struct RegexDraw {
  TextureDraw::Binding descriptor{};
  bool hdr=false,report=false;
  unsigned channels=0;
+ std::shared_ptr<const TransparencyDraw> transparency{};
 };
 bool texFxOutline(TintDevice& device,VkPipeline pipeline){
  const auto found=device.shaders.originals.find(pipeline);
@@ -5989,7 +6082,7 @@ struct OutputFramebuffer {
  std::shared_ptr<const ResumedPass> pass;
  const char* error=nullptr;
 };
-enum class OutputChange { Compatible, IndependentAllowed, Detached };
+enum class OutputChange { Compatible, IndependentAllowed, Detached, Composite };
 bool compatibleOutputViews(const attachments::Catalog& catalog,const attachments::Recording& recording,
                            const OutputBindings& original,const OutputBindings& requested,
                            attachments::Framebuffer& replacement,std::vector<uint32_t>& changed){
@@ -6092,7 +6185,8 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const attachments:
  auto replacement=frame;
  std::vector<uint32_t> changed;
  std::optional<uint16_t> independentSlots;
- if(mode==OutputChange::Detached||!compatibleOutputViews(catalog,recording,original,requested,replacement,changed)){
+ const bool fullscreen=mode==OutputChange::Composite;
+ if(mode==OutputChange::Detached||fullscreen||!compatibleOutputViews(catalog,recording,original,requested,replacement,changed)){
   if(mode==OutputChange::Compatible)return {{},"改绑后的附件布局需要独立 Vulkan 图形管线"};
   replacement.views.clear();
   independentSlots=0;
@@ -6107,7 +6201,7 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const attachments:
   }
  }
  const ResumeKey key{recording.pass,recording.passGeneration};
- const OutputFramebufferKey frameKey{key,recording.framebuffer,recording.framebufferGeneration,std::move(replacement.views),independentSlots};
+ const OutputFramebufferKey frameKey{key,recording.framebuffer,recording.framebufferGeneration,std::move(replacement.views),independentSlots,fullscreen};
  if(const auto found=device.outputFramebuffers.find(frameKey);found!=device.outputFramebuffers.end()){
   found->second->used=device.upload.clock;
   if(found->second->unavailable)return {{},"设备拒绝创建用于换绑的 Vulkan framebuffer"};
@@ -6128,6 +6222,13 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const attachments:
   if(const auto* error=independentOutputRecipe(catalog,recording,frame,requested,job.renderPass,job.independent.emplace())){
    return {{},error};
   }
+  if(fullscreen){
+   if(!sceneExtent(recording.area,frame.size)||job.renderPass.colorCount!=1||
+      job.renderPass.depth.attachment!=VK_ATTACHMENT_UNUSED||job.renderPass.definitions.size()!=1){
+    return {{},"透明合成需要完整的单颜色附件视口"};
+   }
+   job.independent->standaloneExtent={frame.size.width,frame.size.height};
+  }
  }else{
   const bool resumable=preserved?catalog.resumePreserved(recording,job.renderPass):catalog.resume(recording,&job.renderPass);
   if(!resumable)return {{},"无法保留原 Vulkan 附件的内容"};
@@ -6138,6 +6239,158 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const attachments:
  device.outputFramebuffers.emplace(frameKey,std::move(pass));
  device.outputFramebufferRequests.emplace(frameKey,std::move(job));
  return {{},"Vulkan 换绑 framebuffer 正在准备"};
+}
+struct TransparencyDraw {
+ struct Side {
+  RegexDraw shader;
+  AttachmentTransferScope output;
+  std::array<RecordedTemporaryClear,5> clear;
+ };
+ CompositionToken token;
+ AttachmentTransferScope original;
+ std::array<Side,2> sides;
+};
+void noteTransparency(TintDevice& device,VkPipeline pipeline,const std::string& message){
+ auto& reports=device.shaders.regexReports;
+ if(reports.size()<256&&reports.emplace(pipeline,0,message).second){
+  T().noteTextureEvent("vulkan-texfx-transparency",message);
+ }
+}
+OutputBindings emptyOutputs(){
+ OutputBindings result{};
+ for(auto& value:result){value.kind=migoto::Ref::Null;}
+ return result;
+}
+migoto::Ref sceneOutputRef(const attachments::Catalog& catalog,const attachments::Recording& recording,
+                          std::optional<unsigned> slot){
+ const auto output=catalog.target(recording,slot);
+ return output?migoto::Ref::attached({gpuHandle(output->view),output->viewGeneration}):migoto::Ref{};
+}
+std::optional<RecordedTemporaryClear> clearSceneImage(const TintDevice& device,const migoto::Ref& resource){
+ if(resource.kind!=migoto::Ref::Attachment||!resource.attachmentLease)return {};
+ const auto handle=attachmentView(resource.attachment);
+ const auto* image=device.targets.describe(handle,resource.attachment.generation);
+ if(!image||!(image->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return {};
+ const auto& view=device.targets.views.at(handle);
+ const auto aspects=view.range.aspectMask;
+ if(aspects==VK_IMAGE_ASPECT_COLOR_BIT){if(!gpuCmdClearColorImage.load())return {};}
+ else if(!gpuCmdClearDepthStencilImage.load())return {};
+ return RecordedTemporaryClear{view.image,view.range,aspects,{}, {},resource.attachmentLease};
+}
+bool requestTransparencyLayers(TintDevice& device,const TintCmd& command,DeferredRecording& scene,unsigned count){
+ // The same graphics queue executes the clears and draws in submission order.
+ constexpr uint64_t scope=UINT64_MAX;
+ const auto& catalog=device.targets;
+ const auto allocate=[&](std::string name,std::optional<unsigned> slot,std::string_view format={}){
+  const auto source=sceneOutputRef(catalog,command.targets,slot);
+  return source.kind==migoto::Ref::Attachment?
+   requestTemporaryImage(device,command,scope,name,source.attachment,format).ref:migoto::Ref{};
+ };
+ bool ready=true;
+ for(unsigned i=0;i<count;++i){
+  auto& side=scene.layers[i];
+  const auto prefix="TexFx transparent layer "+std::to_string(i)+"/";
+  for(unsigned j=0;j<side.material.size();++j){
+   side.material[j]=allocate(prefix+"material "+std::to_string(j),j<3?j:0);
+   ready&=side.material[j].kind==migoto::Ref::Attachment;
+  }
+  side.depth=allocate(prefix+"depth",{});
+  side.depthSample=allocate(prefix+"sampled depth",{});
+  ready&=side.depth.kind==migoto::Ref::Attachment&&side.depthSample.kind==migoto::Ref::Attachment;
+  for(unsigned j=0;j<side.lighting.size();++j){
+   side.lighting[j]=allocate(prefix+"lighting "+std::to_string(j),0,"r11g11b10_float");
+   ready&=side.lighting[j].kind==migoto::Ref::Attachment;
+  }
+ }
+ return ready;
+}
+const customShader::ShaderPtr& sceneCull(bool back){
+ static const auto make=[](VkCullModeFlags mode){
+  auto shader=std::make_shared<customShader::Shader>();
+  shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
+  shader->state.rasterTouched=shader->state.rasterMerge=true;shader->state.cull=mode;
+  return customShader::ShaderPtr(shader);
+ };
+ static const auto front=make(VK_CULL_MODE_NONE),reverse=make(VK_CULL_MODE_FRONT_BIT);
+ return back?reverse:front;
+}
+bool readOnlySceneShaders(customShader::Graphics& pipeline){
+ if(!pipeline.readOnlySceneShaders){
+  pipeline.readOnlySceneShaders=false;
+  try{
+   pipeline.readOnlySceneShaders=std::all_of(pipeline.stages.begin(),pipeline.stages.end(),[](const auto& stage){
+    if(!stage.module)return false;
+    const auto& resources=stage.bindings().resources;
+    return std::none_of(resources.begin(),resources.end(),[](const auto& entry){
+     const auto& resource=entry.second;
+     return resource.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE||resource.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER||
+            (resource.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!resource.readOnly);
+    });
+   });
+  }catch(const std::runtime_error&){}
+ }
+ return *pipeline.readOnlySceneShaders;
+}
+template<class Image>
+RegexDraw planTexFxDraw(VkDevice logical,TintDevice& device,TintCmd& command,const migoto::ShaderRegexInputs& input,
+                       const std::string& mod,Image image,bool flipped,
+                       const std::vector<customShader::ShaderPtr>& states,
+                       const std::shared_ptr<const customShader::RenderTarget>& target,bool allowTransparency){
+ const auto fallback=[&]{return planShaderRegex(logical,device,command,input,mod,image,flipped,states,target);};
+ if(!allowTransparency||!input.transparency||
+    (input.textures[0].kind!=migoto::Ref::Mod&&!(input.params[3]>0.f&&input.params[3]<1.f))||
+    !states.empty()||target||input.transparentLayer()||texFxOutline(device,command.pipeline))return fallback();
+ const auto publicIni=device.publicIni;
+ if(!publicIni||!publicIni->texFxComposite||!publicIni->texFxComposite->reason.empty()||
+    !publicIni->texFxComposite->vertex||!publicIni->texFxComposite->vertex->positiveViewport){
+  noteTransparency(device,command.pipeline,"共享库缺少可用的 TexFx 合成着色器");return fallback();
+ }
+ const auto source=device.shaders.originals.find(command.pipeline);
+ if(source==device.shaders.originals.end()||!readOnlySceneShaders(*source->second))return fallback();
+ requestDeferredObservation(device,command,true);
+ if(!command.deferred||command.deferred->pass!=DeferredRecording::Pass::Geometry||
+    (command.deferred->compositor&&command.deferred->compositor!=publicIni->texFxComposite))return fallback();
+ auto& scene=*command.deferred;
+ const auto count=input.backFace?2u:1u;
+ if(!requestTransparencyLayers(device,command,scene,count)){
+  noteTransparency(device,command.pipeline,"透明层附件正在准备或等待显存预算");return fallback();
+ }
+ if(const auto* error=requestResumePass(device,command)){
+  noteTransparency(device,command.pipeline,error);return fallback();
+ }
+ const auto& recording=command.targets;
+ const auto& frame=device.targets.framebuffers.at(recording.framebuffer);
+ auto plan=std::make_shared<TransparencyDraw>();
+ plan->original={recording.framebuffer,recording.area,device.resumedPasses.at({recording.pass,recording.passGeneration})};
+ if(!scene.transparency){scene.transparency=reserveCompositionUniform(device,command);}
+ if(!scene.transparency)return fallback();
+ plan->token=scene.transparency;
+ for(unsigned i=0;i<count;++i){
+  const auto& side=scene.layers[i];
+  auto outputs=emptyOutputs();
+  std::copy(side.material.begin(),side.material.end(),outputs.begin());outputs[8]=side.depth;
+  const auto output=requestOutputFramebuffer(device,recording,frame,{},outputs,OutputChange::Detached,false);
+  if(!output.pass)return fallback();
+  auto& planned=plan->sides[i];
+  planned.output={output.pass->framebuffer,recording.area,output.pass};
+  for(unsigned j=0;j<planned.clear.size();++j){
+   auto clear=clearSceneImage(device,j<side.material.size()?side.material[j]:side.depth);
+   if(!clear)return fallback();
+   planned.clear[j]=std::move(*clear);
+  }
+  auto layer=input;
+  layer.params[4]=i?-10.f:-20.f;
+  planned.shader=planShaderRegex(logical,device,command,layer,mod,image,flipped,{sceneCull(i!=0)},
+                                 output.pass->independent,scene.transparency);
+  if(!planned.shader.pipeline||!(planned.shader.channels&customShader::regex::cutoutChannel))return fallback();
+ }
+ auto opaque=planShaderRegex(logical,device,command,input,mod,image,flipped,states,{},scene.transparency);
+ if(!opaque.pipeline||!(opaque.channels&customShader::regex::cutoutChannel))return fallback();
+ scene.compositor=publicIni->texFxComposite;
+ command.attachmentPins.insert(plan->original.resume);
+ for(const auto& side:plan->sides){if(side.output.resume){command.attachmentPins.insert(side.output.resume);}}
+ opaque.transparency=std::move(plan);
+ return opaque;
 }
 std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
                                         const std::vector<migoto::AttachmentClear>& clears,
@@ -6792,7 +7045,7 @@ std::optional<NativeSceneDraw> planNativeSceneDraw(VkDevice logical,TintDevice& 
                                                   const SceneTextures& inputs,std::string& reason){
  const auto found=device.shaders.originals.find(source.pipeline);
  if(found==device.shaders.originals.end()||found->second!=source.recipe||
-    !source.recipe->alive.load(std::memory_order_acquire)){
+    !source.recipe->alive.load(std::memory_order_acquire)||!readOnlySceneShaders(*found->second)){
   reason="原生绘制管线已失效";return {};
  }
  const auto& pass=target.resume->independent;
@@ -6865,7 +7118,7 @@ std::optional<NativeScenePass> planNativeScenePass(
  command.attachmentPins.insert(target.resume);
  return result;
 }
-[[maybe_unused]] std::optional<NativeScenePass> planNativeScenePass(
+std::optional<NativeScenePass> planNativeScenePass(
  VkDevice logical,TintDevice& device,TintCmd& command,const std::vector<NativeSceneDraw>& source,
  const OutputBindings& outputs,const SceneTextures& inputs,std::string& reason){
  if(source.empty()){reason="原生光照没有捕获可执行的绘制";return {};}
@@ -8106,15 +8359,16 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
                        const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{},
                        const std::shared_ptr<const customShader::RenderTarget>& target={}){
     if(!input||plan.pipeline)return true;
-    const auto result=planShaderRegex(cmd->second.first,device,bind,input,T().renderMods.at(profile),
+    const auto result=planTexFxDraw(cmd->second.first,device,bind,input,T().renderMods.at(profile),
      [&](unsigned,const std::string& ref)->std::optional<unsigned>{
       const auto asset=program.original->images.find(ref);
       if(asset==program.original->images.end())return {};
       const auto found=program.images.find(asset->second);
       return found==program.images.end()||found->second.empty()?std::nullopt:std::optional<unsigned>(found->second.front()[0]);
-     },false,states,target);
+     },false,states,target,execution.attachments.empty());
     if(result.pipeline){
      plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
+     plan.transparency=result.transparency;
      if(result.descriptor.replacement){plan.bindings.push_back(result.descriptor);}
     }
     return bool(result.pipeline);
@@ -8294,6 +8548,41 @@ void recordRenderDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw)
  if(draw.indexed){cmdDrawIndexed.load()(command,draw.count,draw.instances,draw.first,draw.baseVertex,draw.firstInstance);}
  else{gpuCmdDraw.load()(command,draw.count,draw.instances,draw.first,draw.firstInstance);}
 }
+void recordTransparencyGeometry(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,
+                                const TransparencyDraw& plan,VkPipeline opaque){
+ if(!draw.count||!draw.instances)return;
+ std::array<bool,2> first{};
+ bool active=false;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& bind=found->second.second;
+  if(!bind.deferred||bind.deferred->pass!=DeferredRecording::Pass::Geometry||
+     bind.deferred->transparency.serial!=plan.token.serial||bind.deferred->transparency.buffer!=plan.token.buffer||
+     bind.targets.framebuffer!=plan.original.framebuffer||transferScopeError(state.devices.at(found->second.first),bind))return;
+  for(unsigned i=0;i<plan.sides.size();++i){
+   if(plan.sides[i].shader.pipeline){first[i]=!std::exchange(bind.deferred->layers[i].recorded,true);}
+  }
+  active=true;
+ });
+ if(!active)return;
+ const auto pipeline=tintCmdBindPipeline.load();
+ const auto descriptors=tintCmdBindDescriptorSets.load();
+ gpuCmdEndRenderPass.load()(command);
+ for(unsigned i=0;i<plan.sides.size();++i){
+  const auto& side=plan.sides[i];
+  if(!side.shader.pipeline)continue;
+  if(first[i])for(const auto& clear:side.clear){clear.record(command);}
+  RecordedOutputBinding{side.output}.record(command);
+  pipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,side.shader.pipeline);
+  const auto& extra=side.shader.descriptor;
+  descriptors(command,VK_PIPELINE_BIND_POINT_GRAPHICS,extra.extraLayout,extra.index,1,&extra.replacement,0,nullptr);
+  recordRenderDraw(command,draw);
+  gpuCmdEndRenderPass.load()(command);
+ }
+ RecordedOutputBinding{plan.original}.record(command);
+ pipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,opaque);
+}
 void bindNativeSceneDraw(VkCommandBuffer command,const NativeSceneDraw& state){
  constexpr auto graphics=VK_PIPELINE_BIND_POINT_GRAPHICS;
  tintCmdBindPipeline.load()(command,graphics,state.pipeline);
@@ -8318,7 +8607,7 @@ void bindNativeSceneDraw(VkCommandBuffer command,const NativeSceneDraw& state){
  }
  if(state.index){restoreIndexBuffer(command,state.index,state.indexOffset,state.indexType,state.indexSize,state.indexRange);}
 }
-[[maybe_unused]] void recordNativeScenePass(VkCommandBuffer command,const NativeScenePass& pass){
+void recordNativeScenePass(VkCommandBuffer command,const NativeScenePass& pass){
  // Native replay runs between render passes. Its output images already have
  // the copy/clear contents requested by the caller, in GENERAL.
  RecordedOutputBinding{pass.scope}.record(command);
@@ -8327,6 +8616,151 @@ void bindNativeSceneDraw(VkCommandBuffer command,const NativeSceneDraw& state){
   recordRenderDraw(command,draw.draw);
  }
  gpuCmdEndRenderPass.load()(command);
+}
+struct SceneCompositeDraw {
+ VkPipeline pipeline{};
+ VkPipelineLayout layout{};
+ VkDescriptorSet set{};
+ ParameterUpdate parameters;
+};
+std::optional<SceneCompositeDraw> planSceneComposite(VkDevice logical,TintDevice& device,TintCmd& command,
+                                                    const DeferredRecording& scene,const DeferredLayer& layer,bool back,
+                                                    const std::shared_ptr<const customShader::RenderTarget>& target,std::string& reason){
+ ShaderPipelines::Cached* shader=nullptr;
+ const auto handle=queueGraphicsPipeline(device,{},{},{scene.compositor},reason,shader,target);
+ if(!handle)return {};
+ const auto nearest=iniSampler(logical,device.shaders,{VK_FILTER_NEAREST,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE});
+ if(!nearest){reason="透明合成采样器不可用";return {};}
+ const auto& nativeDepth=scene.lights.front().samples[SceneDepth];
+ const auto depthView=device.targets.views.find(nativeDepth.imageView);
+ const auto sampledDepth=device.temporaryDepthViews.find(attachmentView(layer.depthSample.attachment));
+ if(depthView==device.targets.views.end()||depthView->second.range.aspectMask!=VK_IMAGE_ASPECT_DEPTH_BIT||
+    sceneImage(device.targets,depthView->first,depthView->second.generation,VK_IMAGE_ASPECT_DEPTH_BIT)!=scene.copiedDepth||
+    sampledDepth==device.temporaryDepthViews.end()){
+  reason="透明合成缺少原生深度副本或离屏深度视图";return {};
+ }
+ ShaderPipelines::Cached::Values values{};
+ std::optional<ParameterUpdate> params;
+ const auto& variant=shader->variant;
+ constexpr auto sampled=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+ for(size_t i=0;i<variant.extra.size();++i){
+  const auto& row=variant.extra[i];
+  auto& [view,sampler,buffer,range,layout,texels]=values[i];
+  if(row.resource.type==VK_DESCRIPTOR_TYPE_SAMPLER&&row.binding==0){sampler=nearest;continue;}
+  if(row.resource.type==sampled&&customShader::iniParamsBinding(row.binding,row.resource)){
+   migoto::IssuedDraw draw;
+   draw.shaderParams[{70,'x'}]=back?1.f:2.f;
+   if(!bindIniParams(device,command,draw,view,params,reason))return {};
+   layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;continue;
+  }
+  if(row.resource.type!=sampled||row.resource.dimension!=SpvDim2D||row.resource.count!=1||
+     row.resource.arrayed||row.resource.multisampled||row.binding<20||row.binding>23){
+   reason="TexFx 合成着色器的资源接口不兼容";return {};
+  }
+  layout=VK_IMAGE_LAYOUT_GENERAL;
+  switch(row.binding){
+   case 20:view=attachmentView(layer.lighting[0].attachment);break;
+   case 21:view=attachmentView(layer.material[3].attachment);break;
+   case 22:view=nativeDepth.imageView;layout=nativeDepth.imageLayout;break;
+   case 23:view=sampledDepth->second;break;
+  }
+ }
+ if(!params||variant.set||!variant.layout||variant.extra.size()!=6){reason="TexFx 合成参数未完整绑定";return {};}
+ const auto set=extraShaderSet(logical,device,*shader,values,command);
+ if(!set){reason="TexFx 合成描述符尚不可用";return {};}
+ command.pinPipeline(handle);
+ return SceneCompositeDraw{handle,variant.layout,set,std::move(*params)};
+}
+void compositeTransparency(VkCommandBuffer command){
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& [logical,bind]=found->second;
+  auto& device=state.devices.at(logical);
+  if(!bind.deferred||bind.deferred->pass!=DeferredRecording::Pass::Lighting)return;
+  auto& scene=*bind.deferred;
+  if(scene.compositeRecorded||scene.replayStateMissing||!scene.skyState||!scene.depthCopy||!scene.compositor||
+     scene.lights.empty()||!findCompositionUniform(bind,scene.transparency)||
+     bind.graphicsSetsUsed>scene.skyState->recipe->layout->sets.size())return;
+  const auto& recording=bind.targets;
+  if(const auto error=requestResumePass(device,bind))return;
+  const auto original=device.resumedPasses.at({recording.pass,recording.passGeneration});
+  const auto& frame=device.targets.framebuffers.at(recording.framebuffer);
+  auto compositeOutputs=emptyOutputs();
+  compositeOutputs[0]=sceneOutputRef(device.targets,recording,0);
+  const auto composite=requestOutputFramebuffer(device,recording,frame,{},compositeOutputs,OutputChange::Composite,false);
+  if(!composite.pass){noteTransparency(device,bind.pipeline,composite.error);return;}
+  const AttachmentTransferScope originalScope{recording.framebuffer,recording.area,original};
+  const AttachmentTransferScope compositeScope{composite.pass->framebuffer,recording.area,composite.pass};
+  struct Side {
+   NativeScenePass depth,light;
+   std::array<RecordedTemporaryClear,3> clear;
+   SceneCompositeDraw composite;
+  };
+  std::array<std::optional<Side>,2> pending;
+  const auto& restore=*scene.skyState;
+  const auto restorable=[&](const NativeSceneDraw& replay){
+   if(replay.index&&!restore.index)return false;
+   for(size_t i=0;i<replay.vertices.size();++i){if(replay.vertices[i]&&!restore.vertices[i])return false;}
+   return true;
+  };
+  if(!restorable(*scene.depthCopy)||!std::all_of(scene.lights.begin(),scene.lights.end(),restorable)){
+   noteTransparency(device,bind.pipeline,"无法恢复合成后的游戏几何绑定");return;
+  }
+  std::string reason;
+  for(unsigned i=0;i<scene.layers.size();++i){
+   const auto& layer=scene.layers[i];
+   if(!layer.recorded)continue;
+   auto depthOutputs=emptyOutputs();depthOutputs[8]=layer.depthSample;
+   SceneTextures depthInput{};depthInput[SceneDepth]=layer.depth;
+   const std::vector<NativeSceneDraw> depthDraw{*scene.depthCopy};
+   auto depth=planNativeScenePass(logical,device,bind,depthDraw,depthOutputs,depthInput,reason);
+   auto lightOutputs=emptyOutputs();lightOutputs[8]=layer.depth;
+   std::copy(layer.lighting.begin(),layer.lighting.end(),lightOutputs.begin());
+   SceneTextures lightInput{};lightInput[SceneDepth]=layer.depthSample;
+   for(unsigned role=0;role<scene.lightInputs.size();++role){
+    const auto material=std::find(scene.colors.begin(),scene.colors.end(),scene.lightInputs[role]);
+    if(material==scene.colors.end())return;
+    lightInput[role]=layer.material[size_t(material-scene.colors.begin())];
+   }
+   const auto depthReason=reason;
+   auto light=planNativeScenePass(logical,device,bind,scene.lights,lightOutputs,lightInput,reason);
+   const auto lightReason=reason;
+   auto overlay=planSceneComposite(logical,device,bind,scene,layer,i!=0,composite.pass->independent,reason);
+   if(!depth||!light||!overlay){
+    noteTransparency(device,bind.pipeline,!depth?depthReason:!light?lightReason:reason);return;
+   }
+   std::array<RecordedTemporaryClear,3> clear;
+   for(unsigned j=0;j<clear.size();++j){
+    auto task=clearSceneImage(device,j<2?layer.lighting[j]:layer.depthSample);
+    if(!task)return;
+    clear[j]=std::move(*task);
+   }
+   pending[i]=Side{std::move(*depth),std::move(*light),std::move(clear),std::move(*overlay)};
+  }
+  bind.attachmentPins.insert(original);bind.attachmentPins.insert(composite.pass);
+  // The copied depth used by the game remains distinct from the active layer depth/stencil.
+  // The sky draw has already been recorded and its state is restored before forward rendering.
+  gpuCmdEndRenderPass.load()(command);
+  for(auto i=pending.rbegin();i!=pending.rend();++i){
+   if(!*i)continue;
+   const auto& side=**i;
+   for(const auto& clear:side.clear){clear.record(command);}
+   recordNativeScenePass(command,side.depth);
+   recordNativeScenePass(command,side.light);
+   side.composite.parameters.record(command);
+   RecordedOutputBinding{compositeScope}.record(command);
+   tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,side.composite.pipeline);
+   tintCmdBindDescriptorSets.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,side.composite.layout,
+                                   0,1,&side.composite.set,0,nullptr);
+   gpuCmdDraw.load()(command,3,1,0,0);
+   gpuCmdEndRenderPass.load()(command);
+  }
+  RecordedOutputBinding{originalScope}.record(command);
+  bindNativeSceneDraw(command,restore);
+  scene.compositeRecorded=true;
+  noteTransparency(device,bind.pipeline,"已在天空与前向绘制之间录制 TexFx 透明合成");
+ });
 }
 void bindVertexOverrides(VkCommandBuffer command,const std::vector<TextureDraw::VertexBinding>& vertices,bool replace){
  auto bind=upCmdBindVertexBuffers.load();
@@ -8341,6 +8775,10 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  bindTextureDraw(command,plan,true);
  bindVertexOverrides(command,plan.vertices,true);
  if(plan.index){cmdBindIndexBuffer.load()(command,gpuHandle(plan.index->replacement),0,plan.index->replacementType);}
+ if(plan.transparency){
+  recordTransparencyGeometry(command,draw,*plan.transparency,plan.pipeline);
+  bindTextureDraw(command,plan,true);
+ }
  recordRenderDraw(command,draw);
  bindTextureDraw(command,plan,false);
  if(plan.index){restoreIndexBuffer(command,plan.index->original,plan.index->originalOffset,plan.index->originalType,
@@ -8722,11 +9160,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    };
    auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
                       const std::shared_ptr<const customShader::RenderTarget>& target={}){
-    return planShaderRegex(i->second.first,d,state,inputs,T().skinMods[shared.profile],
+    return planTexFxDraw(i->second.first,d,state,inputs,T().skinMods[shared.profile],
      [&](unsigned slot,const std::string& ref)->std::optional<unsigned>{
       const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(flipped?":flip":""));
       return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
-     },flipped,states,target);
+     },flipped,states,target,plan.attachments.empty()&&selection.dispatches.empty());
    };
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
@@ -9077,6 +9515,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
     if(shader.pipeline){
      const auto& descriptor=shader.descriptor;
      tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,shader.pipeline);
+     if(shader.transparency){recordTransparencyGeometry(command,call,*shader.transparency,shader.pipeline);}
      if(descriptor.replacement){bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,descriptor.extraLayout,descriptor.index,1,&descriptor.replacement,0,nullptr);}
     }
     recordRenderDraw(command,call);
@@ -9456,6 +9895,7 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
  if(const auto* constants=ini.find("Constants")){
   for(const auto& line:constants->lines){if(migoto::lower(line.ns)=="texfx"){source+=line.raw+'\n';}}
  }
+ source+="global $gibox_transparency = 0\n";
  for(const auto* name:{"SetFlags","SetIV","SetInstanceValues","ClearIV","ClearInstanceValues",
                       "FO.E","FO.Enable","ForceOutline.Enable","FO.D","FO.Disable","ForceOutline.Disable"}){
   const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name);
@@ -9463,6 +9903,12 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
   source+="[CommandList"+std::string(name)+"]\n";
   for(const auto& line:section->lines){source+=line.raw+'\n';}
   if(migoto::startsWith(name,"FO.")||migoto::startsWith(name,"ForceOutline.")){source+="pre run = CommandListSetFlags\n";}
+ }
+ for(const auto* name:{"BFT.E","BFT.Enable","BackFaceTransparency.Enable","BFT.D","BFT.Disable","BackFaceTransparency.Disable"}){
+  if(const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name)){
+   source+="[CommandList"+std::string(name)+"]\n";
+   for(const auto& line:section->lines){source+=line.raw+'\n';}
+  }
  }
  auto regexLists=[&](const char* name,const migoto::Section& shader){
   source+="[CommandList"+std::string(name)+"]\n";
@@ -9476,8 +9922,8 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
  // instance here so the next Android draw can use a different shader family.
  source+="post run = CommandListClearInstanceValues\n";
  regexLists("GIBoxOutlineDraw",*outline);
- source+="[CommandListGIBoxEndDraw]\npost run = CommandListSetFlags\n";
- source+="[CommandListT]\nrun = CommandListSetIV\n[CommandListTransparency]\nrun = CommandListSetIV\n";
+ source+="[CommandListGIBoxEndDraw]\npost $gibox_transparency = 0\npost $back_render_supercide = 0\npost run = CommandListSetFlags\n";
+ source+="[CommandListT]\n$gibox_transparency = 1\nrun = CommandListSetIV\n[CommandListTransparency]\nrun = CommandListT\n";
  return std::make_shared<const std::vector<migoto::IniFile>>(
   std::vector<migoto::IniFile>{{"GIBox\\TexFxEffects.ini",std::move(source),true,true}});
 }
@@ -9588,6 +10034,16 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  auto program=std::make_shared<PublicIni>();
  program->persistFile=ms::logicPersistFile(shared,".public-libraries");
  if(const auto effects=texFxEffects(libraries)){program->files=*effects;}
+ constexpr auto composition="customshader\\texfx\\showshaderoutput";
+ for(const auto& pack:libraries){
+  if(!pack.namespaces.count("texfx"))continue;
+  migoto::IniSet effects;
+  for(const auto& source:pack.files){if(source.ns=="texfx"){effects.add(source.ini);}}
+  if(const auto* section=effects.find(composition)){
+   program->texFxComposite=libraryShader(pack,composition,*section,&pack==&libraries.front());
+  }
+  break;
+ }
  migoto::IniSet included;
  std::set<std::string> paths;
  for(const auto& effect:program->files){paths.insert(migoto::lower(effect.path));included.add(effect);}
@@ -11196,8 +11652,6 @@ bool install(std::string& detail){
   get(gpuCmdSetScissorWithCountEXT,"vkCmdSetScissorWithCountEXT");
   get(upCreateComputePipelines,"vkCreateComputePipelines");
   get(upCmdDispatch,"vkCmdDispatch");
-  get(gpuCmdClearAttachments,"vkCmdClearAttachments");
-  get(gpuCmdClearDepthStencilImage,"vkCmdClearDepthStencilImage");
  }
  if(vkcap::tracker().renderTextures){
   get(gpuCmdBindIndexBuffer2,"vkCmdBindIndexBuffer2");

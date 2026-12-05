@@ -160,6 +160,7 @@ struct ShaderRegexInputs {
  std::array<Ref,2> textures{};
  // Two vec4 rows in the Vulkan uniform block, indexed as INI params 69 and 70.
  std::array<float,8> params{0,1,1,0,0,0,0,0};
+ bool transparency=false,backFace=false;
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -458,6 +459,7 @@ public:
  std::array<ListSection*,2> texFxDrawLists{};
  ListSection* texFxDrawCleanup=nullptr;
  Var* texFxOutlineOverride=nullptr;
+ std::array<Var*,3> texFxTransparency{};
  std::map<std::string,std::string> copySources;    // resource destination -> sole plain source, empty for other writes
  std::map<std::string,std::string> preparedCopies; // resource destination -> separate immutable GPU asset
  void readSections(const std::vector<IniFile>& files);
@@ -478,6 +480,12 @@ public:
    if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}
   }
   if(std::fmod(std::fabs(result.params[0]),2.0f)>=1.0f)return {};
+  const auto& scope=publicScope&&publicScope->texFxTransparency[0]?*publicScope:*this;
+  const auto value=[&](unsigned index){
+   const auto* var=scope.texFxTransparency[index];return var?var->value:0.f;
+  };
+  result.transparency=value(0)>0.f;
+  result.backFace=result.transparency&&value(1)+value(2)>0.f;
   return result;
  }
  // [Constants]: globals back to their initial values, the pre list, persisted values (upstream runs d3dx_user.ini's
@@ -1433,6 +1441,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   texFxDrawLists={projected("CommandList\\TexFx\\GIBoxMaterialDraw"),projected("CommandList\\TexFx\\GIBoxOutlineDraw")};
   texFxDrawCleanup=projected("CommandList\\TexFx\\GIBoxEndDraw");
   texFxOutlineOverride=global("$outline_mode_supercide","TexFx");
+  texFxTransparency={global("$gibox_transparency","TexFx"),global("$back_render","TexFx"),
+                     global("$back_render_supercide","TexFx")};
  }
  for(auto& kv:ini.sections){const Section& s=kv.second;
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
