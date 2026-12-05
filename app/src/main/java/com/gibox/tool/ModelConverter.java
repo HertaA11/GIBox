@@ -1383,8 +1383,15 @@ public final class ModelConverter {
         Map<Map<String,Integer>,List<Draw>> out=new HashMap<>();List<String> differ=new ArrayList<>();int count=0;
         List<List<Draw>> all;try{all=coreDrawsOf(L,assignments,core);}catch(Exception ex){log.append("3dm 后端未用于本次转换：").append(ex.getMessage()).append("；按转换器自己的求值\n");return;}
         for(int i=0;i<assignments.size();i++){Map<String,Integer> vars=assignments.get(i);List<Draw> ds=all.get(i);
+            Map<String,Resource> rs=resources(ini,src,vars);
+            String incomplete=incompleteComponentReplay(L.drawn.get(i),ds,rs);
+            if(incomplete!=null){
+                log.append("3dm 后端未用于本次转换：").append(incomplete)
+                    .append(" 的公共 Component 绘制未被逻辑核心完整回放；保留转换器的兼容绘制\n");
+                return;
+            }
             for(Draw d:ds)if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part))))count++;
-            Map<String,Resource> rs=resources(ini,src,vars);List<String> mine=new ArrayList<>(),theirs=new ArrayList<>();
+            List<String> mine=new ArrayList<>(),theirs=new ArrayList<>();
             for(Draw d:L.drawn.get(i))mine.add(drawText(d,rs));for(Draw d:ds)if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part))))theirs.add(drawText(d,rs));
             if(!mine.equals(theirs)){List<String> a=new ArrayList<>(mine),b=new ArrayList<>(theirs);a.removeAll(theirs);b.removeAll(mine);
                 for(String x:a)differ.add("旧求值有、3dm 后端没有："+x);for(String x:b)differ.add("3dm 后端有、旧求值没有："+x);if(a.isEmpty()&&b.isEmpty())differ.add("绘制顺序不同："+theirs);}
@@ -1392,6 +1399,28 @@ public final class ModelConverter {
         ini.coreDraws=out;
         if(differ.isEmpty())log.append("3dm 后端：由逻辑核心按 XXMI 的方式运行 INI 决定绘制（").append(count).append(" 次），与转换器自己的求值一致\n");
         else{log.append("3dm 后端：由逻辑核心按 XXMI 的方式运行 INI 决定绘制（").append(count).append(" 次），与转换器自己的求值不同，按 3dm 后端转换：\n");for(int k=0;k<differ.size()&&k<8;k++)log.append("    ").append(differ.get(k)).append('\n');if(differ.size()>8)log.append("    …共 ").append(differ.size()).append(" 处\n");}}
+    private static String incompleteComponentReplay(List<Draw> expected,List<Draw> replayed,Map<String,Resource> resources){
+        Set<String> parts=new HashSet<>();
+        for(Draw draw:expected)if(draw.bindings.containsKey("compat:texfx-component"))parts.add(draw.part);
+        if(parts.isEmpty())return null;
+        List<Draw> remaining=new ArrayList<>(replayed);
+        for(Draw draw:expected){
+            if(!parts.contains(draw.part))continue;
+            int match=-1;
+            for(int i=0;i<remaining.size();i++){
+                Draw candidate=remaining.get(i);
+                if(draw.part.equals(candidate.part)&&draw.hash.equals(candidate.hash)&&draw.count==candidate.count
+                    &&draw.start==candidate.start&&draw.base==candidate.base
+                    &&Objects.equals(resource(resources,draw.bindings.get("ib")),resource(resources,candidate.bindings.get("ib")))){
+                    match=i;
+                    break;
+                }
+            }
+            if(match<0)return draw.part;
+            remaining.remove(match);
+        }
+        return null;
+    }
     /** One draw as the comparison sees it: the part, its range and the file of every field. */
     private static String drawText(Draw d,Map<String,Resource> rs){StringBuilder t=new StringBuilder(d.part).append(" count=").append(d.count<0?"auto":Integer.toString(d.count)).append(" start=").append(d.start);
         String[] names={"ib","position","blend","texcoord"};String[] keys={"ib",streamKey(0),streamKey(1),streamKey(2)};

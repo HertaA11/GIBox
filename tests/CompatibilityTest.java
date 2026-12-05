@@ -127,6 +127,16 @@ public final class CompatibilityTest {
         ByteBuffer ix=Fixtures.data(out,0,"indices"),positions=Fixtures.data(out,0,"positions");
         ok(body&&color&&positions.getFloat(ix.getInt(12)*12)==5&&positions.getFloat(ix.getInt(16)*12)==4&&positions.getFloat(ix.getInt(20)*12)==3,"TexFx start offset survives vertex compaction; PNG and PC filename casing");
         ok(log.toString().contains("重复 Present")&&log.toString().contains("重复按键")&&log.toString().contains("未复刻 PC 着色器")&&log.toString().contains("face.ini"),"compatibility decisions and limits must be visible");
+        if(nativeChecker!=null){
+            File replayOut=new File(base,"hohe-replay");
+            StringBuilder replayLog=new StringBuilder();
+            ModelConverter.convert(src,null,replayOut,10000073,new ModelConverter.Options().variants(true).fallback("Body")
+                .core(request->runNative("--draws",request,base)),DECODE,replayLog);
+            ok(Fixtures.draws(replayOut,0,Fixtures.set("$wings",0)).size()==1
+                &&Fixtures.draws(replayOut,0,Fixtures.set("$wings",1)).equals(on),
+                "core replay without TexFx must preserve the conditional Component geometry");
+            ok(replayLog.toString().contains("CitlaliBody 的公共 Component 绘制未被逻辑核心完整回放"),replayLog.toString());
+        }
         // Two actual geometry INIs must never silently pick one, even when both have a face sidecar.
         GimiPatternsTest.put(src,"second.ini",text);boolean refused=false;
         try{ModLibrary.modRoot(archive);}catch(IllegalArgumentException e){refused=e.getMessage().contains("套 INI 方案");}ok(refused,"ambiguous geometry must be refused until a scheme is chosen");

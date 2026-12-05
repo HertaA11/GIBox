@@ -1187,6 +1187,12 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\n$f = time % 3\n"+draws);CHECK(!r.ok&&says(r,"依赖 MOD 自身变量以外的数据")&&says(r,"time"));}
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif time > 5\n $f = 1\nendif\n"+draws);CHECK(!r.ok&&says(r,"所在条件依赖 MOD 自身变量以外的数据"));}
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\n$f = 1\n[TextureOverrideZ]\nhash = 3\n$f = 2\n"+draws);CHECK(!r.ok&&says(r,"绘制过程中修改了 $\\mods\\r\\r.ini\\f"));}
+ // A Present shader cannot be rehearsed, but game-dependent geometry can still be converted as outfits.
+ {const std::string ini="[Constants]\nglobal $f = 0\n[Present]\nrun = CustomShaderHelp\n$f = 1\n";
+  auto shaderOnly=rehearse(ini+draws);
+  CHECK(!shaderOnly.ok&&!shaderOnly.external&&says(shaderOnly,"运行了自定义着色器"));
+  auto driven=rehearse(ini+"[TextureOverrideZ]\nhash = 3\n$f = 2\n"+draws);
+  CHECK(!driven.ok&&driven.external&&says(driven,"绘制过程中修改了 $\\mods\\r\\r.ini\\f"));}
  {auto r=rehearse("[Constants]\nglobal $g = 0\n[Present]\n$g = 1 - $g\n[CommandListPick]\nlocal $f\n$f = $g\nif $f == 1\n ib = ResourceA\nendif\n[TextureOverrideP]\nhash = 1\nrun = CommandListPick\n[ResourceA]\nfilename = a.ib\n");
   CHECK(!r.ok&&says(r,"绘制过程中修改了 CommandList\\Mods\\R\\r.ini\\Pick local $f"));}   // a local of a list the draws run
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
