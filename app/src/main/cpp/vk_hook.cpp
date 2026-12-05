@@ -311,7 +311,7 @@ struct TintSet {
  VkDescriptorPool pool{};uint32_t shape=0,written=0;
  std::array<VkDescriptorImageInfo,tintBindings> images{};
  struct Cache {VkDescriptorSet set{};uint64_t generation=0,serial=0;};std::array<Cache,2> cache{};
- std::map<std::tuple<TintViews,TintSamplers,TintBuffers>,Cache> textureCache{};
+ std::map<std::tuple<TintViews,TintSamplers,TintBuffers,uint32_t>,Cache> textureCache{};
  std::shared_ptr<const MixedLayout> mixed{};
  std::map<unsigned,VkDescriptorBufferInfo> buffers{};
 };
@@ -2169,14 +2169,12 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
   VkFormatProperties format{};
   if(const auto query=upGetPhysicalDeviceFormatProperties.load()){query(dev.shaders.physical,spec.format,&format);}
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-  if((format.optimalTilingFeatures&required)==required){
-   dev.filterableTemporaryAttachments.insert(spec.format);
-   if(spec.range.aspectMask==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)){
-    auto depth=view;depth.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
-    VkImageView sampled{};
-    if(tintCreateImageView.load()(device,&depth,nullptr,&sampled)==VK_SUCCESS){
-     dev.temporaryDepthViews.emplace(image.view,sampled);
-    }
+  if((format.optimalTilingFeatures&required)==required){dev.filterableTemporaryAttachments.insert(spec.format);}
+  if((ci.usage&VK_IMAGE_USAGE_SAMPLED_BIT)&&spec.range.aspectMask==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)){
+   auto depth=view;depth.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
+   VkImageView sampled{};
+   if(tintCreateImageView.load()(device,&depth,nullptr,&sampled)==VK_SUCCESS){
+    dev.temporaryDepthViews.emplace(image.view,sampled);
    }
   }
  }
@@ -4592,13 +4590,14 @@ bool tintPool(VkDevice device,TintDevice& dev){
  dev.pool={};return false;
 }
 VkDescriptorSet tintClone(VkDevice d,TintDevice& dev,TintSet& target,TintImg* image,unsigned part,const TintViews& overrides,
-                         const TintSamplers& samplers={},TintCmd* command=nullptr,const TintBuffers& buffers={}){
+                         const TintSamplers& samplers={},TintCmd* command=nullptr,const TintBuffers& buffers={},
+                         uint32_t temporaryViews=0){
  const bool preset=std::any_of(overrides.begin(),overrides.end(),[](auto view){return bool(view);})||
                    std::any_of(buffers.begin(),buffers.end(),[](const auto& buffer){return bool(std::get<0>(buffer));});
  if(!preset&&!image)return {};
  const auto generation=image?image->generation:0;
  if(target.textureCache.size()>=tintSetLimit){target.textureCache.clear();}
- auto& saved=preset?target.textureCache[{overrides,samplers,buffers}]:target.cache.at(part);
+ auto& saved=preset?target.textureCache[{overrides,samplers,buffers,temporaryViews}]:target.cache.at(part);
  if(auto clone=dev.clones.find(saved.set);clone!=dev.clones.end()&&clone->second.valid&&saved.generation==generation&&clone->second.serial==saved.serial){
   clone->second.used=dev.upload.clock;
   if(command){command->pin(saved.set);}
@@ -4607,7 +4606,10 @@ VkDescriptorSet tintClone(VkDevice d,TintDevice& dev,TintSet& target,TintImg* im
  const auto count=tintSlotCount(target.shape);
  const auto slots=writtenMask(target),sampled=imageMask(target);
  if(dev.allocated>=tintSetLimit)return {};
- for(unsigned i=0;i<count;i++)if((overrides[i]||(!preset&&i==0))&&target.images[i].imageLayout!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)return {};
+ for(unsigned i=0;i<count;i++){
+  if((overrides[i]||(!preset&&i==0))&&!(temporaryViews&(1u<<i))&&
+     target.images[i].imageLayout!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)return {};
+ }
  for(uint32_t i=0;i<count;i++){
   if((sampled&(1u<<i))&&(!target.images[i].imageView||!target.images[i].sampler))return {};
  }
@@ -4636,7 +4638,10 @@ VkDescriptorSet tintClone(VkDevice d,TintDevice& dev,TintSet& target,TintImg* im
  ++dev.allocated;
  auto images=target.images;if(!preset)images[0].imageView=view;
  else for(unsigned b=0;b<count;b++){
-  if(overrides[b]){images[b].imageView=overrides[b];}
+  if(overrides[b]){
+   images[b].imageView=overrides[b];
+   if(temporaryViews&(1u<<b)){images[b].imageLayout=VK_IMAGE_LAYOUT_GENERAL;}
+  }
   if(samplers[b]){images[b].sampler=samplers[b];}
  }
  std::array<VkWriteDescriptorSet,tintBindings> writes{};
@@ -4814,6 +4819,7 @@ struct TextureDraw {
  struct Binding {
   uint32_t index;VkDescriptorSet original,replacement;TintViews views;TintSamplers samplers;TintBuffers buffers;
   VkPipelineLayout extraLayout{};
+  uint32_t temporaryViews=0;
  };
  struct VertexBinding {unsigned slot;VkBuffer original,replacement;VkDeviceSize originalOffset,replacementOffset;};
  struct IndexBinding {
@@ -5235,6 +5241,17 @@ struct AttachmentOperations {
  std::vector<std::shared_ptr<const customShader::RenderTarget>> independentDraws;
  bool changesOutputs=false;
  bool empty()const{return before.empty()&&after.empty();}
+ const AttachmentTransferScope* outputAtDraw(size_t draw,size_t preDraws,bool caller=false)const{
+  const auto last=[](const auto& phase,size_t index)->const AttachmentTransferScope*{
+   for(auto it=phase.rbegin();it!=phase.rend();++it){
+    if(it->beforeDraw>index)continue;
+    if(const auto* output=std::get_if<RecordedOutputBinding>(&it->action))return &output->scope;
+   }
+   return nullptr;
+  };
+  if(!caller&&draw>=preDraws){if(const auto* scope=last(after,draw-preDraws))return scope;}
+  return last(before,std::min(draw,preDraws));
+ }
  void pin(TintCmd& command)const{
   for(const auto* phase:{&before,&after})for(const auto& op:*phase){
    std::visit([&](const auto& action){
@@ -5679,15 +5696,7 @@ struct TextureExecution : TextureDraw {
 const char* transferScopeAtDraw(TintDevice& device,const TintCmd& command,const AttachmentOperations& operations,
                                 size_t index,size_t preDraws,AttachmentTransferScope& target){
  if(const char* error=transferScopeError(device,command))return error;
- const auto find=[&](const auto& phase,size_t draw){
-  for(auto it=phase.rbegin();it!=phase.rend();++it){
-   if(it->beforeDraw>draw)continue;
-   if(const auto* change=std::get_if<RecordedOutputBinding>(&it->action)){target=change->scope;return true;}
-  }
-  return false;
- };
- if(index<preDraws?find(operations.before,index):
-    find(operations.after,index-preDraws)||find(operations.before,preDraws))return nullptr;
+ if(const auto* changed=operations.outputAtDraw(index,preDraws)){target=*changed;return nullptr;}
  if(const char* error=requestResumePass(device,command))return error;
  const auto& rec=command.targets;
  const auto pass=command.isolatedPass?command.isolatedPass:device.resumedPasses.at({rec.pass,rec.passGeneration});
@@ -6010,6 +6019,46 @@ const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,
  view=selected;
  command.attachmentPins.insert(ref.attachmentLease);
  return nullptr;
+}
+std::optional<VkImageView> nativeTemporaryView(const TintDevice& device,TintCmd& command,
+                                               const migoto::Ref& ref,const VkDescriptorImageInfo& original,
+                                               VkFramebuffer active){
+ const auto& catalog=device.targets;
+ const auto originalView=catalog.views.find(original.imageView);
+ const auto sampler=device.samplers.find(original.sampler);
+ const auto frame=catalog.framebuffers.find(active);
+ if(!ref.attachmentLease||originalView==catalog.views.end()||sampler==device.samplers.end()||
+    frame==catalog.framebuffers.end()||!graphicsRecordingQueue(device,command))return {};
+ const auto originalImage=catalog.describe(original.imageView,originalView->second.generation);
+ const auto handle=attachmentView(ref.attachment);
+ const auto image=catalog.describe(handle,ref.attachment.generation);
+ if(!originalImage||!image||originalImage->format!=image->format||originalImage->samples!=image->samples||
+    image->samples!=VK_SAMPLE_COUNT_1_BIT||!(image->usage&VK_IMAGE_USAGE_SAMPLED_BIT))return {};
+ const auto& view=catalog.views.at(handle);
+ const auto& old=originalView->second;
+ const auto area=attachments::mipExtent(image->size,view.range.baseMipLevel);
+ const auto oldArea=attachments::mipExtent(originalImage->size,old.range.baseMipLevel);
+ if(area.width!=oldArea.width||area.height!=oldArea.height)return {};
+ for(const auto& [output,generation]:frame->second.views){
+  if(!output)continue;
+  if(!catalog.describe(output,generation)||catalog.views.at(output).image==view.image)return {};
+ }
+ const auto& sampling=sampler->second;
+ if(sampling.magFilter==VK_FILTER_LINEAR||sampling.minFilter==VK_FILTER_LINEAR||
+    sampling.mipmapMode==VK_SAMPLER_MIPMAP_MODE_LINEAR||sampling.anisotropyEnable){
+  if(!device.filterableTemporaryAttachments.count(image->format))return {};
+ }
+ VkImageView selected=handle;
+ const auto aspect=old.range.aspectMask;
+ if(aspect==VK_IMAGE_ASPECT_DEPTH_BIT&&view.range.aspectMask==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)){
+  const auto depth=device.temporaryDepthViews.find(handle);
+  if(depth==device.temporaryDepthViews.end())return {};
+  selected=depth->second;
+ }else if((aspect!=VK_IMAGE_ASPECT_COLOR_BIT&&aspect!=VK_IMAGE_ASPECT_DEPTH_BIT)||aspect!=view.range.aspectMask){
+  return {};
+ }
+ command.attachmentPins.insert(ref.attachmentLease);
+ return selected;
 }
 bool hasBoundedText(const ms::Bytes& bytes){
  // The stock layout shader reads through a terminator and can emit one record per glyph,
@@ -7024,11 +7073,14 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     });
    };
    std::set<std::string> injectedDescriptorSlots;
+   TextureExecution execution;
    auto resolveBindings=[&](const std::map<std::string,migoto::Ref>& bindings,const ms::vkcap::RenderDraw& pass,
-                            bool ownGeometry,std::string& reason,bool autoGeometry=false)->std::optional<TextureDraw>{
+                            bool ownGeometry,std::string& reason,size_t drawIndex,bool caller=false,
+                            bool autoGeometry=false)->std::optional<TextureDraw>{
     std::array<TintViews,8> replacements{};
     std::array<TintSamplers,8> samplers{};
     std::array<TintBuffers,8> buffers{};
+    std::array<uint32_t,8> temporaryViews{};
     std::vector<TextureDraw::VertexBinding> vertexBindings;
     std::vector<TextureDraw::FirstImage> firstImages;
     std::optional<TextureDraw::IndexBinding> indexBinding;
@@ -7044,9 +7096,6 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(original&&program.original->shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))continue;
      const auto target=targets.find(slot);
      if(target==targets.end()&&ref.kind==migoto::Ref::Null&&injectedDescriptorSlots.count(slot))continue;
-     if(ref.kind==migoto::Ref::Attachment){
-      reason=slot+"：临时颜色图像需要 CustomShader 的独立纹理描述符";return {};
-     }
      if(original&&gimiTextureSlot(slot)){
       if(!strict&&target==targets.end())continue;
       if(target!=targets.end()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
@@ -7106,6 +7155,17 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      const auto [set,binding]=target->second;
      if(!sets[set])return {};
      const bool sampled=imageMask(*sets[set])&(1u<<binding);
+     if(ref.kind==migoto::Ref::Attachment){
+      const auto* output=execution.attachments.outputAtDraw(drawIndex,selected.preDraws,caller);
+      const auto active=output?output->framebuffer:bind.targets.framebuffer;
+      const auto view=sampled?nativeTemporaryView(device,bind,ref,sets[set]->images[binding],active):std::nullopt;
+      auto& out=replacements[set][binding];
+      if(!view||(out&&out!=*view)){
+       reason=slot+"：临时附件与原始采样视图、采样器或当前 framebuffer 不兼容";return {};
+      }
+      out=*view;temporaryViews[set]|=1u<<binding;
+      continue;
+     }
      if(original&&ref.kind==migoto::Ref::Buffer){
       const auto usage=iniBufferView(device,ref);
       const auto destination=T().boundDrawDescriptor(gpuHandle(command),{ResourceKind::Constant,set,binding});
@@ -7201,13 +7261,12 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     for(unsigned i=0;i<sets.size();i++){
      if(std::none_of(replacements[i].begin(),replacements[i].end(),[](auto view){return bool(view);})&&
         std::none_of(buffers[i].begin(),buffers[i].end(),[](const auto& buffer){return bool(std::get<0>(buffer));}))continue;
-     const auto set=tintClone(cmd->second.first,device,*sets[i],nullptr,0,replacements[i],samplers[i],&bind,buffers[i]);
+     const auto set=tintClone(cmd->second.first,device,*sets[i],nullptr,0,replacements[i],samplers[i],&bind,buffers[i],temporaryViews[i]);
      if(!set){reason="DescriptorSet "+std::to_string(i)+" 无法安全换绑";return {};}
-     plan.bindings.push_back({i,available[i],set,replacements[i],samplers[i],buffers[i]});
+     plan.bindings.push_back({i,available[i],set,replacements[i],samplers[i],buffers[i],{},temporaryViews[i]});
     }
     return plan;
    };
-   TextureExecution execution;
    execution.profile=profile;execution.originalIni=original;execution.skip=selected.skip;
    std::string reason;
    auto reject=[&](const std::string& where){
@@ -7298,13 +7357,13 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(!bindGraphicsResources(cmd->second.first,device,bind,*program.original,image,*shader,remaining,extra,issued,injectedDescriptorSlots,reason)){
       reject(issued.where+" "+issued.line);return;
      }
-     bindings=resolveBindings(remaining,*replay,custom&&!automaticVertices,reason,automaticVertices);
+     bindings=resolveBindings(remaining,*replay,custom&&!automaticVertices,reason,i,false,automaticVertices);
      if(bindings){
       bindings->bindings.push_back(extra.bindings.front());
       bindings->firstImages.insert(bindings->firstImages.end(),extra.firstImages.begin(),extra.firstImages.end());
       bindings->parameters=std::move(extra.parameters);
      }
-    }else{bindings=resolveBindings(issued.bindings,*replay,custom&&!automaticVertices,reason,automaticVertices);}
+    }else{bindings=resolveBindings(issued.bindings,*replay,custom&&!automaticVertices,reason,i,false,automaticVertices);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
     if(automaticVertices){bindings->vertices=std::move(autoBindings);}
     if(issued.shaderRegex){
@@ -7333,7 +7392,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    }
    if(!selected.skip){
     const bool custom=independent(selected.bindings);
-    auto caller=resolveBindings(selected.bindings,draw,custom,reason);
+    auto caller=resolveBindings(selected.bindings,draw,custom,reason,selected.preDraws,true);
     if(!caller){if(strict||custom){reject("原版绘制");}return;}
     if(!applyRegex(*caller,selected.shaderRegex)&&!execution.attachments.empty()){
      reason="着色器效果尚未就绪";reject("原版绘制");return;
@@ -7664,13 +7723,17 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
   const auto originalMaterial=overlay?overlay->replacement:plan.original;
   auto material=[&](TintViews views){
    TintSamplers samplers{};
+   uint32_t temporaryViews=0;
    bool merged=false;
    if(overlay){for(size_t k=0;k<views.size();k++){
-    if(!views[k]&&overlay->views[k]){views[k]=overlay->views[k];samplers[k]=overlay->samplers[k];merged=true;}
+    if(!views[k]&&overlay->views[k]){
+     views[k]=overlay->views[k];samplers[k]=overlay->samplers[k];merged=true;
+     temporaryViews|=overlay->temporaryViews&(1u<<k);
+    }
    }}
    const auto buffers=overlay?overlay->buffers:TintBuffers{};
    merged|=std::any_of(buffers.begin(),buffers.end(),[](const auto& buffer){return bool(std::get<0>(buffer));});
-   auto set=tintClone(i->second.first,d,*materials,view,0,views,samplers,&state,buffers);
+   auto set=tintClone(i->second.first,d,*materials,view,0,views,samplers,&state,buffers,temporaryViews);
    if(set&&merged){plan.overlayUsed=true;}
    return set;
   };

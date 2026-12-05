@@ -2027,6 +2027,9 @@ static void ordinaryTextureTrial(){
   "pre $rejected = 1\nif ResourceAttachment !== null\nclear = ResourceAttachment 0.25\nendif\n"
   "[TextureOverrideResetAttachment]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 34\n"
   "pre ResourceAttachment = ref o1\n"
+  "[ResourceTemporaryDepth]\n"
+  "[TextureOverrideSampleTemporaryDepth]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 35\n"
+  "handling = skip\n$rejected = 1\n"+sampledSlot+" = ref ResourceTemporaryDepth\ndraw = from_caller\n"
   "[TextureOverrideEye]\nhash = 12345678\nmatch_vulkan = texture:"+rawHash(hash)+"\nmatch_vertex_count = 15\nrun = CommandList\\PaintLib\\Apply\n"
   "[ShaderOverrideExplicit]\nhash = 0102030405060708\nmatch_vulkan = ps:"+rawHash(shader)+"\nchecktextureoverride = "+sampledSlot+"\n";
  ini.files={{"",source},{"helper\\Paint.ini","namespace = PaintLib\n[CommandListApply]\nthis = ref ResourceColor\n"}};
@@ -2186,6 +2189,45 @@ static void ordinaryTextureTrial(){
  currentView={clearView,6};
  calls.clear();resourceOnCmdDraw(command,33,1,0,0);
  assert((calls==std::vector<uintptr_t>{33})&&changed->value==0);
+ const auto nativeDepth=fake<VkImage>(550),layerDepth=fake<VkImage>(551);
+ const auto layerView=fake<VkImageView>(552),depthSample=fake<VkImageView>(553);
+ const auto depthFormat=VK_FORMAT_D24_UNORM_S8_UINT;
+ const auto depthLayout=VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+ const auto depthUsage=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+ targetCatalog.images.emplace(nativeDepth,attachments::Image{depthFormat,{8,8},depthUsage,samples,1,1,7});
+ targetCatalog.images.emplace(layerDepth,attachments::Image{depthFormat,{8,8},depthUsage,samples,1,1,8});
+ targetCatalog.views.emplace(gameView,attachments::View{nativeDepth,depthFormat,{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1},9,7});
+ targetCatalog.views.emplace(layerView,attachments::View{layerDepth,depthFormat,
+  {VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,1,0,1},10,8});
+ dev.temporaryDepthViews.emplace(layerView,depthSample);
+ auto depthRef=migoto::Ref::attached({gpuHandle(layerView),10});
+ depthRef.attachmentLease=std::make_shared<char>(0);
+ clearLogic.customResources["resourcetemporarydepth"]=depthRef;
+ set.images[3].imageLayout=depthLayout;
+ dev.samplers[sampler]={};
+ static unsigned writesToDepth;
+ writesToDepth=0;
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){*out=fake<VkDescriptorSet>(554);return VK_SUCCESS;};
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t copies,const VkCopyDescriptorSet*){
+  assert(n==3&&!copies&&writes[0].dstBinding==3);
+  const auto& image=*writes[0].pImageInfo;
+  assert(image.imageView==fake<VkImageView>(553)&&image.imageLayout==VK_IMAGE_LAYOUT_GENERAL&&image.sampler==fake<VkSampler>(510));
+  ++writesToDepth;
+ };
+ calls.clear();resourceOnCmdDraw(command,35,1,0,0);resourceOnCmdDraw(command,35,1,0,0);
+ assert((calls==std::vector<uintptr_t>{554,35,gpuHandle(original),554,35,gpuHandle(original)}));
+ assert(writesToDepth==1&&changed->value==1&&set.images[3].imageView==gameView&&set.images[3].imageLayout==depthLayout);
+ assert(commandState.attachmentPins.count(depthRef.attachmentLease));
+ changed->value=0;
+ dev.samplers[sampler].magFilter=VK_FILTER_LINEAR; // This depth format is nearest-only in the fixture.
+ calls.clear();resourceOnCmdDraw(command,35,1,0,0);
+ assert((calls==std::vector<uintptr_t>{35})&&changed->value==0&&writesToDepth==1);
+ dev.samplers[sampler].magFilter=VK_FILTER_NEAREST;
+ currentView={layerView,10}; // Reading the active output through an alias must never record a draw.
+ calls.clear();resourceOnCmdDraw(command,35,1,0,0);
+ assert((calls==std::vector<uintptr_t>{35})&&changed->value==0&&writesToDepth==1);
+ currentView={clearView,6};
+ set.images[3].imageLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
  commandState.targets={};
  dev.unprotectedPools.erase(commandState.pool);
  gpuCmdClearAttachments=oldClear;
