@@ -106,7 +106,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CreateSemaphore) X(DestroySemaphore) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(ImportSemaphoreFdKHR) \
  X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
- X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery)
+ X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery) X(CmdSetStencilReference)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CmdSetViewportWithCount)
@@ -325,6 +325,7 @@ uint64_t commandPinsRevision=1; // guarded by TintState::mutex
 uint64_t geometryRevision=1;
 struct ResumedPass;
 struct CompositionRecording;
+struct DeferredRecording;
 std::atomic<bool> trackShaderViewports{false};
 struct RecordedViewports {
  std::vector<VkViewport> values;
@@ -370,7 +371,9 @@ struct TintCmd {
  uint32_t openQueries=0;
  bool queryStateUnknown=false;
  RecordedViewports recordedViewports{};
+ std::array<std::optional<uint32_t>,2> stencilReference{};
  std::unique_ptr<CompositionRecording> composition{};
+ std::unique_ptr<DeferredRecording> deferred{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
@@ -668,6 +671,45 @@ struct CompositionRecording {
  CompositionRecording(const CompositionRecording&)=delete;
  CompositionRecording& operator=(const CompositionRecording&)=delete;
 };
+// A depth-only view and the depth-stencil attachment can refer to the same plane.
+// Framebuffer and descriptor view handles alone cannot establish that relationship.
+struct SceneImage {
+ VkImage image{};
+ uint64_t generation=0;
+ uint32_t mip=0,layer=0;
+ bool operator==(const SceneImage& rhs)const{
+  return std::tie(image,generation,mip,layer)==std::tie(rhs.image,rhs.generation,rhs.mip,rhs.layer);
+ }
+ bool operator!=(const SceneImage& rhs)const{return !(*this==rhs);}
+ explicit operator bool()const{return bool(image);}
+};
+enum SceneInput { SceneNormals,SceneAlbedo,SceneSpecular,SceneDepth,SceneInputCount };
+enum class SceneDraw { Other,DepthCopy,Directional,Local,Sky };
+struct SceneShader {
+ SceneDraw kind=SceneDraw::Other;
+ std::array<std::optional<customShader::Interface::Slot>,SceneInputCount> inputs{};
+};
+std::atomic<unsigned> deferredDrawScopes{0};
+struct DeferredRecording {
+ enum class Pass { Geometry,Between,DepthCopy,Lighting };
+ Pass pass=Pass::Geometry;
+ VkExtent2D size{};
+ std::array<SceneImage,3> colors{};
+ SceneImage depth{},depthOutput{},copiedDepth{};
+ std::array<SceneImage,3> lightInputs{};
+ unsigned depthDraws=0,directional=0,local=0;
+ bool sky=false;
+ DeferredRecording()=default;
+ ~DeferredRecording(){setPass(Pass::Between);}
+ void setPass(Pass next){
+  const auto watches=[](Pass scope){return scope==Pass::DepthCopy||scope==Pass::Lighting;};
+  if(watches(pass)&&!watches(next)){deferredDrawScopes.fetch_sub(1,std::memory_order_relaxed);}
+  else if(!watches(pass)&&watches(next)){deferredDrawScopes.fetch_add(1,std::memory_order_relaxed);}
+  pass=next;
+ }
+ DeferredRecording(const DeferredRecording&)=delete;
+ DeferredRecording& operator=(const DeferredRecording&)=delete;
+};
 struct TemporaryBufferKey {
  uint64_t scope;
  std::string name;
@@ -921,6 +963,7 @@ struct ShaderPipelines {
  bool parameterImagesUnsupported=false;
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
+ std::map<VkPipeline,SceneShader> sceneShaders;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
  std::set<std::tuple<VkPipeline,unsigned,uint32_t,unsigned>> regexDrawReports;
@@ -1025,6 +1068,8 @@ struct TintDevice {
  std::shared_ptr<migoto::Engine> publicLogic;
  size_t publicDiagnostics=0;
  std::set<std::string> observationWarnings;
+ std::set<std::pair<unsigned,unsigned>> deferredRoutes;
+ uint64_t nextDeferredProbe=0;
  std::map<std::shared_ptr<const ms::AnimationSpec>,ms::FrameLoop> animationClocks;
  uint64_t renderFrame=0;
  double nextLogicStatus=0;
@@ -3312,16 +3357,115 @@ void resourceOnDestroySwapchainKHR(VkDevice d,VkSwapchainKHR swapchain,const VkA
  });
  gpuDestroySwapchainKHR.load()(d,swapchain,a);
 }
+SceneImage sceneImage(const attachments::Catalog& catalog,VkImageView handle,uint64_t generation,
+                      VkImageAspectFlags aspects){
+ if(!catalog.describe(handle,generation))return {};
+ const auto& view=catalog.views.at(handle);
+ if((view.range.aspectMask&aspects)!=aspects)return {};
+ return {view.image,view.imageGeneration,view.range.baseMipLevel,view.range.baseArrayLayer};
+}
+SceneImage sceneImage(const attachments::Catalog& catalog,const attachments::Target& target){
+ return sceneImage(catalog,target.view,target.viewGeneration,target.range.aspectMask);
+}
+bool sceneExtent(const VkRect2D& area,VkExtent2D extent){
+ return !area.offset.x&&!area.offset.y&&area.extent.width==extent.width&&area.extent.height==extent.height;
+}
 const char* transferScopeError(const TintDevice& device,const TintCmd& command);
+void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
+ if(!command.deferred)return;
+ auto& scene=*command.deferred;
+ using Pass=DeferredRecording::Pass;
+ if(!begin){
+  if(scene.pass==Pass::Lighting){
+   if(scene.sky&&device.deferredRoutes.size()<16&&device.deferredRoutes.emplace(scene.directional,scene.local).second){
+    T().noteTextureEvent("vulkan-texfx-scene","识别到同一录制的原生深度副本、延迟光照和天空，方向光绘制 "+
+                         std::to_string(scene.directional)+"，局部光绘制 "+std::to_string(scene.local));
+   }
+   command.deferred.reset();
+  }else{
+   if(scene.pass==Pass::DepthCopy&&scene.depthDraws==1){scene.copiedDepth=scene.depthOutput;}
+   scene.setPass(Pass::Between);
+  }
+  return;
+ }
+ const auto& catalog=device.targets;
+ const auto& scope=command.targets;
+ const auto pass=catalog.passes.find(scope.pass);
+ const auto frame=catalog.framebuffers.find(scope.framebuffer);
+ if(scene.pass!=Pass::Between||!scope.legacy||!scope.inlineCommands||
+    pass==catalog.passes.end()||frame==catalog.framebuffers.end()||pass->second.subpasses.size()!=1||
+    !pass->second.subpasses[0].simpleOutputs||transferScopeError(device,command)){
+  command.deferred.reset();return;
+ }
+ const auto depth=catalog.target(scope,std::nullopt);
+ const auto& subpass=pass->second.subpasses.front();
+ if(depth&&depth->format==VK_FORMAT_D24_UNORM_S8_UINT&&depth->samples==VK_SAMPLE_COUNT_1_BIT&&
+    sceneExtent(scope.area,scene.size)&&sceneExtent(scope.area,depth->size)){
+  const auto identity=sceneImage(catalog,*depth);
+  if(identity==scene.depth&&scene.copiedDepth&&subpass.colorCount==2){
+   const auto hdr=catalog.target(scope,0),history=catalog.target(scope,1);
+   const auto& depthUse=pass->second.attachments[depth->attachmentIndex];
+   if(hdr&&history&&hdr->format==VK_FORMAT_B10G11R11_UFLOAT_PACK32&&history->format==hdr->format&&
+      hdr->samples==VK_SAMPLE_COUNT_1_BIT&&history->samples==hdr->samples&&
+      sceneExtent(scope.area,hdr->size)&&sceneExtent(scope.area,history->size)&&
+      depthUse.loadOp==VK_ATTACHMENT_LOAD_OP_LOAD&&depthUse.stencilLoadOp==VK_ATTACHMENT_LOAD_OP_LOAD){
+    scene.setPass(Pass::Lighting);command.stencilReference={};return;
+   }
+  }else if(!(identity==scene.depth)&&!subpass.colorCount&&(depth->usage&VK_IMAGE_USAGE_SAMPLED_BIT)&&
+           pass->second.attachments[depth->attachmentIndex].storeOp==VK_ATTACHMENT_STORE_OP_STORE){
+   if(scene.copiedDepth==identity){scene.copiedDepth={};}
+   scene.depthOutput=identity;scene.depthDraws=0;
+   scene.setPass(Pass::DepthCopy);return;
+  }
+ }
+ // Intervening passes such as AO can read the geometry. A write to one of its
+ // outputs or to the depth copy invalidates the chain before lighting starts.
+ for(const auto& [view,generation]:frame->second.views){
+  const auto image=sceneImage(catalog,view,generation,0);
+  if(image&&(image==scene.depth||image==scene.copiedDepth||
+     std::find(scene.colors.begin(),scene.colors.end(),image)!=scene.colors.end())){
+   command.deferred.reset();return;
+  }
+ }
+}
+void requestDeferredObservation(TintDevice& device,TintCmd& command){
+ const auto& scope=command.targets;
+ if(device.upload.clock<device.nextDeferredProbe||command.deferred||command.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
+    !scope.legacy||!scope.inlineCommands||
+    transferScopeError(device,command)||!gpuCmdSetStencilReference.load())return;
+ const auto& catalog=device.targets;
+ const auto pass=catalog.passes.find(scope.pass);
+ if(pass==catalog.passes.end()||pass->second.subpasses.size()!=1||
+    !pass->second.subpasses[0].simpleOutputs||pass->second.subpasses[0].colorCount!=3)return;
+ const auto depth=catalog.target(scope,std::nullopt);
+ constexpr auto depthStencil=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+ if(!depth||depth->format!=VK_FORMAT_D24_UNORM_S8_UINT||depth->range.aspectMask!=depthStencil||
+    depth->samples!=VK_SAMPLE_COUNT_1_BIT||!sceneExtent(scope.area,depth->size))return;
+ std::array<SceneImage,3> colors{};
+ for(unsigned slot=0;slot<colors.size();++slot){
+  const auto color=catalog.target(scope,slot);
+  if(!color||color->format!=(slot?VK_FORMAT_R8G8B8A8_SRGB:VK_FORMAT_R8G8B8A8_UNORM)||
+     color->samples!=VK_SAMPLE_COUNT_1_BIT||!(color->usage&VK_IMAGE_USAGE_SAMPLED_BIT)||
+     !sceneExtent(scope.area,color->size)||
+     pass->second.attachments[color->attachmentIndex].storeOp!=VK_ATTACHMENT_STORE_OP_STORE)return;
+  colors[slot]=sceneImage(catalog,*color);
+  if(std::find(colors.begin(),colors.begin()+slot,colors[slot])!=colors.begin()+slot)return;
+ }
+ command.deferred=std::make_unique<DeferredRecording>();
+ command.deferred->size=depth->size;command.deferred->depth=sceneImage(catalog,*depth);
+ command.deferred->colors=colors;
+ device.nextDeferredProbe=device.upload.clock+120;
+}
 VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
  VkRenderPass replacement{};
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
   auto& [device,command]=found->second;
-  const auto& dev=s.devices.at(device);
+  auto& dev=s.devices.at(device);
   command.targets=p?dev.targets.begin(*p,contents):attachments::Recording{};
   command.targets.legacy=legacy;
   command.preservedPass.reset();
+  observeDeferredPass(dev,command,p!=nullptr);
   if(!p||!legacy||dev.resumedPasses.empty())return;
   const auto& recording=command.targets;
   const auto at=dev.resumedPasses.find({recording.pass,recording.passGeneration});
@@ -3336,7 +3480,9 @@ VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo
 void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
-  auto& targets=found->second.second.targets;
+  auto& command=found->second.second;
+  command.deferred.reset();
+  auto& targets=command.targets;
   if(!targets.pass)return;
   ++targets.subpass;
   targets.inlineCommands=contents==VK_SUBPASS_CONTENTS_INLINE;
@@ -3359,6 +3505,7 @@ void resourceOnCmdEndRenderPass(VkCommandBuffer c){
   const auto at=s.commands.find(c);
   if(at==s.commands.end())return;
   auto& command=at->second.second;
+  observeDeferredPass(s.devices.at(at->second.first),command,false);
   if(const auto& pass=command.preservedPass){
    finish={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass->final,command.targets.framebuffer,command.targets.area,0,nullptr};
    command.preservedPass.reset();
@@ -3403,6 +3550,17 @@ void resourceOnCmdBeginQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t q
 }
 void resourceOnCmdEndQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query){
  gpuCmdEndQuery.load()(command,pool,query);captureAttachmentQuery(command,false);
+}
+void resourceOnCmdSetStencilReference(VkCommandBuffer command,VkStencilFaceFlags faces,uint32_t reference){
+ gpuCmdSetStencilReference.load()(command,faces,reference);
+ if(!deferredDrawScopes.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end()||!at->second.second.deferred)return;
+  auto& value=at->second.second.stencilReference;
+  if(faces&VK_STENCIL_FACE_FRONT_BIT){value[0]=reference;}
+  if(faces&VK_STENCIL_FACE_BACK_BIT){value[1]=reference;}
+ });
 }
 #define ATTACHMENT_PASS_VERSION(suffix) \
 void resourceOnCmdBeginRenderPass2##suffix(VkCommandBuffer c,const VkRenderPassBeginInfo* p,const VkSubpassBeginInfo* b){ \
@@ -3543,6 +3701,7 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
  }
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];for(uint32_t i=0;i<n;i++)if(out[i]){
   dev.pipelines.erase(out[i]);dev.textureSlots.erase(out[i]);dev.vertexFormats.erase(out[i]);dev.skin.graphics.erase(out[i]);
+  dev.shaders.sceneShaders.erase(out[i]);
   if(T().renderTextures){
    dev.pipelines[out[i]]=p[i].layout;
   }
@@ -3588,6 +3747,7 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
 void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCallbacks* a){
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
+  dev.shaders.sceneShaders.erase(pipeline);
   if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
   }
@@ -3790,6 +3950,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
  tintObserve([&](auto& state){
   auto parent=state.commands.find(command);if(parent==state.commands.end())return;
   auto& to=parent->second.second;
+  to.deferred.reset();to.stencilReference={};
   // Core secondary execution leaves the primary compute state undefined.
   to.recordedViewports={};
   to.compute={};to.computeLayout={};to.computeSets={};
@@ -3832,11 +3993,17 @@ void tintOnCmdBindPipeline(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipeline p
   if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS){
    cmd.pipeline=pipe;
    auto& views=cmd.recordedViewports;
-   if(views.known){
+   const bool watchStencil=cmd.deferred&&cmd.deferred->pass==DeferredRecording::Pass::Lighting;
+   if(views.known||watchStencil){
     const auto& pipelines=s.devices.at(i->second.first).shaders.originals;
     const auto source=pipelines.find(pipe);
-    if(source==pipelines.end()||!source->second->dynamicViewport){views.known=views.count=0;}
-    else if(!source->second->dynamicViewportCount){views.count=0;}
+    if(views.known){
+     if(source==pipelines.end()||!source->second->dynamicViewport){views.known=views.count=0;}
+     else if(!source->second->dynamicViewportCount){views.count=0;}
+    }
+    if(watchStencil&&(source==pipelines.end()||
+      std::find(source->second->dynamicStates.begin(),source->second->dynamicStates.end(),VK_DYNAMIC_STATE_STENCIL_REFERENCE)==
+      source->second->dynamicStates.end())){cmd.stencilReference={};}
    }
   }else{cmd.compute=pipe;}}});
 }
@@ -4304,10 +4471,207 @@ struct PublicPass {
  }
  ~PublicPass(){if(begun){run(true);}}
 };
+SceneShader identifySceneShader(const customShader::Graphics& pipeline){
+ const auto& fragment=pipeline.stages[1];
+ if(pipeline.dynamicRendering||!pipeline.attachments.legacyWithoutRateAttachment||!pipeline.depthPresent||
+    !pipeline.depth.depthTestEnable||pipeline.samples.rasterizationSamples!=VK_SAMPLE_COUNT_1_BIT||
+    !fragment.module||!fragment.entries.empty())return {};
+ for(const auto state:pipeline.dynamicStates){
+  if(state!=VK_DYNAMIC_STATE_VIEWPORT&&state!=VK_DYNAMIC_STATE_SCISSOR&&
+     state!=VK_DYNAMIC_STATE_STENCIL_REFERENCE&&state!=VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR)return {};
+ }
+ const auto& code=fragment.module->code;
+ constexpr std::array<std::string_view,SceneInputCount> names{
+  "_CameraNormalsTexture","_CameraAlbedoTexture","_CameraSpecularTexture","_CameraDepthTexture"};
+ constexpr std::array<std::string_view,4> fields{
+  "_DepthScalerFactor","_ES_SkyWorldUpDir","_ES_SunDirection","_ES_MoonDirection"};
+ std::array<uint32_t,SceneInputCount> variables{};
+ std::map<std::pair<uint32_t,uint32_t>,unsigned> namedMembers;
+ bool depthReplacing=false;
+ std::vector<customShader::regex::Instruction> instructions;
+ for(size_t at=5;at<code.size();){
+  const auto length=code[at]>>16;
+  if(!length||length>code.size()-at)return {};
+  const customShader::regex::Instruction inst{code.data()+at,length};
+  if((inst[0]&0xffff)==SpvOpName){
+   const auto name=inst.name(2);
+   for(unsigned i=0;i<names.size();++i)if(name==names[i]){
+    if(variables[i])return {};
+    variables[i]=inst[1];
+   }
+  }else if((inst[0]&0xffff)==SpvOpMemberName){
+   const auto name=inst.name(3);
+   for(unsigned i=0;i<fields.size();++i)if(fields[i]==name){namedMembers.emplace(std::make_pair(inst[1],inst[2]),i);}
+  }else if(inst.is(SpvOpExecutionMode,3)&&inst[2]==SpvExecutionModeDepthReplacing){depthReplacing=true;}
+  instructions.push_back(inst);at+=length;
+ }
+ if(!variables[SceneDepth]&&namedMembers.size()<3)return {};
+ std::map<uint32_t,uint32_t> uniforms,uniformTypes,constants;
+ std::set<uint32_t> loaded,sampled;
+ for(const auto& inst:instructions){
+  const auto opcode=inst[0]&0xffff;
+  if(inst.is(SpvOpVariable,4)&&inst[3]==SpvStorageClassUniform){uniforms.emplace(inst[2],inst[1]);}
+  if(inst.is(SpvOpTypePointer,4)&&inst[2]==SpvStorageClassUniform){uniformTypes.emplace(inst[1],inst[3]);}
+  if(inst.is(SpvOpConstant,4)){constants.emplace(inst[2],inst[3]);}
+  if(inst.is(SpvOpLoad,4)){loaded.insert(inst[3]);}
+  if(opcode==SpvOpImageSampleImplicitLod||opcode==SpvOpImageSampleExplicitLod){sampled.insert(inst[3]);}
+ }
+ std::array<bool,4> readFields{};
+ for(const auto& inst:instructions){
+  const auto opcode=inst[0]&0xffff;
+  if((opcode!=SpvOpAccessChain&&opcode!=SpvOpInBoundsAccessChain)||inst.length<5||!loaded.count(inst[2]))continue;
+  const auto base=uniforms.find(inst[3]),constant=constants.find(inst[4]);
+  if(base==uniforms.end()||constant==constants.end())continue;
+  const auto block=uniformTypes.find(base->second);
+  if(block==uniformTypes.end())continue;
+  const auto field=namedMembers.find({block->second,constant->second});
+  if(field!=namedMembers.end()){readFields[field->second]=true;}
+ }
+ const bool skyReads=readFields[1]&&readFields[2]&&readFields[3];
+ try{
+  const auto& bindings=fragment.bindings();
+  SceneShader result;
+  for(unsigned i=0;i<variables.size();++i){
+   const auto id=variables[i];
+   if(!id)continue;
+   unsigned set=~0u,binding=~0u;
+   bool sampledValue=false;
+   for(const auto& inst:instructions){
+    if(inst.is(SpvOpDecorate,4)&&inst[1]==id){
+     if(inst[2]==SpvDecorationDescriptorSet){set=inst[3];}
+     if(inst[2]==SpvDecorationBinding){binding=inst[3];}
+    }else if(inst.is(SpvOpLoad,4)&&inst[3]==id&&sampled.count(inst[2])){sampledValue=true;}
+   }
+   const auto slot=std::make_pair(set,binding);
+   const auto resource=bindings.resources.find(slot);
+   if(!sampledValue||set>=8||binding>=tintBindings||resource==bindings.resources.end())return {};
+   const auto& image=resource->second;
+   if(image.type!=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER||image.count!=1||
+      image.dimension!=SpvDim2D||image.arrayed||image.multisampled)return {};
+   result.inputs[i]=slot;
+  }
+  const auto output=[&](unsigned location){
+   return bindings.output.count({location,0})!=0;
+  };
+  const auto anyBlend=std::any_of(pipeline.blends.begin(),pipeline.blends.end(),[](const auto& b){return b.blendEnable;});
+  const auto& input=result.inputs;
+  if(pipeline.attachments.color.empty()&&pipeline.depth.depthWriteEnable&&!pipeline.depth.stencilTestEnable&&
+     pipeline.depth.depthCompareOp==VK_COMPARE_OP_ALWAYS&&depthReplacing&&readFields[0]&&input[SceneDepth]&&
+     !input[SceneNormals]&&!input[SceneAlbedo]&&!input[SceneSpecular]){
+   result.kind=SceneDraw::DepthCopy;
+  }else if(pipeline.attachments.color.size()==2&&
+           pipeline.attachments.color[0]==VK_FORMAT_B10G11R11_UFLOAT_PACK32&&
+           pipeline.attachments.color[1]==VK_FORMAT_B10G11R11_UFLOAT_PACK32&&!pipeline.depth.depthWriteEnable&&
+           !depthReplacing&&pipeline.depth.stencilTestEnable&&output(0)){
+   if(!anyBlend&&output(1)&&input[SceneNormals]&&input[SceneAlbedo]&&input[SceneSpecular]&&input[SceneDepth]){
+    result.kind=SceneDraw::Directional;
+   }else if(anyBlend&&!output(1)&&input[SceneNormals]&&!input[SceneAlbedo]&&input[SceneSpecular]&&input[SceneDepth]){
+    result.kind=SceneDraw::Local;
+   }else if(!anyBlend&&output(1)&&skyReads&&!input[SceneNormals]&&!input[SceneAlbedo]&&!input[SceneSpecular]&&!input[SceneDepth]&&
+            pipeline.depth.front.compareOp==VK_COMPARE_OP_NOT_EQUAL&&pipeline.depth.back.compareOp==VK_COMPARE_OP_NOT_EQUAL&&
+            pipeline.depth.front.compareMask&&pipeline.depth.back.compareMask){
+    result.kind=SceneDraw::Sky;
+   }
+  }
+  return result;
+ }catch(const std::runtime_error&){return {};}
+}
+const VkDescriptorImageInfo* sceneDescriptor(const TintDevice& device,const TintCmd& command,VkPipelineLayout layout,
+                                            customShader::Interface::Slot slot){
+ const auto [set,binding]=slot;
+ if(set>=command.sampledSets.size()||binding>=tintBindings)return nullptr;
+ auto handle=command.sampledLayout==layout?command.sampledSets[set]:VkDescriptorSet{};
+ if(set==0&&!handle&&command.layout==layout){handle=command.set;}
+ const auto layoutInfo=device.pipelineLayouts.find(layout);
+ const auto at=device.sets.find(handle);
+ if(layoutInfo==device.pipelineLayouts.end()||at==device.sets.end()||
+    at->second.shape!=(set?layoutInfo->second.sets[set]:layoutInfo->second.shape)||
+    !(at->second.written&imageMask(at->second)&(1u<<binding)))return nullptr;
+ return &at->second.images[binding];
+}
+SceneImage sceneSample(const TintDevice& device,const TintCmd& command,VkPipelineLayout layout,
+                       customShader::Interface::Slot slot,VkImageAspectFlags aspects){
+ const auto* descriptor=sceneDescriptor(device,command,layout,slot);
+ if(!descriptor)return {};
+ const auto view=device.targets.views.find(descriptor->imageView);
+ if(view==device.targets.views.end())return {};
+ return sceneImage(device.targets,view->first,view->second.generation,aspects);
+}
+bool sceneSkyStencil(const customShader::Graphics& pipeline,const TintCmd& command){
+ const auto dynamic=std::find(pipeline.dynamicStates.begin(),pipeline.dynamicStates.end(),VK_DYNAMIC_STATE_STENCIL_REFERENCE)!=
+                    pipeline.dynamicStates.end();
+ for(unsigned i=0;i<command.stencilReference.size();++i){
+  const auto& stencil=i?pipeline.depth.back:pipeline.depth.front;
+  const auto reference=dynamic?command.stencilReference[i]:std::optional(stencil.reference);
+  if(!reference||(*reference&stencil.compareMask)!=stencil.compareMask)return false;
+ }
+ return true;
+}
+bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::RenderDraw& draw){
+ using Pass=DeferredRecording::Pass;
+ auto& scene=*command.deferred;
+ if(scene.pass==Pass::Geometry||scene.pass==Pass::Between||!draw.count||!draw.instances)return true;
+ const auto found=device.shaders.originals.find(command.pipeline);
+ if(found==device.shaders.originals.end()||transferScopeError(device,command))return false;
+ const auto& recipe=*found->second;
+ const auto [cached,inserted]=device.shaders.sceneShaders.try_emplace(command.pipeline);
+ if(inserted){cached->second=identifySceneShader(recipe);}
+ const auto& shader=cached->second;
+ const auto layout=recipe.state.layout;
+ const auto sample=[&](unsigned role,VkImageAspectFlags aspects){
+  return shader.inputs[role]?sceneSample(device,command,layout,*shader.inputs[role],aspects):SceneImage{};
+ };
+ const auto depth=sample(SceneDepth,VK_IMAGE_ASPECT_DEPTH_BIT);
+ if(scene.pass==Pass::DepthCopy){
+  if(scene.depthDraws++||shader.kind!=SceneDraw::DepthCopy||draw.indexed||draw.instances!=1||!(depth==scene.depth))return false;
+  return true;
+ }
+ if(scene.sky){
+  if(shader.kind!=SceneDraw::Other)return false;
+  // An unexpected late consumer rules out the sky boundary for this frame.
+  try{
+   for(const auto& [slot,resource]:recipe.stages[1].bindings().resources){
+    if(resource.type!=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER&&resource.type!=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)continue;
+    const auto image=sceneSample(device,command,layout,slot,VK_IMAGE_ASPECT_COLOR_BIT);
+    if(image&&std::find(scene.colors.begin(),scene.colors.end(),image)!=scene.colors.end())return false;
+   }
+  }catch(const std::runtime_error&){return false;}
+  return true;
+ }
+ if(shader.kind==SceneDraw::Sky){
+  scene.sky=scene.directional&&sceneSkyStencil(recipe,command);
+  return scene.sky;
+ }
+ if(!(depth==scene.copiedDepth))return false;
+ if(shader.kind==SceneDraw::Directional&&!scene.local){
+  std::array<SceneImage,3> inputs{};
+  for(unsigned i=0;i<inputs.size();++i){inputs[i]=sample(i,VK_IMAGE_ASPECT_COLOR_BIT);}
+  if(inputs[SceneNormals]!=scene.colors[0]||
+     !std::is_permutation(inputs.begin(),inputs.end(),scene.colors.begin())||
+     (scene.directional&&inputs!=scene.lightInputs))return false;
+  scene.lightInputs=inputs;++scene.directional;return true;
+ }
+ if(shader.kind==SceneDraw::Local&&scene.directional&&
+    sample(SceneNormals,VK_IMAGE_ASPECT_COLOR_BIT)==scene.lightInputs[SceneNormals]&&
+    sample(SceneSpecular,VK_IMAGE_ASPECT_COLOR_BIT)==scene.lightInputs[SceneSpecular]){
+  ++scene.local;return true;
+ }
+ return false;
+}
+void observeDeferredDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
+ if(!deferredDrawScopes.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& [device,bind]=found->second;
+  if(bind.deferred&&!acceptDeferredDraw(state.devices.at(device),bind,draw)){bind.deferred.reset();}
+ });
+}
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance){
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(T().inspectResources)T().observeResources(gpuHandle(c),false);
  const ms::vkcap::RenderDraw draw{false,n,i,first,instance,0};
+ observeDeferredDraw(c,draw);
  PublicPass observation(c,false);observation.draw(draw);
  if(T().renderTextures&&renderTextureDraw(c,draw))return;
  gpuCmdDraw.load()(c,n,i,first,instance);
@@ -5082,6 +5446,9 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  const bool hasMask=input.textures[0].kind==migoto::Ref::Mod;
  const bool hasOutline=input.textures[1].kind==migoto::Ref::Mod;
  const bool scalar=input.params[3]!=0;
+ if(!hdr&&!layer&&!target&&(hasMask||(input.params[3]>0.f&&input.params[3]<1.f))){
+  requestDeferredObservation(dev,bind);
+ }
  const bool scalarCoverage=input.params[3]==1.f||(guard&&scalar);
  const unsigned activeChannels=(hasMask&&input.params[1]!=0?emissiveChannel:0)|
                                (hasMask&&input.params[2]!=0?bloomChannel:0)|
@@ -8306,6 +8673,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  auto draw=cmdDrawIndexed.load();
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
+ observeDeferredDraw(command,render);
  PublicPass observation(command,false);observation.draw(render);
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
  if(texture&&texture->passthrough){draw(c,count,instances,first,baseVertex,firstInstance);return;}
@@ -8466,7 +8834,8 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
  if(T().renderTextures&&n=="vkCmdBindIndexBuffer2KHR")return wrap(gpuCmdBindIndexBuffer2KHR,real,&resourceOnCmdBindIndexRange<gpuCmdBindIndexBuffer2KHR>);
  if((T().allSkins||T().renderTextures)&&n=="vkQueuePresentKHR")return wrap(logicQueuePresent,real,&logicOnQueuePresent);
 #define RESOURCE_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
- if(T().renderTextures){RESOURCE_WRAP(CmdDraw) RESOURCE_WRAP(QueueSubmit2) RESOURCE_WRAP(QueueSubmit2KHR)}
+ if(T().renderTextures||T().allSkins){RESOURCE_WRAP(CmdDraw)}
+ if(T().renderTextures){RESOURCE_WRAP(QueueSubmit2) RESOURCE_WRAP(QueueSubmit2KHR)}
  if(T().gpuEnabled()){RESOURCE_HOOKS(RESOURCE_WRAP)}
  if(T().gpuBuffersEnabled()){
   RESOURCE_BUFFER_HOOKS(RESOURCE_WRAP)

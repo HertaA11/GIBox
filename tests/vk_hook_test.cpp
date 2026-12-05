@@ -528,6 +528,79 @@ static void temporaryDepthSampleTrial(){
  assert((destroyed==std::vector<VkImageView>{depthView,gpu.view}));
  tintDestroyImageView=oldView;tintDestroyImage=oldImage;
 }
+static void deferredLightingRouteTrial(){
+ TintDevice device;
+ TintCmd command;
+ command.isolatedPass=std::make_shared<ResumedPass>();
+ command.pipeline=fake<VkPipeline>(9851);
+ auto recipe=std::make_shared<customShader::Graphics>();
+ recipe->state.layout=fake<VkPipelineLayout>(9852);
+ recipe->depth.front.compareMask=recipe->depth.back.compareMask=128;
+ recipe->dynamicStates={VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+ device.shaders.originals[command.pipeline]=recipe;
+ command.sampledLayout=recipe->state.layout;
+ command.sampledSets[0]=fake<VkDescriptorSet>(9853);
+ constexpr unsigned shape=1;
+ device.pipelineLayouts[recipe->state.layout].shape=shape;
+ auto& set=device.sets[command.sampledSets[0]];
+ auto layout=std::make_shared<MixedLayout>();
+ set.shape=shape;set.mixed=layout;
+ std::array<SceneImage,5> images{};
+ std::array<VkImageView,5> views{};
+ for(unsigned i=0;i<images.size();++i){
+  VkImageCreateInfo image{};
+  image.imageType=VK_IMAGE_TYPE_2D;image.extent={16,8,1};
+  image.format=i<3?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_D24_UNORM_S8_UINT;
+  image.usage=VK_IMAGE_USAGE_SAMPLED_BIT|
+              (i<3?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  image.samples=VK_SAMPLE_COUNT_1_BIT;image.mipLevels=image.arrayLayers=1;
+  const auto source=fake<VkImage>(9860+i);
+  device.targets.image(source,image);
+  VkImageViewCreateInfo view{};
+  view.image=source;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=image.format;
+  view.subresourceRange.aspectMask=i<3?VK_IMAGE_ASPECT_COLOR_BIT:VK_IMAGE_ASPECT_DEPTH_BIT;
+  view.subresourceRange.levelCount=view.subresourceRange.layerCount=1;
+  views[i]=fake<VkImageView>(9870+i);
+  device.targets.view(views[i],view);
+  images[i]=sceneImage(device.targets,views[i],device.targets.views.at(views[i]).generation,view.subresourceRange.aspectMask);
+  assert(images[i]);
+ }
+ auto bind=[&](unsigned slot,unsigned image){
+  layout->imageMask|=1u<<slot;set.written|=1u<<slot;set.images[slot].imageView=views[image];
+ };
+ command.deferred=std::make_unique<DeferredRecording>();
+ auto& scene=*command.deferred;
+ std::copy_n(images.begin(),scene.colors.size(),scene.colors.begin());
+ scene.depth=images[3];scene.depthOutput=images[4];
+ auto& shader=device.shaders.sceneShaders[command.pipeline];
+ shader.kind=SceneDraw::DepthCopy;shader.inputs[SceneDepth]={{0,3}};
+ const ms::vkcap::RenderDraw draw{false,3,1,0,0,0};
+ scene.setPass(DeferredRecording::Pass::DepthCopy);
+ bind(3,4);assert(!acceptDeferredDraw(device,command,draw));
+ scene.depthDraws=0;
+ bind(3,3);assert(acceptDeferredDraw(device,command,draw));
+ observeDeferredPass(device,command,false);
+ assert(scene.copiedDepth==images[4]&&deferredDrawScopes.load()==0);
+ scene.setPass(DeferredRecording::Pass::Lighting);
+ shader.kind=SceneDraw::Directional;
+ for(unsigned i=0;i<3;i++){shader.inputs[i]={{0,i}};}
+ bind(0,0);bind(1,2);bind(2,1);
+ assert(!acceptDeferredDraw(device,command,draw)); // Samples original depth where the copy is required.
+ bind(3,4);assert(acceptDeferredDraw(device,command,draw)); // The two sRGB attachments may exchange slots.
+ bind(1,1);bind(2,2);assert(!acceptDeferredDraw(device,command,draw));
+ bind(1,2);bind(2,1);
+ shader.kind=SceneDraw::Local;
+ assert(acceptDeferredDraw(device,command,draw));
+ shader.kind=SceneDraw::Sky;
+ assert(!acceptDeferredDraw(device,command,draw)); // No observed dynamic stencil reference.
+ command.stencilReference={128,128};
+ assert(acceptDeferredDraw(device,command,draw));
+ shader.kind=SceneDraw::Directional;
+ assert(!acceptDeferredDraw(device,command,draw)); // No additional lighting after sky.
+ observeDeferredPass(device,command,false);
+ assert(!command.deferred&&deferredDrawScopes.load()==0&&device.deferredRoutes.count({1,1}));
+ std::cout<<"Vulkan deferred scene: PASS (copied depth, reordered color views, stencil sky boundary)\n";
+}
 static void temporaryAttachmentFormatTrial(){
  TintDevice device;
  TintCmd command;
@@ -3035,6 +3108,7 @@ int main(){
  attachmentTargetTrial();
  attachmentPreservationTrial();
  temporaryDepthSampleTrial();
+ deferredLightingRouteTrial();
  temporaryAttachmentFormatTrial();
  shaderViewportTrial();
  packedInstanceTrial();
