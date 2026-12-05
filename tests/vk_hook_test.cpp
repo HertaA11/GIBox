@@ -112,12 +112,15 @@ OpFunctionEnd
    const auto flag=fragment.resources.find({2,compositionBinding});
    assert((flag!=fragment.resources.end())==guardedCoverage);
    if(guardedCoverage){assert(flag->second.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&flag->second.bytes==32);}
+   if(effect==CompositionFallback){assert(!fragment.resources.count({2,paramsBinding}));}
   }
  };
  patch(fragment,Bloom,cutoutChannel);
  patch(fragment,ScalarCutout,cutoutChannel);
  patch(fragment,Bloom,cutoutChannel,UINT32_MAX,true);
  patch(fragment,ScalarCutout,cutoutChannel,UINT32_MAX,true);
+ patch(fragment,CompositionFallback,0);
+ patch(fragment,CompositionFallback,cutoutChannel,UINT32_MAX,true);
  patch(fragment,Bloom,0,UINT32_MAX,true,true);
  patch(fragment,BackLayer,cutoutChannel,3,true);
  patch(fragment,FrontScalarLayer,cutoutChannel,3,true);
@@ -132,6 +135,7 @@ OpFunctionEnd
  patch(early,Bloom,0,UINT32_MAX,true);
  patch(early,BackLayer,0,3);
  patch(early,FrontLayer,0,3,true);
+ patch(early,CompositionFallback,0,UINT32_MAX,true);
  auto incomplete=fragment;
  const std::string ao="_UseLightMapColorAO";
  incomplete.replace(incomplete.find(ao),ao.size(),"_MaterialAO");
@@ -264,9 +268,51 @@ static void texFxCompositionRecordingTrial(){
  assert(reserveCompositionUniform(device,otherBind).buffer==held.buffer&&pendingCompositionRecordings.load()==1);
  tintBegin(other);
  assert(pendingCompositionRecordings.load()==0&&mapped[0]==0.f);
+ std::array<float,8> fallbackMapped{};
+ auto& fallback=*device.compositionUniforms.emplace_back(std::make_shared<CompositionUniform>());
+ fallback.mapped=fallbackMapped.data();
+ fallback.gpu.buffer=fake<VkBuffer>(992);
+ for(const auto outcomes:std::array<std::array<bool,3>,4>{{{false,true,true},{true,false,true},{true,true,false},{true,true,true}}}){
+  otherBind.targets.inlineCommands=true;
+  const auto scene=reserveCompositionUniform(device,otherBind);
+  const auto child=reserveCompositionUniform(device,otherBind);
+  assert(scene.buffer==flag.gpu.buffer&&child.buffer==fallback.gpu.buffer);
+  auto recordedFirst=std::make_shared<bool>(false),recordedSecond=std::make_shared<bool>(false);
+  TransparencyDraw first{},second{};
+  first.token=second.token=scene;
+  first.gate=second.gate=child;
+  first.requestRecorded=recordedFirst;second.requestRecorded=recordedSecond;
+  otherBind.pipeline=fake<VkPipeline>(986);
+  assert(!planTexFxCallerFallback(logical,device,otherBind,{&first},2,child).pipeline);
+  assert(!planTexFxCallerFallback(logical,device,otherBind,{&first,&second},2,scene).pipeline);
+  if(device.shaders.pending.size()==2){
+   assert(!planTexFxCallerFallback(logical,device,otherBind,{&first,&second},2,child).pipeline);
+  }
+  assert(device.shaders.pending.size()==3);
+  const auto& pipeline=device.shaders.pending.back();
+  assert(pipeline.shaders.back()->regexEffect==CompositionFallback&&pipeline.shaders.back()->guardedCoverage);
+  auto& cached=device.shaders.cached.at(pipeline.key);
+  cached.done=true;cached.variant.handle=fake<VkPipeline>(993);
+  cached.variant.set=2;cached.variant.layout=fake<VkPipelineLayout>(994);
+  if(cached.variant.extra.empty()){cached.variant.extra.push_back({compositionBinding,VK_SHADER_STAGE_FRAGMENT_BIT,{}});}
+  ShaderPipelines::Cached::Values resources{};
+  resources[0]={{},{},child.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+  const auto descriptor=fake<VkDescriptorSet>(995);
+  device.clones[descriptor].serial=1;
+  cached.descriptors[resources]={descriptor,0,1};
+  const auto native=planTexFxCallerFallback(logical,device,otherBind,{&first,&second},2,child);
+  assert(native.pipeline==cached.variant.handle&&native.descriptor.replacement==descriptor&&fallback.requiredLayers.size()==2);
+  if(outcomes[0]){finishComposition(otherBind,scene);}
+  *recordedFirst=outcomes[1];*recordedSecond=outcomes[2];
+  assert(mapped[0]==0.f&&fallbackMapped[0]==0.f);
+  assert(tintOnEndCommandBuffer(other)==VK_SUCCESS);
+  assert(mapped[0]==float(outcomes[0])&&fallbackMapped[0]==float(outcomes[0]&&outcomes[1]&&outcomes[2]));
+  assert(!fallback.scene&&fallback.requiredLayers.empty());
+  tintBegin(other);
+ }
  upEndCommandBuffer=end;
  state.commands.erase(command);state.commands.erase(other);state.devices.erase(logical);
- std::cout<<"Vulkan TexFx coverage: PASS (paired material and layer variants, command ownership, reset and failed End)\n";
+ std::cout<<"Vulkan TexFx coverage: PASS (paired layers, standalone caller fallback, command ownership, reset and failed End)\n";
 }
 static void texFxTransparencySpanTrial(){
  const auto command=fake<VkCommandBuffer>(1001);

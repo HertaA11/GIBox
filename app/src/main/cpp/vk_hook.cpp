@@ -664,6 +664,13 @@ struct CompositionUniform {
  void* mapped=nullptr;
  bool composed=false;
  uint64_t used=0,serial=0;
+ const CompositionUniform* scene=nullptr; // Both flags belong to the same command recording.
+ std::vector<std::shared_ptr<bool>> requiredLayers;
+ bool ready()const{
+  if(!scene)return composed;
+  return scene->composed&&!requiredLayers.empty()&&
+         std::all_of(requiredLayers.begin(),requiredLayers.end(),[](const auto& layer){return *layer;});
+ }
  void write(float ready)const{std::memcpy(mapped,&ready,sizeof ready);}
 };
 struct CompositionToken {
@@ -682,7 +689,10 @@ struct CompositionRecording {
   if(sealed)return;
   // Queue submission makes the completed host-coherent writes visible. Keep
   // both the contents and the lease until the game resets or frees this recording.
-  if(executable)for(const auto& flag:uniforms){if(flag->composed){flag->write(1.f);}}
+  for(const auto& flag:uniforms){
+   if(executable&&flag->ready()){flag->write(1.f);}
+  }
+  for(const auto& flag:uniforms){flag->scene=nullptr;flag->requiredLayers.clear();}
   sealed=true;
   pendingCompositionRecordings.fetch_sub(1,std::memory_order_relaxed);
  }
@@ -5747,7 +5757,7 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
 }
 const customShader::ShaderPtr& regexShader(unsigned effect,bool guarded=false){
  const auto definitions=[](bool withGuard){
-  std::array<customShader::ShaderPtr,customShader::regex::OutlineLayerDiscard> out{};
+  std::array<customShader::ShaderPtr,customShader::regex::CompositionFallback> out{};
   for(unsigned i=0;i<out.size();i++){
    if(withGuard&&!customShader::regex::materialEffect(i+1))continue;
    auto shader=std::make_shared<customShader::Shader>();
@@ -6280,7 +6290,7 @@ struct TransparencyDraw {
   AttachmentTransferScope output;
   std::array<RecordedTemporaryClear,5> clear;
  };
- CompositionToken token;
+ CompositionToken token,gate;
  AttachmentTransferScope original;
  std::array<Side,2> sides;
  migoto::ShaderRegexInputs::IndexSpan range;
@@ -6390,10 +6400,36 @@ bool wantsTexFxLayers(const migoto::ShaderRegexInputs& input){
  return input.transparency&&!input.transparentLayer()&&
         (input.textures[0].kind==migoto::Ref::Mod||(input.params[3]>0.f&&input.params[3]<1.f));
 }
+RegexDraw planTexFxCallerFallback(VkDevice logical,TintDevice& device,TintCmd& command,
+                                  const std::vector<const TransparencyDraw*>& layers,size_t expected,CompositionToken gate){
+ if(!expected||layers.size()!=expected)return {};
+ const auto token=layers.front()->token;
+ auto* scene=findCompositionUniform(command,token);
+ auto* flag=findCompositionUniform(command,gate);
+ if(!scene||!flag||flag==scene||!std::all_of(layers.begin(),layers.end(),[&](const auto* layer){
+  return layer->token.serial==token.serial&&layer->token.buffer==token.buffer&&
+         layer->gate.serial==gate.serial&&layer->gate.buffer==gate.buffer&&layer->requestRecorded;
+ }))return {};
+ using namespace customShader::regex;
+ ShaderPipelines::Cached* shader=nullptr;
+ std::string reason;
+ const auto pipeline=queueShaderPipeline(device,command.pipeline,{regexShader(CompositionFallback,true)},reason,shader);
+ if(!pipeline){noteTransparency(device,command.pipeline,reason);return {};}
+ const auto& variant=shader->variant;
+ if(command.graphicsSetsUsed>variant.set||variant.extra.size()!=1||variant.extra.front().binding!=compositionBinding)return {};
+ ShaderPipelines::Cached::Values values{};
+ values[0]={{},{},flag->gpu.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+ const auto set=extraShaderSet(logical,device,*shader,values,command);
+ if(!set)return {};
+ flag->scene=scene;
+ for(const auto* layer:layers){flag->requiredLayers.push_back(layer->requestRecorded);}
+ command.pinPipeline(pipeline);
+ return {pipeline,{variant.set,{},set,{},{},{},variant.layout}};
+}
 template<class Image>
 std::shared_ptr<TransparencyDraw> planTexFxLayers(VkDevice logical,TintDevice& device,TintCmd& command,
                                                   const migoto::ShaderRegexInputs& input,const std::string& mod,
-                                                  Image image,bool flipped){
+                                                  Image image,bool flipped,CompositionToken* fallbackGate=nullptr){
  if(!wantsTexFxLayers(input)||texFxOutline(device,command.pipeline))return {};
  const auto publicIni=device.publicIni;
  if(!publicIni||!publicIni->texFxComposite||!publicIni->texFxComposite->reason.empty()||
@@ -6420,6 +6456,9 @@ std::shared_ptr<TransparencyDraw> planTexFxLayers(VkDevice logical,TintDevice& d
  if(!scene.transparency){scene.transparency=reserveCompositionUniform(device,command);}
  if(!scene.transparency)return {};
  plan->token=scene.transparency;
+ if(fallbackGate&&!*fallbackGate){*fallbackGate=reserveCompositionUniform(device,command);}
+ if(fallbackGate&&!*fallbackGate)return {};
+ plan->gate=fallbackGate?*fallbackGate:plan->token;
  for(unsigned i=0;i<count;++i){
   const auto& side=scene.layers[i];
   auto outputs=emptyOutputs();
@@ -6436,7 +6475,7 @@ std::shared_ptr<TransparencyDraw> planTexFxLayers(VkDevice logical,TintDevice& d
   auto layer=input;
   layer.params[4]=i?-10.f:-20.f;
   planned.shader=planShaderRegex(logical,device,command,layer,mod,image,flipped,{sceneCull(i!=0)},
-                                 output.pass->independent,scene.transparency);
+                                 output.pass->independent,plan->gate);
   if(!planned.shader.pipeline||!(planned.shader.channels&customShader::regex::cutoutChannel))return {};
  }
  scene.compositor=publicIni->texFxComposite;
@@ -6755,7 +6794,7 @@ struct TextureExecution : TextureDraw {
  std::vector<Pass> before,after;
  AttachmentOperations attachments;
  std::optional<ComputeRestore> restoreCompute;
- bool passthrough=false;
+ bool passthrough=false,callerFallback=false;
 };
 struct TextureLayerPass {size_t beforeDraw,request;TextureExecution::Graphics pass;};
 using TextureLayerPasses=std::vector<TextureLayerPass>;
@@ -8493,6 +8532,10 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    std::vector<std::shared_ptr<const TransparencyDraw>> texFxPlans(selected.texFxRequests.size());
    std::vector<size_t> texFxPairedDraws(selected.texFxRequests.size());
    std::array<TextureLayerPasses,2> texFxLayers;
+   CompositionToken fallbackGate;
+   const size_t standaloneLayers=execution.skip&&selected.draws.empty()?
+    std::count_if(selected.texFxRequests.begin(),selected.texFxRequests.end(),
+                  [](const auto& request){return wantsTexFxLayers(request.draw.shaderRegex);}):0;
    const bool canScheduleTexFx=original&&!selected.texFxRequests.empty()&&execution.attachments.empty()&&
     std::none_of(selected.draws.begin(),selected.draws.end(),[](const auto& draw){return draw.kind=="dispatch";});
    if(canScheduleTexFx){
@@ -8516,7 +8559,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       if(!request.pairedDraws){noteUnsupportedIni(logic,profile,issued.where+"：独立 TexFx 透明绘制无法恢复资源绑定。"+warning);}
       continue;
      }
-     auto layer=planTexFxLayers(cmd->second.first,device,bind,issued.shaderRegex,T().renderMods.at(profile),effectImage,false);
+     auto layer=planTexFxLayers(cmd->second.first,device,bind,issued.shaderRegex,T().renderMods.at(profile),effectImage,false,
+                                standaloneLayers?&fallbackGate:nullptr);
      if(!layer)continue;
      layer->requestRecorded=std::make_shared<bool>(false);
      bindings->transparency=layer;bindings->transparencyOnly=true;bindings->originalPipeline=bind.pipeline;
@@ -8643,6 +8687,17 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     phase.erase(std::remove_if(phase.begin(),phase.end(),[&](const auto& layer){
      return selected.texFxRequests[layer.request].pairedDraws!=texFxPairedDraws[layer.request];
     }),phase.end());
+   }
+   if(standaloneLayers){
+    std::vector<const TransparencyDraw*> layers;
+    for(const auto& phase:texFxLayers)for(const auto& layer:phase){layers.push_back(layer.pass.bindings.transparency.get());}
+    const auto fallback=planTexFxCallerFallback(cmd->second.first,device,bind,layers,standaloneLayers,fallbackGate);
+    if(!fallback.pipeline){
+     reason="独立 TexFx 层或原绘制保护尚未就绪";reject(selected.texFxRequests.front().draw.where);return;
+    }
+    execution.callerFallback=true;
+    execution.pipeline=fallback.pipeline;execution.originalPipeline=bind.pipeline;
+    execution.bindings.push_back(fallback.descriptor);
    }
    insertTextureLayers(execution.before,texFxLayers[0]);
    insertTextureLayers(execution.after,texFxLayers[1]);
@@ -9041,7 +9096,7 @@ void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecut
 bool executeTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,const TextureExecution& plan){
  if(!plan.skip&&plan.bindings.empty()&&plan.vertices.empty()&&!plan.index&&plan.before.empty()&&plan.after.empty()&&plan.attachments.empty())return false;
  recordTexturePasses(command,plan.before,plan.attachments.before,plan.restoreCompute);
- if(!plan.skip){recordTexturePass(command,draw,plan);}
+ if(!plan.skip||plan.callerFallback){recordTexturePass(command,draw,plan);}
  else if(plan.before.empty()&&plan.after.empty()){noteTextureDraw(command,plan);}
  recordTexturePasses(command,plan.after,plan.attachments.after,plan.restoreCompute);
  return true;
@@ -9434,12 +9489,18 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    };
    const uint32_t callerCount=callerGeometry?callerGeometry->count:shared.count;
    std::vector<const SharedSkinDraw*> layerRows;
+   CompositionToken fallbackGate;
+   size_t standaloneLayers=0;
    bool packedLayers=false;
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
                             undo.emplace(),pendingLogic,pendingRelated,plan.attachments,vertices,callerGeometry);
     plan.preDraws=selection.pre;
     if(selection.signature.empty())return;
+    if(!selection.original&&!selection.total){
+     standaloneLayers=std::count_if(selection.texFxRequests.begin(),selection.texFxRequests.end(),
+         [](const auto& request){return wantsTexFxLayers(request.issued.shaderRegex);});
+    }
     if(!selection.texFxRequests.empty()&&plan.attachments.empty()&&selection.dispatches.empty()&&callerGeometry&&
        !texFxOutline(d,state.pipeline)){
      const auto& route=profile.logicPasses[shared.slot];
@@ -9583,6 +9644,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       const auto& request=selection.texFxRequests[r];const auto& issued=request.issued;
       texFxPlans[r].expected=request.pairedDraws;
       if(!wantsTexFxLayers(issued.shaderRegex))continue;
+      if(!issued.shaderStack.empty()){
+       if(!request.pairedDraws){reportSkinIni(pendingLogic,shared.profile,issued.where+"：独立 TexFx 透明绘制无法替换当前 CustomShader 的图形阶段");}
+       continue;
+      }
       const auto* row=layerRows[r];
       std::optional<ms::vkcap::RenderDraw> call;
       if(row){call=packedTexFxRange(issued,row->range,caller);}
@@ -9596,7 +9661,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       VkDescriptorSet set{};
       if(row&&!rowMaterial(*row,set)){waitingImages=false;continue;}
       const bool flipped=row&&row->flippedUv;
-      auto layer=planTexFxLayers(i->second.first,d,state,issued.shaderRegex,T().skinMods[shared.profile],effectImage(flipped),flipped);
+      auto layer=planTexFxLayers(i->second.first,d,state,issued.shaderRegex,T().skinMods[shared.profile],effectImage(flipped),flipped,
+                                 standaloneLayers?&fallbackGate:nullptr);
       if(!layer)continue;
       layer->requestRecorded=std::make_shared<bool>(false);
       TintDraw::Pass pass{};
@@ -9730,6 +9796,16 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     layers.erase(std::remove_if(layers.begin(),layers.end(),[&](const auto& layer){
      const auto& candidate=texFxPlans[layer.request];return candidate.expected!=candidate.recorded;
     }),layers.end());
+    if(standaloneLayers){
+     std::vector<const TransparencyDraw*> coverage;
+     for(const auto& layer:layers){coverage.push_back(layer.pass.shader.transparency.get());}
+     plan.callerShader=planTexFxCallerFallback(i->second.first,d,state,coverage,standaloneLayers,fallbackGate);
+     if(!plan.callerShader.pipeline){
+      reportSkinIni(pendingLogic,shared.profile,selection.texFxRequests.front().issued.where+"：独立 TexFx 层或原绘制保护尚未就绪");
+      return;
+     }
+     plan.originalAfter=selection.pre;
+    }
     insertSkinLayers(plan,layers);
     if(plan.draws.empty()){
      if(!selection.original&&poseReady&&selection.texFxRequests.empty()){plan.skip=true;publish();commitLogic();}
