@@ -22,7 +22,7 @@ public final class ModelConverter {
     private static final int DDS_COLOR_DEFAULT=0,DDS_COLOR_LINEAR=1,DDS_COLOR_SRGB=2;
     private static void check(boolean ok,String message) { if(!ok) throw new IllegalArgumentException(message); }
     private static String lower(String s) { return s.toLowerCase(Locale.ROOT); }
-    private static String clean(String s) { int p=s.indexOf(';'); return (p<0?s:s.substring(0,p)).trim(); }
+    static String clean(String s) { int p=s.indexOf(';'); return (p<0?s:s.substring(0,p)).trim(); }
     private static byte[] read(File f) throws Exception { check(f.length()<=256L*1024*1024,"文件过大："+f); return Files.readAllBytes(f.toPath()); }
     private static ByteBuffer buf(byte[] a) { return ByteBuffer.wrap(a).order(ByteOrder.LITTLE_ENDIAN); }
     private static byte[] text(String s) { return s.getBytes(StandardCharsets.UTF_8); }
@@ -60,6 +60,7 @@ public final class ModelConverter {
         /** PC texture hash -> {IB hash, match_first_index, role} of the draws that bind it (pc-hashes.json; Options.pcTextures). */
         Map<String,List<String[]>> pcTextures=new HashMap<>();
         final File file;
+        File shaderLibraryRoot;
         Ini(File root)throws Exception {this(root,null);}
         /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
         Ini(File root,File chosen)throws Exception {
@@ -1529,7 +1530,8 @@ public final class ModelConverter {
             frames.add(sig);}
         List<Object> keyList=logicKeys(texts);
         log.append("逻辑核心数据：").append(files.size()).append(" 个 INI、").append(table.size()).append(" 个资源、").append(passes.size()).append(" 次绘制、").append(frames.size()).append(" ").append(unit).append("的资源记录、").append(keyList.size()).append(" 个可在 App 里按的按键\n");
-        Map<String,Object> result=Json.of("signature",L.materialCalls.isEmpty()?2:3,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);if(!L.materialCalls.isEmpty())result.put("materialCalls",L.materialCalls);return result;}
+        Map<String,Object> result=Json.of("signature",L.materialCalls.isEmpty()?2:3,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);if(!L.materialCalls.isEmpty())result.put("materialCalls",L.materialCalls);
+        TextureIni.writeModelStages(src,ini.shaderLibraryRoot,files,texts,L.namespaces,out,result,log);return result;}
     /** The [Key] sections of the logic files, for the App's switch panel: every type (activate, toggle, hold, cycle; the
      *  first type= line counts, as in 3DMigoto), the file's index, the section as the file writes it, "back" for a cycle
      *  with back =, "bind" (its key= values, as labels) and "presets": what each preset assigns, split as 3DMigoto splits a
@@ -1639,6 +1641,7 @@ public final class ModelConverter {
         Map<String,Object> character(int id){Map<String,Object> c=Json.of("id",id,"names",new ArrayList<Object>(names));if(outfit!=null&&!outfit.isEmpty())c.put("outfit",outfit);
             if(Characters.isScene(id)){c.put("targets",sceneTargets);if(gpuScene)c.put("gpuScene",true);}return c;}
         /** Where a texture-only mod's read-only diagnostic goes (GIBox/texture-diag, TextureDiag); null: none. */
+        File shaderLibraryRoot;
         public File textureDiag=null;
         public Options textureDiag(File dir){textureDiag=dir;return this;}
         /** A texture-only mod is imported as one (TextureMod: texture.json, no mesh) instead of being refused. */
@@ -1655,7 +1658,7 @@ public final class ModelConverter {
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
         synchronized(insideCache){insideCache.clear();}
-        Ini ini=new Ini(src,o.ini);ini.pcTextures=o.pcTextures;List<Bones> bones;
+        Ini ini=new Ini(src,o.ini);ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
         if(o.textureMods&&(textureOnly(ini)||independentGeometry(ini)||standaloneShader(ini)))return TextureMod.install(src,ini,id,dest,o,decoder,log);

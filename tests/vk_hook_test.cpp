@@ -1235,6 +1235,39 @@ endif
  assert(std::any_of(warnings.begin(),warnings.end(),[](const auto& event){
   return event.first=="vulkan-ini-unsupported"&&event.second.find("ps = Other.hlsl")!=std::string::npos;
  }));
+ // Once the model converter supplies a compatible stage, use it for that nested draw only.
+ const auto replacement=std::make_shared<customShader::Stage>();
+ replacement->code={0x07230203};
+ ms::vkhook::GraphicsStages compiledModelStages;
+ for(const auto& [name,section]:driver.core().ini.sections){
+  for(const auto& line:section.lines){
+   if(migoto::lower(line.key)=="ps"&&line.val=="Other.hlsl"){compiledModelStages.emplace(std::make_pair(name,"ps"),replacement);}
+  }
+ }
+ assert(compiledModelStages.size()==1);
+ const auto compiledName=compiledModelStages.begin()->first.first;
+ profile.modelStates=std::make_shared<const ModelShaderStates>(ms::vkhook::modelShaderStates(driver.core().ini,&compiledModelStages));
+ assert(profile.modelShader(compiledName)->fragment==replacement);
+ const std::string stageSignature="original|kind=drawindexed;count=6;start=0;base=0;ib=modib;position=rest;blend=weights;|"
+                                  "kind=drawindexed;count=3;start=15;base=0;ib=modib;position=rest;blend=weights;|";
+ profile.iniDraws.front().push_back({{23,3},{},{~0u,~0u,~0u}});
+ profile.logicPasses.front().rows.emplace(stageSignature,std::vector<size_t>{1,2});
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226}));
+ const auto& replacing=dev.shaders.pending.back();
+ assert(replacing.shaders.back()->fragment==replacement);
+ auto& compiledPass=dev.shaders.cached.at(replacing.key);
+ compiledPass.done=true;compiledPass.variant.handle=fake<VkPipeline>(552);
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(std::count(call.begin(),call.end(),552u)==1&&std::count(call.begin(),call.end(),26226u)==1);
+ assert(driver.value("$mode")==1&&driver.set("$mode",0));
+ compiledPass.variant.extra={{0,VK_SHADER_STAGE_FRAGMENT_BIT,{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,0,SpvDim2D,0,0,0,0}}};
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ const auto extraWarnings=T().takeTextureEvents();
+ assert(std::any_of(extraWarnings.begin(),extraWarnings.end(),[](const auto& event){
+  return event.first=="vulkan-ini-unsupported"&&event.second.find("独立图形资源尚未绑定")!=std::string::npos;
+ }));
  std::cout<<"Vulkan draw replacement: PASS (scoped textures, skinned vertex and index rebind, queue ownership, restoration and master switch)\n";
 }
 static void ordinaryTextureTrial(){

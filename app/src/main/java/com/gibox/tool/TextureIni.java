@@ -98,19 +98,7 @@ final class TextureIni {
                 }
                 int eq=line.indexOf('=');
                 if(eq>=0&&shaderSection(section)){
-                    String key=lower(line.substring(0,eq).trim());
-                    if(!key.equals("vs")&&!key.equals("ps")&&!key.equals("cs"))continue;
-                    String resource=qualified(section,ns);
-                    String path=line.substring(eq+1).replace("\"","").trim();
-                    if(path.equalsIgnoreCase("null"))continue;
-                    Map<String,File> stages=ini.shaders.computeIfAbsent(resource,k->new LinkedHashMap<>());
-                    try{
-                        File stage=TextureDiag.resolve(ini.root,file.getParentFile(),path);
-                        if(!stage.isFile())throw new IllegalArgumentException("找不到 Shader 文件 "+path);
-                        stages.putIfAbsent(key,stage);
-                    }catch(IllegalArgumentException e){
-                        ini.shaderErrors.add(resource+" "+key+"："+e.getMessage());
-                    }
+                    ini.shaderLine(file,ns,section,line,eq);
                     continue;
                 }
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
@@ -244,6 +232,46 @@ final class TextureIni {
                 log.append("Vulkan 原始 INI：保留 ").append(assets.size()).append(" 个独立缓冲区，共 ").append(bytes).append(" 字节\n");
             }
         }
+    }
+
+    private void shaderLine(File ini,String namespace,String section,String line,int eq)throws Exception{
+        String stage=lower(line.substring(0,eq).trim());
+        if(!stage.equals("vs")&&!stage.equals("ps")&&!stage.equals("cs"))return;
+        String name=qualified(section,namespace);
+        String path=line.substring(eq+1).replace("\"","").trim();
+        if(path.equalsIgnoreCase("null"))return;
+        Map<String,File> stages=shaders.computeIfAbsent(name,k->new LinkedHashMap<>());
+        try{
+            File source=TextureDiag.resolve(root,ini.getParentFile(),path);
+            if(!source.isFile())throw new IllegalArgumentException("找不到 Shader 文件 "+path);
+            stages.putIfAbsent(stage,source);
+        }catch(IllegalArgumentException error){
+            shaderErrors.add(name+" "+stage+"："+error.getMessage());
+        }
+    }
+
+    static void writeModelStages(File root,File shared,List<File> inis,List<String> sources,List<String> namespaces,
+                                 File out,Map<String,Object> manifest,StringBuilder log)throws Exception{
+        TextureIni program=new TextureIni(root);
+        if(shared!=null){
+            program.libraryIncludes=new File(shared,"Libraries");
+            program.bundledIncludes=new File(shared,BundledLibraries.DIR+"/sources/Libraries");
+        }
+        for(int i=0;i<inis.size();i++){
+            String ns=namespaces.get(i);
+            String section="";
+            for(String raw:sources.get(i).split("\\R")){
+                String line=ModelConverter.clean(raw);
+                if(line.startsWith("[")){
+                    int end=line.indexOf(']');
+                    section=end<0?"":lower(line.substring(1,end).trim());
+                    continue;
+                }
+                int eq=line.indexOf('=');
+                if(eq>=0&&shaderSection(section))program.shaderLine(inis.get(i),ns,section,line,eq);
+            }
+        }
+        if(!program.shaders.isEmpty()||!program.shaderErrors.isEmpty())program.writeShaders(out,manifest,log);
     }
 
     private void writeShaders(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {
