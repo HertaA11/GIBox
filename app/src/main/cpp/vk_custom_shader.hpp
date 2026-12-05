@@ -375,7 +375,8 @@ struct Attachments {
 struct RenderTargetLayout {
  Attachments formats;
  VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
- auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples);}
+ bool detached=false;
+ auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples,detached);}
  bool operator<(const RenderTargetLayout& other)const{return key()<other.key();}
 };
 struct RenderTarget {
@@ -548,10 +549,23 @@ inline bool regexGbuffer(const std::vector<VkFormat>& color){
  return color.size()==3&&(color[1]==VK_FORMAT_R8G8B8A8_SRGB||color[1]==VK_FORMAT_B8G8R8A8_SRGB);
 }
 // ShaderRegex edits the game's output at its original location and encoding. Unbound locations discard their writes.
-inline const char* regexTargetError(const Graphics& game,const RenderTargetLayout& target){
+inline const char* regexTargetError(const Graphics& game,const RenderTargetLayout& target,bool layer=false){
  if(target.samples!=game.samples.rasterizationSamples)return "ShaderRegex 离屏采样数与原版不同";
+ const auto count=game.attachments.color.size();
+ if(layer){
+  if(!target.detached||!regexGbuffer(game.attachments.color)||target.samples!=VK_SAMPLE_COUNT_1_BIT||
+     target.formats.depth==VK_FORMAT_UNDEFINED||target.formats.depth!=game.attachments.depth||
+     target.formats.color.size()!=count+1||target.formats.color[1]==VK_FORMAT_UNDEFINED){
+   return "TexFx 透明层需要独立的原版颜色与深度附件及额外覆盖率输出";
+  }
+  const auto coverage=target.formats.color.back();
+  if(coverage!=VK_FORMAT_R8G8B8A8_UNORM&&coverage!=VK_FORMAT_R16G16B16A16_SFLOAT){
+   return "TexFx 透明层覆盖率附件需要线性 RGBA 格式";
+  }
+ }
  bool retained=false;
  for(size_t slot=0;slot<target.formats.color.size();++slot){
+  if(layer&&slot==count)break;
   const auto format=target.formats.color[slot];
   if(format==VK_FORMAT_UNDEFINED)continue;
   if(slot>=game.attachments.color.size()||format!=game.attachments.color[slot])return "ShaderRegex 离屏颜色槽的格式或位置与原版不同";
@@ -908,13 +922,23 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   Stage patched;
   unsigned regexChannels=0;
   if(regexEffect){
-   if(target){if(const auto* why=regexTargetError(game,target->layout)){throw std::runtime_error(why);}}
+   const bool layer=regex::layerEffect(regexEffect);
+   require(!layer||target,"TexFx 透明层缺少离屏附件");
+   if(target){if(const auto* why=regexTargetError(game,target->layout,layer)){throw std::runtime_error(why);}}
    const auto& color=game.attachments.color;
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
            "ShaderRegex 附件或片元阶段不兼容");
+   if(layer){
+    const auto& coverage=blends.back();
+    require(!blend.logicOpEnable&&!coverage.blendEnable&&coverage.colorWriteMask==15&&!samples.alphaToCoverageEnable&&
+            depth.depthTestEnable&&depth.depthWriteEnable&&
+            (depth.depthCompareOp==VK_COMPARE_OP_GREATER||depth.depthCompareOp==VK_COMPARE_OP_GREATER_OR_EQUAL),
+            "TexFx 透明层需要直写覆盖率及可验证的反向深度写入");
+   }
    const auto& source=game.stages[1];
-   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr);
+   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr,
+                                                                  layer?unsigned(color.size()):UINT32_MAX);
    require(!patched.code.empty(),"ShaderRegex 未找到可安全修改的材质或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;

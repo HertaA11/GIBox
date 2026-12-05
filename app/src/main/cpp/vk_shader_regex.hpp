@@ -16,10 +16,12 @@
 namespace ms::vkshader::regex {
 
 enum Effect : unsigned { Bloom=1, ScalarCutout, Outline, OutlineFlipped, OutlineMask, OutlineMaskFlipped,
-                         OutlineCutout, OutlineScalar, OutlineScalarFlipped, OutlineScalarCutout };
+                         OutlineCutout, OutlineScalar, OutlineScalarFlipped, OutlineScalarCutout,
+                         BackLayer, FrontLayer, BackScalarLayer, FrontScalarLayer };
 inline bool outlineEffect(unsigned effect){return effect>=Outline&&effect<=OutlineScalarCutout;}
 inline bool outlineFlipped(unsigned effect){return effect==OutlineFlipped||effect==OutlineMaskFlipped||effect==OutlineScalarFlipped;}
-inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout;}
+inline bool layerEffect(unsigned effect){return effect>=BackLayer&&effect<=FrontScalarLayer;}
+inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout||layerEffect(effect);}
 inline constexpr unsigned maskBinding=69,outlineBinding=70,paramsBinding=120;
 inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3,cutoutChannel=1u<<4;
 
@@ -463,7 +465,8 @@ struct Patch {
 
  // Keep fractional material coverage until a later pass can composite it.
  // An outline follows TexFx's bit 3 independently of the material coverage.
- void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites){
+ void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites,
+                  uint32_t coverageOutput=0,bool front=false){
   const auto type=id(),procedure=id(),pixel=id(),params=id(),entry=id(),discard=id(),done=id();
   const auto fallback=id(),hidden=id();
   emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4});
@@ -480,7 +483,12 @@ struct Patch {
    emit(functions,SpvOpFOrdEqual,{boolType,missing,red,zeroFloat});
    emit(functions,SpvOpSelect,{floatType,effective,missing,fallback,red});
   }
-  if(outline){
+  if(coverageOutput){
+   const auto zeroCoverage=id(),fullCoverage=id();
+   emit(functions,SpvOpFOrdEqual,{boolType,zeroCoverage,effective,zeroFloat});
+   emit(functions,SpvOpFOrdEqual,{boolType,fullCoverage,effective,oneFloat});
+   emit(functions,SpvOpLogicalOr,{boolType,hidden,zeroCoverage,fullCoverage});
+  }else if(outline){
    const auto flags=id(),bits=id(),eight=id(),sixteen=id(),opaqueOutline=id(),nonzero=id(),full=id();
    emit(declarations,SpvOpConstant,{floatType,eight,0x41000000});
    emit(declarations,SpvOpConstant,{floatType,sixteen,0x41800000});
@@ -498,6 +506,12 @@ struct Patch {
   emit(functions,SpvOpLabel,{discard});
   emit(functions,SpvOpKill,{});
   emit(functions,SpvOpLabel,{done});
+  if(coverageOutput){
+   // TexFx's compositor distinguishes front and back in G and R, respectively.
+   const auto coverage=id();
+   emit(functions,SpvOpCompositeConstruct,{vec4,coverage,front?zeroFloat:effective,front?effective:zeroFloat,zeroFloat,effective});
+   emit(functions,SpvOpStore,{coverageOutput,coverage});
+  }
   emit(functions,SpvOpReturn,{});
   emit(functions,SpvOpFunctionEnd,{});
   for(const auto site:sites){emit(after[site],SpvOpFunctionCall,{voidType,id(),procedure,mask?mask:tune,tune});}
@@ -704,10 +718,14 @@ struct Patch {
   return found;
  }
 
- std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false){
+ std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false,
+                             unsigned coverageLocation=UINT32_MAX){
+  const bool layer=layerEffect(effect);
+  if(layer&&(coverageLocation>=8||hdr))return {};
+  const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
   const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
   const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
-  const bool hsv=effect==Bloom&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
+  const bool hsv=materialMask&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
                  sample+1<instructions.size()&&instructions[sample+1].is(SpvOpStore,3)&&
                  instructions[sample+1][2]==instructions[sample][2]&&
                  valueType(instructions[sample+1][1],SpvStorageClassPrivate)==vec4;
@@ -718,9 +736,20 @@ struct Patch {
                       (outline.at&&effect>=OutlineScalar);
   const auto sites=coverage?cutoutSites():std::vector<size_t>{};
   const bool cutout=!sites.empty();
+  if(layer&&!cutout)return {};
+  uint32_t layerOutput=0;
+  if(layer){
+   for(const auto& [variable,info]:variables){
+    if(info[3]==SpvStorageClassOutput&&decorated(variable,SpvDecorationLocation)==coverageLocation)return {};
+   }
+   const auto pointer=variables.at(colorOutput)[1];
+   layerOutput=id();
+   emit(annotations,SpvOpDecorate,{layerOutput,SpvDecorationLocation,coverageLocation});
+   emit(declarations,SpvOpVariable,{pointer,layerOutput,SpvStorageClassOutput});
+  }
   const bool palette=outline.at&&effect!=OutlineCutout&&effect!=OutlineScalarCutout;
-  const bool lighting=material&&effect==Bloom;
-  const bool mask=lighting||(cutout&&(effect==Bloom||outlineMask));
+  const bool lighting=material&&materialMask;
+  const bool mask=lighting||(cutout&&(materialMask||outlineMask));
   if(!lighting&&!palette&&!cutout)return {};
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
   auto& sampling=after[sample];
@@ -777,7 +806,7 @@ struct Patch {
     patchHsv(pixel,hsvTune);
    }
    if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune);}
-   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites);}
+   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer);}
    uint32_t delta=0;
    if(lighting&&!deferred.empty()){
     // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
@@ -807,6 +836,10 @@ struct Patch {
    if(i==function){code.insert(code.end(),declarations.begin(),declarations.end());}
    const auto& x=instructions[i];const auto begin=code.size();
    code.insert(code.end(),x.words,x.words+x.length);
+   if(layerOutput&&(x[0]&0xffff)==SpvOpEntryPoint){
+    code[begin]+=1u<<16;
+    code.push_back(layerOutput);
+   }
    if(const auto edit=replace.find(i);edit!=replace.end()){code[begin+edit->second.first]=edit->second.second;}
    if(const auto tail=after.find(i);tail!=after.end()){code.insert(code.end(),tail->second.begin(),tail->second.end());}
   }

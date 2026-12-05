@@ -4776,7 +4776,7 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
 }
 const customShader::ShaderPtr& regexShader(unsigned effect){
  static const auto definitions=[]{
-  std::array<customShader::ShaderPtr,customShader::regex::OutlineScalarCutout> out{};
+  std::array<customShader::ShaderPtr,customShader::regex::FrontScalarLayer> out{};
   for(unsigned i=0;i<out.size();i++){
    auto shader=std::make_shared<customShader::Shader>();
    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
@@ -4795,6 +4795,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  using namespace customShader::regex;
  if(!input)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
+ const bool layer=input.transparentLayer();
  const bool hdr=recipe!=dev.shaders.originals.end()&&customShader::regexHdr(recipe->second->attachments.color);
  if(recipe!=dev.shaders.originals.end()&&!hdr&&!customShader::regexGbuffer(recipe->second->attachments.color)){
   auto& source=*recipe->second;
@@ -4813,8 +4814,9 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    T().noteTextureEvent("vulkan-shader-regex",mod+(outlineEffect(effect)?" 描边：":" 材质效果：")+reason);
   }
  };
+ if(layer&&!target){note(Bloom,"TexFx 透明层缺少离屏附件");return {};}
  if(target&&recipe!=dev.shaders.originals.end()){
-  if(const auto* error=customShader::regexTargetError(*recipe->second,target->layout)){
+  if(const auto* error=customShader::regexTargetError(*recipe->second,target->layout,layer)){
    note(Bloom,error);return {};
   }
  }
@@ -4824,13 +4826,16 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  const bool scalar=input.params[3]!=0;
  const unsigned activeChannels=(hasMask&&input.params[1]!=0?emissiveChannel:0)|
                                (hasMask&&input.params[2]!=0?bloomChannel:0)|
-                               (hasMask&&hsv?hsvChannel:0)|(hasMask||scalar?cutoutChannel:0);
+                               (hasMask&&hsv?hsvChannel:0)|(hasMask||scalar||layer?cutoutChannel:0);
  unsigned outline=flippedUv?OutlineFlipped:Outline;
  if(hasMask){outline=hasOutline?(flippedUv?OutlineMaskFlipped:OutlineMask):OutlineCutout;}
  else if(scalar){outline=hasOutline?(flippedUv?OutlineScalarFlipped:OutlineScalar):OutlineScalarCutout;}
- for(const unsigned effect:{outline,hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
+ const bool front=input.params[4]==-20.f;
+ const unsigned layerShader=hasMask?(front?FrontLayer:BackLayer):(front?FrontScalarLayer:BackScalarLayer);
+ for(const unsigned effect:{layer?0u:outline,layer?layerShader:hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
+  if(!effect)continue;
   const bool isOutline=outlineEffect(effect);
-  if(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&input.params[3]!=1)continue;
+  if(!layer&&(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&input.params[3]!=1))continue;
   if(hdr&&(isOutline||!(activeChannels&(emissiveChannel|hsvChannel|cutoutChannel))))continue;
   ShaderPipelines::Cached* shader=nullptr;
   std::string reason;
@@ -4886,7 +4891,9 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const auto set=extraShaderSet(device,dev,*shader,values,bind);
   if(!set){note(effect,"独立描述符暂不可用");continue;}
   bind.pinPipeline(pipeline);
-  if(isOutline){
+  if(layer){
+   note(effect,front?"透明正面覆盖率管线就绪":"透明反面覆盖率管线就绪");
+  }else if(isOutline){
    note(effect,hasOutline?"自定义描边管线就绪":"描边裁切管线就绪");
   }else if(hsv){
    note(effect,(channels&hsvChannel)?"HSV 局部变色管线就绪":"当前着色器的 HSV 颜色输入未识别");
@@ -5126,6 +5133,7 @@ const char* independentOutputRecipe(const attachments::Catalog& catalog,const at
  const auto& original=catalog.passes.at(recording.pass);
  constexpr auto color=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,depth=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
  recipe.color.fill({VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_UNDEFINED});
+ target.detached=true;
  for(unsigned slot=0;slot<outputs.size();++slot){
   const auto& ref=outputs[slot];
   if(ref.kind==migoto::Ref::Null)continue;
@@ -5150,6 +5158,7 @@ const char* independentOutputRecipe(const attachments::Catalog& catalog,const at
     hasStencil?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE,
     hasStencil?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL};
   if(!ref.attachmentLease){
+   target.detached=false;
    const auto borrowed=catalog.bound(recording,handle,ref.attachment.generation);
    if(!borrowed)return "独立离屏只能借用当前游戏 framebuffer 的附件";
    layout=borrowed->second.layout;

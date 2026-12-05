@@ -154,7 +154,8 @@ struct ShaderRegexInputs {
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
  }
- explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0;}
+ bool transparentLayer()const{return params[4]<-1.f;}
+ explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
 };
 struct DrawArguments {
  bool indexed=false;
@@ -458,7 +459,7 @@ public:
    const auto slot=bindings.find(i==0?"ps-t69":"ps-t70");
    if(slot!=bindings.end()&&slot->second.kind==Ref::Mod){result.textures[i]=slot->second;}
   }
-  if(!result&&!params.count({69,'w'}))return result;
+  if(!result&&!params.count({69,'w'})&&!params.count({70,'x'}))return result;
   for(size_t i=0;i<result.params.size();i++){
    const auto at=params.find({69+int(i/4),"xyzw"[i%4]});
    if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}

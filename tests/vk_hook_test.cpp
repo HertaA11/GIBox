@@ -97,18 +97,27 @@ OpReturn
 OpFunctionEnd
 )spv";
  spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
- const auto patch=[&](const std::string& source,unsigned effect,unsigned expected){
+ const auto patch=[&](const std::string& source,unsigned effect,unsigned expected,unsigned location=UINT32_MAX){
   std::vector<uint32_t> code;
   assert(validator.Assemble(source,&code)&&validator.Validate(code));
   unsigned channels=0;
-  const auto result=Patch(code,"main").build(effect,2,&channels);
+  const auto result=Patch(code,"main").build(effect,2,&channels,false,location);
   assert(channels==expected&&bool(result.size())==bool(expected));
+  if(layerEffect(effect)&&expected){
+   const auto fragment=customShader::reflect(result,"main",VK_SHADER_STAGE_FRAGMENT_BIT);
+   assert(fragment.output.at({location,0})==VK_FORMAT_R32G32B32A32_SFLOAT);
+  }
  };
  patch(fragment,Bloom,cutoutChannel);
  patch(fragment,ScalarCutout,cutoutChannel);
+ patch(fragment,BackLayer,cutoutChannel,3);
+ patch(fragment,FrontScalarLayer,cutoutChannel,3);
+ patch(fragment,BackLayer,0,0); // Existing shader output.
+ patch(fragment,FrontLayer,0); // No detached coverage location.
  auto early=fragment;
  early.insert(early.find("OpName"),"OpExecutionMode %main EarlyFragmentTests\n");
  patch(early,Bloom,0);
+ patch(early,BackLayer,0,3);
  auto incomplete=fragment;
  const std::string ao="_UseLightMapColorAO";
  incomplete.replace(incomplete.find(ao),ao.size(),"_MaterialAO");
@@ -2153,6 +2162,20 @@ static void ordinaryTextureTrial(){
  partial.done=true;partial.variant=combinedPlan.variant;partial.variant.handle=fake<VkPipeline>(555);
  const auto planned=patch();
  assert(planned.pipeline==partial.variant.handle&&planned.descriptor.replacement&&bound.gpuPipelines.count(planned.pipeline));
+ // Material transparency needs a detached reverse-depth target and a new linear coverage attachment.
+ const auto beforeLayer=dev.shaders.pending.size();
+ alpha.params[3]=0;alpha.params[4]=-20;
+ assert(!patch().pipeline&&dev.shaders.pending.size()==beforeLayer);
+ recipe->attachments.depth=VK_FORMAT_D16_UNORM;
+ target->layout.formats.depth=recipe->attachments.depth;
+ target->layout.formats.color[1]=recipe->attachments.color[1];
+ target->layout.formats.color.push_back(VK_FORMAT_R8G8B8A8_SRGB);
+ assert(!patch().pipeline&&dev.shaders.pending.size()==beforeLayer);
+ target->layout.detached=true;
+ assert(!patch().pipeline&&dev.shaders.pending.size()==beforeLayer);
+ target->layout.formats.color.back()=VK_FORMAT_R8G8B8A8_UNORM;
+ assert(!patch().pipeline&&dev.shaders.pending.size()==beforeLayer+1);
+ assert(dev.shaders.pending.back().shaders.back()->regexEffect==customShader::regex::FrontScalarLayer);
  std::cout<<"Vulkan CustomShader: PASS (background variant, ShaderRegex with nested state, all-pass fallback and restoration)\n";
  std::cout<<"Vulkan ordinary textures: PASS (both draw calls, atlas context, INI choices and persistence, original descriptor restoration, no model)\n";
 }
