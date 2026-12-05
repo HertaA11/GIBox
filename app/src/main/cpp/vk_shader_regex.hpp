@@ -384,13 +384,14 @@ struct Patch {
   return {};
  }
 
- void patchForwardEmission(const EmissionSite& site,uint32_t pixel,uint32_t params){
+ void patchForwardEmission(const EmissionSite& site,uint32_t pixel,uint32_t params,uint32_t fractional){
   auto& code=after[site.selected];
-  const auto mask=id(),strength=id(),amount=id(),original=id(),sum=id(),clamped=id(),active=id(),adjusted=id();
+  const auto mask=id(),strength=id(),scaled=id(),original=id(),sum=id(),clamped=id(),active=id(),adjusted=id();
   auto& sampling=after[sample];
   emit(sampling,SpvOpCompositeExtract,{floatType,mask,pixel,1});
   emit(sampling,SpvOpCompositeExtract,{floatType,strength,params,1});
-  emit(sampling,SpvOpFMul,{floatType,amount,mask,strength});
+  emit(sampling,SpvOpFMul,{floatType,scaled,mask,strength});
+  const auto amount=withoutFractionalEmission(sampling,scaled,fractional);
   emit(sampling,SpvOpFOrdNotEqual,{boolType,active,amount,zeroFloat});
   emit(code,SpvOpSelect,{floatType,original,site.guard,site.factor,zeroFloat});
   emit(code,SpvOpFAdd,{floatType,sum,original,amount});
@@ -474,12 +475,35 @@ struct Patch {
   return sites;
  }
 
+ uint32_t effectiveOpacity(std::vector<uint32_t>& code,uint32_t mask,uint32_t params){
+  const auto fallback=id();
+  emit(code,SpvOpCompositeExtract,{floatType,fallback,params,3});
+  if(!mask)return fallback;
+  const auto red=id(),missing=id(),effective=id();
+  emit(code,SpvOpCompositeExtract,{floatType,red,mask,0});
+  emit(code,SpvOpFOrdEqual,{boolType,missing,red,zeroFloat});
+  emit(code,SpvOpSelect,{floatType,effective,missing,fallback,red});
+  return effective;
+ }
+ uint32_t fractionalOpacity(std::vector<uint32_t>& code,uint32_t opacity){
+  const auto positive=id(),belowOne=id(),fractional=id();
+  emit(code,SpvOpFOrdGreaterThan,{boolType,positive,opacity,zeroFloat});
+  emit(code,SpvOpFOrdLessThan,{boolType,belowOne,opacity,oneFloat});
+  emit(code,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
+  return fractional;
+ }
+ uint32_t withoutFractionalEmission(std::vector<uint32_t>& code,uint32_t amount,uint32_t fractional){
+  if(!fractional)return amount;
+  const auto value=id();
+  emit(code,SpvOpSelect,{floatType,value,fractional,zeroFloat,amount});
+  return value;
+ }
  // An outline follows TexFx's bit 3 independently of the material coverage.
  void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites,
                   uint32_t coverageOutput,bool front,uint32_t compositionReady,std::pair<float,float> coverageRange,
                   bool hideWhenComposed){
   const auto type=id(),procedure=id(),pixel=id(),params=id(),entry=id(),discard=id(),done=id();
-  const auto fallback=id(),hidden=id();
+  const auto hidden=id();
   if(hideWhenComposed){emit(declarations,SpvOpTypeFunction,{type,voidType,floatType});}
   else if(compositionReady){emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4,floatType});}
   else{emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4});}
@@ -491,23 +515,12 @@ struct Patch {
   const auto composed=compositionReady?id():0;
   if(composed){emit(functions,SpvOpFunctionParameter,{floatType,composed});}
   emit(functions,SpvOpLabel,{entry});
-  if(!hideWhenComposed){emit(functions,SpvOpCompositeExtract,{floatType,fallback,params,3});}
-  uint32_t effective=fallback;
-  if(mask){
-   const auto red=id(),missing=id();
-   effective=id();
-   emit(functions,SpvOpCompositeExtract,{floatType,red,pixel,0});
-   emit(functions,SpvOpFOrdEqual,{boolType,missing,red,zeroFloat});
-   emit(functions,SpvOpSelect,{floatType,effective,missing,fallback,red});
-  }
+  const auto effective=hideWhenComposed?0:effectiveOpacity(functions,mask?pixel:0,params);
   uint32_t fractionalComposed=0;
   if(composed&&!hideWhenComposed){
-   const auto present=id(),belowOne=id(),positive=id(),fractional=id();
+   const auto present=id(),fractional=fractionalOpacity(functions,effective);
    fractionalComposed=id();
    emit(functions,SpvOpFOrdGreaterThan,{boolType,present,composed,zeroFloat});
-   emit(functions,SpvOpFOrdGreaterThan,{boolType,positive,effective,zeroFloat});
-   emit(functions,SpvOpFOrdLessThan,{boolType,belowOne,effective,oneFloat});
-   emit(functions,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
    emit(functions,SpvOpLogicalAnd,{boolType,fractionalComposed,present,fractional});
   }
   if(hideWhenComposed){
@@ -886,7 +899,10 @@ struct Patch {
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
     patchHsv(pixel,hsvTune);
    }
-   if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune);}
+   // Fractional pixels receive their TexFx emission in the detached layers.
+   // If the compositor is unavailable, the retained opaque pixels keep native lighting.
+   const auto fractional=lighting&&!layer&&cutout?fractionalOpacity(sampling,effectiveOpacity(sampling,pixel,tune)):0;
+   if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,fractional);}
    uint32_t compositionReady=0;
    if(guardedCoverage){
     const auto flags=block(compositionBinding),flagPtr=id(),flagVec=id();
@@ -903,14 +919,15 @@ struct Patch {
     // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
     // green (o1.w) and blue contributions in linear space before the native sqrt.
     const auto glow=id(),glowScale=id(),glowDelta=id(),bloomMask=id(),bloomScale=id(),bloomDelta=id();
-    delta=id();
+    const auto combined=id();
     emit(sampling,SpvOpCompositeExtract,{floatType,glow,pixel,1});
     emit(sampling,SpvOpCompositeExtract,{floatType,glowScale,tune,1});
     emit(sampling,SpvOpFMul,{floatType,glowDelta,glow,glowScale});
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomMask,pixel,2});
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
     emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
-    emit(sampling,SpvOpFAdd,{floatType,delta,glowDelta,bloomDelta});
+    emit(sampling,SpvOpFAdd,{floatType,combined,glowDelta,bloomDelta});
+    delta=withoutFractionalEmission(sampling,combined,fractional);
    }
    for(const auto& [clamp,store]:deferred)if(lighting){
     const auto sum=id(),clamped=id();
