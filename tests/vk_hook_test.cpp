@@ -1113,6 +1113,7 @@ drawindexedinstanced = auto
 [Constants]
 global $ready = 0
 global $scope = 0
+global $graphics_resources = 0
 global persist $mode = 0
 [Present]
 $ready = 1
@@ -1124,6 +1125,10 @@ $mode = 1
 [ResourceGame]
 [ResourcePosition]
 [ResourceBlend]
+[ResourceColor]
+[ResourceDepth]
+[ResourceParams]
+type = IniParams
 [CommandListReplacement]
 ResourceGame = ref ib
 ib = ResourceMod
@@ -1144,13 +1149,22 @@ post drawindexed = 6, 0, 0
 [CustomShaderStage]
 ps = Other.hlsl
 $mode = 1
+if $graphics_resources
+ handling = skip
+ ps-t17 = ref ResourceColor
+ ps-t18 = ref ResourceDepth
+ ps-cb19 = ResourceParams
+ x0 = $graphics_resources / 4
+endif
 drawindexed = 6, 0, 0
 [CommandListAfter]
-ib = ResourceMod
-if $mode == 1
- drawindexed = 3, 15, 0
-else
- drawindexed = 9, 6, 0
+if !$graphics_resources
+ ib = ResourceMod
+ if $mode == 1
+  drawindexed = 3, 15, 0
+ else
+  drawindexed = 9, 6, 0
+ endif
 endif
 [TextureOverrideBody]
 )ini";
@@ -1266,8 +1280,75 @@ endif
  assert((call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
  const auto extraWarnings=T().takeTextureEvents();
  assert(std::any_of(extraWarnings.begin(),extraWarnings.end(),[](const auto& event){
-  return event.first=="vulkan-ini-unsupported"&&event.second.find("独立图形资源尚未绑定")!=std::string::npos;
+  return event.first=="vulkan-ini-unsupported"&&event.second.find("独立图形资源缺少 INI 快照")!=std::string::npos;
  }));
+ // The same compiled stage can sample both kinds of detached attachments and get per-draw parameters.
+ auto assets=std::make_shared<ShaderResourceAssets>();
+ assets->parameterBuffers.insert("resourceparams");profile.shaderAssets=assets;
+ const auto temporary=[&](uintptr_t id,VkFormat format,VkImageAspectFlags aspect,VkImageUsageFlags usage){
+  const auto image=fake<VkImage>(id);
+  const auto view=fake<VkImageView>(id+1);
+  VkImageCreateInfo info{};
+  info.imageType=VK_IMAGE_TYPE_2D;info.format=format;info.extent={8,8,1};
+  info.samples=VK_SAMPLE_COUNT_1_BIT;info.mipLevels=info.arrayLayers=1;
+  info.usage=usage|VK_IMAGE_USAGE_SAMPLED_BIT;
+  dev.targets.image(image,info);
+  const VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image,VK_IMAGE_VIEW_TYPE_2D,
+                                 format,{}, {aspect,0,1,0,1}};
+  dev.targets.view(view,vi);
+  dev.filterableTemporaryAttachments.insert(format);
+  auto ref=migoto::Ref::attached({gpuHandle(view),dev.targets.views.at(view).generation});
+  ref.attachmentLease=std::make_shared<char>(0);
+  return ref;
+ };
+ const auto color=temporary(600,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+ const auto depth=temporary(602,VK_FORMAT_D24_UNORM_S8_UINT,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+ dev.temporaryDepthViews.emplace(fake<VkImageView>(603),fake<VkImageView>(604));
+ driver.core().customResources["resourcecolor"]=color;
+ driver.core().customResources["resourcedepth"]=depth;
+ const std::string scopedSignature="kind=drawindexed;count=6;start=0;base=0;ib=modib;position=rest;blend=weights;|";
+ profile.logicPasses.front().rows.emplace(scopedSignature,std::vector<size_t>{1});
+ assert(driver.set("$graphics_resources",1));
+ compiledPass.variant.set=1;compiledPass.variant.layout=fake<VkPipelineLayout>(605);
+ compiledPass.variant.setLayout=fake<VkDescriptorSetLayout>(606);
+ compiledPass.variant.extra={
+  {17,VK_SHADER_STAGE_FRAGMENT_BIT,{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,0,SpvDim2D,0,0,0,0}},
+  {18,VK_SHADER_STAGE_FRAGMENT_BIT,{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1,0,SpvDim2D,0,0,0,0}},
+  {19,VK_SHADER_STAGE_FRAGMENT_BIT,{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,16,0,0,0,0,0}}
+ };
+ compiledPass.variant.extra[1].resource.sampledScalar=VK_FORMAT_R32_SFLOAT;
+ // While the parameter buffer is pending the whole draw falls back and the INI transaction does not commit.
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ static unsigned allocatedGraphics=0;
+ allocatedGraphics=0;
+ tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo* info,VkDescriptorSet* result){
+  assert(*info->pSetLayouts==fake<VkDescriptorSetLayout>(606));
+  *result=fake<VkDescriptorSet>(607+allocatedGraphics++);return VK_SUCCESS;
+ };
+ tintUpdateDescriptorSets=+[](VkDevice,uint32_t size,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(size==3&&writes[0].dstBinding==17&&writes[1].dstBinding==18&&writes[2].dstBinding==19);
+  assert(writes[0].pImageInfo->imageView==fake<VkImageView>(601)&&writes[0].pImageInfo->imageLayout==VK_IMAGE_LAYOUT_GENERAL);
+  assert(writes[1].pImageInfo->imageView==fake<VkImageView>(604)&&writes[1].pImageInfo->imageLayout==VK_IMAGE_LAYOUT_GENERAL);
+  assert(writes[2].pBufferInfo->buffer==fake<VkBuffer>(609+allocatedGraphics)&&writes[2].pBufferInfo->range==16);
+ };
+ tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout layout,uint32_t first,uint32_t n,
+                               const VkDescriptorSet* sets,uint32_t offsets,const uint32_t*){
+  assert(layout==fake<VkPipelineLayout>(605)&&first==1&&n==1&&!offsets);
+  call.push_back(gpuHandle(*sets));
+ };
+ for(unsigned i=1;i<=2;i++){
+  const std::array<float,4> params{float(i)/4,0,0,0};
+  ms::Bytes bytes(sizeof params);std::memcpy(bytes.data(),params.data(),bytes.size());
+  dev.iniBuffers[shaderParameters(dev,bytes)]={fake<VkBuffer>(609+i),{},16,16};
+  assert(driver.set("$graphics_resources",float(i)));
+  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+  assert(std::count(call.begin(),call.end(),606u+i)==1&&std::count(call.begin(),call.end(),26226u)==0);
+ }
+ assert(allocatedGraphics==2&&state.attachmentPins.count(color.attachmentLease)&&state.attachmentPins.count(depth.attachmentLease));
+ assert(state.gpuSets.count(fake<VkDescriptorSet>(607))&&state.gpuSets.count(fake<VkDescriptorSet>(608)));
+ T().takeTextureEvents();
  std::cout<<"Vulkan draw replacement: PASS (scoped textures, skinned vertex and index rebind, queue ownership, restoration and master switch)\n";
 }
 static void ordinaryTextureTrial(){

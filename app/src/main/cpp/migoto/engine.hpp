@@ -125,6 +125,7 @@ struct DrawInfo {
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
  bool live=false;
  bool shaderParams=false;
+ std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
  bool shaderRegexOutline=false;
  std::string vulkanMatch{};

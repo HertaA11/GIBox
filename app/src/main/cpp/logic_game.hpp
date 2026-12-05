@@ -78,10 +78,12 @@ public:
   uint32_t count=1,first=0;
   bool fromCaller=false,callerGeometry=false;
  };
+ struct ShaderDraw {migoto::IssuedDraw issued;std::vector<std::string> deferredSlots;};
  struct LiveDraw {std::string signature;size_t pre=0,total=0,packed=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
-                  std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};};
+                  std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
+                  std::map<size_t,ShaderDraw> shaderResources{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -134,10 +136,10 @@ public:
    return fallback;
   }
   auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
-  auto sameBindings=[&](const Bindings& compared){
+  auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{}){
    auto same=[&](const Bindings& a,const Bindings& b){
     return std::all_of(a.begin(),a.end(),[&](const auto& item){
-     if(effectSlot(item.first))return true;
+     if(effectSlot(item.first)||std::find(ignored.begin(),ignored.end(),item.first)!=ignored.end())return true;
      const auto at=b.find(item.first);
      return at!=b.end()&&at->second==item.second;
     });
@@ -163,10 +165,24 @@ public:
    const auto ib=draw.bindings.find("ib");
    const bool instanced=draw.kind=="drawindexedinstanced";
    IndexedInstances instance;
+   const bool customResources=d.skinShaderResources&&!draw.shaderStack.empty()&&d.skinShaderResources(draw.shaderStack);
+   std::vector<std::string> deferred;
+   const auto defer=[&](const std::string& slot){
+    if(!customResources||!migoto::slotName(slot)||
+       (!migoto::startsWith(slot,"ps-")&&!migoto::startsWith(slot,"vs-")))return false;
+    deferred.push_back(slot);
+    return true;
+   };
    if(draw.fromCaller){
     // The packed converter captures only declared MOD index ranges. With game geometry bound, the original
     // command already contains the precise first index, index count, base vertex and instance range.
-    if(!sameBindings(draw.bindings)){
+    if(customResources){
+     for(const auto& [slot,ref]:draw.bindings){
+      const auto original=d.bindings.find(slot);
+      if(!effectSlot(slot)&&(original==d.bindings.end()||original->second!=ref)){defer(slot);}
+     }
+    }
+    if(!sameBindings(draw.bindings,deferred)){
      LiveDraw fallback;
      fallback.unsupported.push_back(draw.where+"："+draw.line+" 需要原版索引、顶点及材质绑定");
      return fallback;
@@ -186,10 +202,16 @@ public:
      const auto original=d.bindings.find(binding.first);
      if(original!=d.bindings.end()&&binding.second==original->second)continue;
      if(effectSlot(binding.first))continue;
-     if(result.skip&&!slots.count(binding.first)&&
-        (unusedPixelBinding(binding.first,binding.second)||capturedPixelBinding(binding,draw.bindings,slots)))continue;
+     if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
+     if(!slots.count(binding.first)&&defer(binding.first))continue;
+     if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
      if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
     }
+   }
+   if(customResources){
+    migoto::IssuedDraw snapshot;
+    snapshot.bindings=draw.bindings;snapshot.outputs=draw.outputs;snapshot.shaderParams=draw.shaderParams;
+    plan.shaderResources.emplace(plan.total,ShaderDraw{std::move(snapshot),std::move(deferred)});
    }
    plan.instances.push_back(instance);
    if(i<result.preDraws){plan.pre++;}
