@@ -1366,6 +1366,32 @@ ib = ResourceIB
 ps-t69 = null
 ps-t0 = null
 drawindexed = 3, 0, 0
+[TextureOverridePackedLayer]
+hash = 1122334f
+handling = skip
+ResourceCallerIB = ref ib
+ib = ResourceIndependentIB
+ps-t0 = ResourceOutline
+ps-t69 = ResourceMask
+drawindexed = 0, 0, 0
+$\TexFx\_1 = 6
+$\TexFx\_2 = 9
+$\TexFx\_3 = -1
+run = CommandList\TexFx\T.1
+ib = ResourceIB
+ps-t0 = ResourceMask
+drawindexed = 3, 0, 0
+ib = ref ResourceCallerIB
+post run = CommandListPackedLayerAfter
+[CommandListPackedLayerAfter]
+post ib = ResourceIndependentIB
+post ps-t0 = ResourceOutline
+post ps-t69 = ResourceMask
+post run = CommandList\TexFx\T.1
+[TextureOverrideNativeLayer]
+hash = 11223350
+$\TexFx\alpha = 0.5
+run = CommandList\TexFx\T
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1478,6 +1504,55 @@ drawindexed = 3, 0, 0
   assets.buffers.emplace("resourceindependentib",index);
   const auto range=replayTexFxLayer(request.draw,{true,3,1,5,0,-1},assets,{},TintCmd{},true);
   assert(range&&range->indexed&&range->count==36&&range->first==0&&range->baseVertex==0);
+ }
+ {
+  auto model=spec;
+  model.parts["Body"].push_back({"ps-t0","Body","ps-t0"});
+  model.resources.insert({{"resourceindependentib","layer-ib"},{"resourceoutline","layer-material"},{"resourcemask","opaque-material"}});
+  ms::LogicDriver driver(model,{},ms::LogicDriver::Source::VulkanModel,{},publicEffects);
+  auto input=observed(0x1122334f,false);
+  input.callerGeometry=migoto::DrawArguments{true,3,4,5,7,0};
+  input.call.at("instance_count")=4;input.call.at("first_instance")=7;
+  const auto packed=driver.drawLive("Body",input);
+  assert(!packed.original&&packed.total==1&&packed.pre==1&&packed.texFxRequests.size()==2);
+  const auto& layer=packed.texFxRequests.front();
+  assert(!layer.afterCaller&&layer.beforeDraw==0&&!layer.nativeGeometry&&!layer.pairedDraws);
+  assert(packed.texFxRequests[1].beforeDraw==1&&packed.texFxRequests[1].afterCaller);
+  assert(layer.issued.shaderRegex.textures[0]==migoto::Ref::mod("resourcemask"));
+  assert(layer.issued.bindings.at("ps-t0")==migoto::Ref::mod("resourceoutline"));
+  const std::string key="kind=drawindexed;count=6;start=9;base=-1;ib=layer-ib;ps-t0=layer-material;|";
+  assert(layer.packedSignature==key&&packed.texFxRequests[1].packedSignature==key);
+  model.assignments.push_back({});model.choices.push_back({{"Body","original|"+packed.signature+key}});
+  SkinLogicPass route;ms::LogicSpec::Pass part;part.name="Body";route.pass=&part;
+  std::vector<SharedSkinDraw> rows{{{40,6},{},{1,2,3},true},{{31,3},{},{4,5,6},false}};
+  indexLogicRows(route,model,rows,true);
+  assert(route.transparencyRows.at(key)==0);
+  const auto range=packedTexFxRange(layer.issued,rows[0].range,{true,3,4,5,7,0});
+  assert(range&&range->count==6&&range->first==40&&range->baseVertex==0&&range->instances==4&&range->firstInstance==7);
+  assert(!packedTexFxRange(layer.issued,rows[0].range,{true,3,4,5,8,0}));
+  assert(!packedTexFxRange(layer.issued,rows[1].range,{true,3,4,5,7,0}));
+  SkinLogicPass ambiguous;ambiguous.pass=&part;
+  rows[1].range.count=6;
+  model.choices.front()["Body"]="original|kind=drawindexed;count=6;start=0;base=0;ib=mesh;ps-t0=opaque-material;|"+key;
+  indexLogicRows(ambiguous,model,rows,true);
+  assert(ambiguous.transparencyRows.empty());
+  const auto native=driver.drawLive("Body",observed(0x11223350,false));
+  assert(native.original&&native.total==0&&native.texFxRequests.size()==1&&native.texFxRequests[0].nativeGeometry);
+  assert(native.texFxRequests[0].packedSignature.empty());
+
+  TintDraw plan;plan.preDraws=1;plan.originalAfter=1;plan.draws.resize(2);
+  plan.draws[0].range={31,3};plan.draws[1].range={45,3};
+  TintDraw::Pass a{},b{},c{};
+  a.layerCall=range;b.layerCall=range;c.layerCall=range;
+  a.range.start=10;b.range.start=20;c.range.start=30;
+  std::vector<SkinLayerPass> layers;
+  layers.push_back({0,0,false,std::move(a)});
+  layers.push_back({1,1,false,std::move(b)});
+  layers.push_back({1,2,true,std::move(c)});
+  insertSkinLayers(plan,layers);
+  assert(plan.preDraws==3&&plan.originalAfter==3);
+  assert(plan.draws.size()==5&&plan.draws[0].range.start==10&&plan.draws[1].range.start==31&&
+         plan.draws[2].range.start==20&&plan.draws[3].range.start==30&&plan.draws[4].range.start==45);
  }
  const auto rejected=observed(0x11223348,true);
  {

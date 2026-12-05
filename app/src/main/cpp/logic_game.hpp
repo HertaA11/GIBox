@@ -82,9 +82,16 @@ public:
   bool packedGeometry()const{return !callerGeometry&&!procedural;}
  };
  struct ShaderDraw {migoto::IssuedDraw issued;std::vector<std::string> deferredSlots;};
+ struct TransparencyDraw {
+  size_t beforeDraw=0,pairedDraws=0;
+  bool afterCaller=false,nativeGeometry=false;
+  migoto::IssuedDraw issued;
+  std::string packedSignature;
+ };
  struct LiveDraw {std::string signature;size_t pre=0,total=0,packed=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
-                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<std::string> texFxNotes{};
+                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;
+                  std::vector<TransparencyDraw> texFxRequests{};
                   std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
                   std::map<size_t,ShaderDraw> shaderResources{};
@@ -164,9 +171,24 @@ public:
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
+  const auto packedBindings=[&](const migoto::IssuedDraw& draw,auto&& defer){
+   for(const auto& binding:draw.bindings){
+    if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
+    const auto original=d.bindings.find(binding.first);
+    if(original!=d.bindings.end()&&binding.second==original->second)continue;
+    if(effectSlot(binding.first)||computeSlot(binding.first))continue;
+    if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
+    if(!slots.count(binding.first)&&defer(binding.first))continue;
+    if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
+    if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return false;
+   }
+   return true;
+  };
   LiveDraw plan;plan.original=!result.skip;plan.shaderCalls=std::move(result.shaderCalls);
   std::vector<size_t> precedingDraws;
-  if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()){precedingDraws.resize(result.draws.size()+1);}
+  if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty()){
+   precedingDraws.resize(result.draws.size()+1);
+  }
   for(size_t i=0;i<result.draws.size();i++){
    const auto& draw=result.draws[i];
    if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
@@ -223,16 +245,7 @@ public:
      if(!args||args->count>INT32_MAX||args->first>INT32_MAX)return {};
      instance.count=args->instances;instance.first=args->firstInstance;
     }
-    for(const auto& binding:draw.bindings){
-     if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
-     const auto original=d.bindings.find(binding.first);
-     if(original!=d.bindings.end()&&binding.second==original->second)continue;
-     if(effectSlot(binding.first)||computeSlot(binding.first))continue;
-     if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
-     if(!slots.count(binding.first)&&defer(binding.first))continue;
-     if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
-     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
-    }
+    if(!packedBindings(draw,defer))return {};
    }
    if(customResources||draw.autoVertices()){
     migoto::IssuedDraw snapshot;
@@ -259,9 +272,26 @@ public:
    plan.clears=std::move(result.clears);
    plan.copies=std::move(result.copies);
    plan.outputs=std::move(result.outputs);
+   for(auto& request:result.texFxRequests){
+    auto& draw=request.draw;
+    TransparencyDraw layer;
+    layer.beforeDraw=precedingDraws.at(request.beforeDraw);
+    layer.afterCaller=request.afterCaller;
+    layer.pairedDraws=request.pairedDraws;
+    const auto ib=draw.bindings.find("ib");
+    if(draw.shaderStack.empty()){
+     if(sameBindings(draw.bindings)){layer.nativeGeometry=true;}
+     else if(!draw.fromCaller&&(draw.kind=="drawindexed"||draw.kind=="drawindexedinstanced")&&
+             ib!=draw.bindings.end()&&ib->second.kind==migoto::Ref::Mod&&
+             packedBindings(draw,[](const auto&){return false;})){
+      appendPackedDraw(layer.packedSignature,part,fields->second,draw,&d.bindings);
+     }
+    }
+    layer.issued=std::move(draw);
+    plan.texFxRequests.push_back(std::move(layer));
+   }
   }
   plan.callerEffect=std::move(result.shaderRegex);
-  plan.texFxNotes=std::move(result.texFxNotes);
   plan.signature=signature(part,&result,&d.bindings,
                            plan.packed>1&&!plan.shaderCalls.empty()?&plan.packedSignatureEnds:nullptr);
   if(!undo){local.commit();}
@@ -292,17 +322,23 @@ public:
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){
-   auto& d=*p;
+   appendPackedDraw(out,part,it->second,*p,live?original:nullptr);
+   if(packedEnds){packedEnds->push_back(out.size());}
+  }
+  return out;}
+private:
+ void appendPackedDraw(std::string& out,const std::string& part,const std::vector<LogicSpec::Field>& fields,
+                       const migoto::IssuedDraw& d,const Bindings* original)const{
    const bool instanced=d.kind=="drawindexedinstanced";
    const bool indexed=instanced||d.kind=="drawindexed";
    out+="kind="+std::string(indexed?"drawindexed":d.kind)+";";
    if(indexed&&d.automatic)out+="count=auto;start=0;base=0;";
    else if(indexed&&d.args.size()==(instanced?5u:3u))out+="count="+number(d.args[0])+";start="+number(d.args[instanced?2:1])+";base="+number(d.args[instanced?3:2])+";";
    else{out+="args=";for(size_t i=0;i<d.args.size();i++)out+=(i?",":"")+number(d.args[i]);out+=d.automatic?";auto":"";out+=";";}
-   for(auto& f:it->second){const std::map<std::string,migoto::Ref>* b=&d.bindings;
+   for(auto& f:fields){const std::map<std::string,migoto::Ref>* b=&d.bindings;
     if(f.pass!=part){auto other=current.find(f.pass);b=nullptr;if(other!=current.end())b=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;}
     migoto::Ref ref;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=x->second;}
-    if(live&&ref.kind==migoto::Ref::Game){
+    if(original&&ref.kind==migoto::Ref::Game){
      const auto initial=liveBindings.find(f.pass);
      const auto* bindings=f.pass==part?original:initial==liveBindings.end()?nullptr:&initial->second;
      if(bindings){
@@ -311,9 +347,8 @@ public:
     }
     out+=f.name+"="+identity(ref)+";";}
    out+="|";
-   if(packedEnds){packedEnds->push_back(out.size());}
-  }
-  return out;}
+ }
+public:
  // An outside choice (the App's outfit selection, until keys reach the core): the variable as the main INI names it.
  // False when the logic has no such variable. The next tick's draws see it.
  bool set(const std::string& name,int value){std::string low=name;for(auto& c:low)if(c>='A'&&c<='Z')c=char(c-'A'+'a');migoto::Var* v=engine.privateGlobal(low,spec.mainNs);if(!v)return false;

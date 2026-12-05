@@ -804,6 +804,7 @@ struct SkinLogicPass {
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
  std::optional<uint32_t> alias{};
  std::string gpu{};
+ std::map<std::string,std::optional<size_t>,std::less<>> transparencyRows{};
 };
 bool orderLogicRows(const std::string& signature,const std::vector<SharedSkinDraw>& draws,std::vector<size_t>& rows){
  if(rows.size()<2)return true;
@@ -840,7 +841,7 @@ bool orderLogicRows(const std::string& signature,const std::vector<SharedSkinDra
  }
  return true;
 }
-void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::vector<SharedSkinDraw>& draws){
+void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::vector<SharedSkinDraw>& draws,bool transparency=false){
  if(!route.pass)return;
  for(size_t i=0;i<logic.choices.size();i++){
   const auto& choice=logic.choices[i];const auto at=choice.find(route.pass->name);
@@ -861,6 +862,38 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
    return x.range.start==y.range.start&&x.range.count==y.range.count&&x.images==y.images;
   });
   if(!same){entry->second.reset();}
+ }
+ if(!transparency)return;
+ constexpr std::string_view nextDraw="|kind=drawindexed;count=";
+ for(const auto& [signature,rows]:route.rows){
+  if(!rows||rows->empty())continue;
+  if(rows->size()>1){
+   // Legacy manifests identify individual ranges by count. An automatic range or
+   // repeated count is insufficient evidence for reusing it in a separate draw.
+   if(signature.find("kind=drawindexed;count=auto;")!=signature.npos)continue;
+   std::set<uint32_t> counts;
+   for(auto row:*rows){counts.insert(draws[row].range.count);}
+   if(counts.size()!=rows->size())continue;
+  }
+  const std::string_view text=signature;
+  std::vector<std::string_view> keys;
+  size_t start=migoto::startsWith(signature,"original|")?9:0;
+  if(text.substr(start,5)!="kind="||text.back()!='|')continue;
+  for(size_t next=text.find(nextDraw,start);next!=text.npos;next=text.find(nextDraw,start)){
+   keys.push_back(text.substr(start,next+1-start));start=next+1;
+  }
+  keys.push_back(text.substr(start));
+  if(keys.size()!=rows->size())continue;
+  for(size_t i=0;i<keys.size();++i){
+   const auto row=(*rows)[i];
+   auto [found,inserted]=route.transparencyRows.try_emplace(std::string(keys[i]),row);
+   if(!inserted&&found->second){
+    const auto& a=draws[*found->second];const auto& b=draws[row];
+    if(a.range.count!=b.range.count||a.range.start!=b.range.start||a.images!=b.images||a.flippedUv!=b.flippedUv){
+     found->second.reset();
+    }
+   }
+  }
  }
 }
 // Several shader passes may issue the same packed geometry with different render states.
@@ -6806,11 +6839,8 @@ std::optional<ms::vkcap::RenderDraw> replayAutomaticIndices(const migoto::Issued
  return ms::vkcap::RenderDraw{true,uint32_t(asset->second->bytes.size()/stride),
   instanced?caller.instances:1,0,instanced?caller.firstInstance:0,0};
 }
-std::optional<ms::vkcap::RenderDraw> replayTexFxLayer(const migoto::IssuedDraw& call,const ms::vkcap::RenderDraw& caller,
-                                                     const TextureProgram::Original& program,VkCommandBuffer command,
-                                                     const TintCmd& bind,bool ownGeometry){
- if(!call.automatic)return replayDraw(call,caller,ownGeometry);
- if(call.bindings.count("ib"))return replayAutomaticIndices(call,caller,program);
+std::optional<ms::vkcap::RenderDraw> replayNativeTexFxAuto(const migoto::IssuedDraw& call,const ms::vkcap::RenderDraw& caller,
+                                                          VkCommandBuffer command,const TintCmd& bind){
  if(call.kind!="drawindexedinstanced"&&call.kind!="drawindexed")return {};
  const auto index=T().boundDrawIndex(gpuHandle(command));
  if(!index||index->handle!=gpuHandle(bind.index)||index->offset!=bind.indexOffset)return {};
@@ -6822,6 +6852,13 @@ std::optional<ms::vkcap::RenderDraw> replayTexFxLayer(const migoto::IssuedDraw& 
                                   0,instanced?caller.firstInstance:0,0};
  // No CPU shadow is required when the caller already proves all the referenced indices and vertices.
  return withinCallerGeometry(range,caller)?std::optional(range):std::nullopt;
+}
+std::optional<ms::vkcap::RenderDraw> replayTexFxLayer(const migoto::IssuedDraw& call,const ms::vkcap::RenderDraw& caller,
+                                                     const TextureProgram::Original& program,VkCommandBuffer command,
+                                                     const TintCmd& bind,bool ownGeometry){
+ if(!call.automatic)return replayDraw(call,caller,ownGeometry);
+ if(call.bindings.count("ib"))return replayAutomaticIndices(call,caller,program);
+ return replayNativeTexFxAuto(call,caller,command,bind);
 }
 using TextureTargets=std::map<std::string,std::pair<unsigned,unsigned>>;
 struct DescriptorSource {unsigned set,binding;uint64_t range;};
@@ -9021,6 +9058,7 @@ struct TintDraw {
   std::optional<AttachmentTransferScope> parameterScope{};
   std::unique_ptr<TextureExecution::Dispatch> dispatch{};
   std::vector<TextureDraw::VertexBinding> vertices{};
+  std::optional<ms::vkcap::RenderDraw> layerCall{};
  };
  VkPipelineLayout layout{};VkDescriptorSet original{},replacement{};
  VkPipeline originalPipeline{};
@@ -9036,6 +9074,42 @@ struct TintDraw {
  std::optional<size_t> originalAfter;
  RegexDraw callerShader;
 };
+std::optional<ms::vkcap::RenderDraw> packedTexFxRange(const migoto::IssuedDraw& issued,
+                                                    ms::Submesh row,const ms::vkcap::RenderDraw& caller){
+ const bool instanced=issued.kind=="drawindexedinstanced";
+ if(!instanced&&issued.kind!="drawindexed")return {};
+ const auto args=migoto::texFxIndexedRange(issued,{});
+ if(!issued.automatic&&(!args||row.count!=args->count))return {};
+ const uint32_t instances=issued.automatic?(instanced?caller.instances:1):args->instances;
+ const uint32_t first=issued.automatic?(instanced?caller.firstInstance:0):args->firstInstance;
+ if(!row.count||!instances||first<caller.firstInstance||
+    uint64_t(first)+instances>uint64_t(caller.firstInstance)+caller.instances)return {};
+ return ms::vkcap::RenderDraw{true,row.count,instances,row.start,first,0};
+}
+struct SkinLayerPass {size_t index,request;bool afterCaller;TintDraw::Pass pass;};
+void insertSkinLayers(TintDraw& plan,std::vector<SkinLayerPass>& layers){
+ if(layers.empty())return;
+ std::vector<TintDraw::Pass> ordered;ordered.reserve(plan.draws.size()+layers.size());
+ const size_t preDraws=plan.preDraws;
+ size_t next=0;
+ for(size_t i=0;i<=plan.draws.size();++i){
+  while(next<layers.size()&&layers[next].index==i&&!layers[next].afterCaller){
+   ordered.push_back(std::move(layers[next++].pass));
+  }
+  if(i==preDraws){
+   if(plan.originalAfter){plan.originalAfter=ordered.size();}
+   plan.preDraws=ordered.size();
+  }
+  while(next<layers.size()&&layers[next].index==i){ordered.push_back(std::move(layers[next++].pass));}
+  if(i<plan.draws.size()){ordered.push_back(std::move(plan.draws[i]));}
+ }
+ plan.draws=std::move(ordered);
+}
+void recordSkinLayer(VkCommandBuffer command,const TintDraw::Pass& pass,VkPipeline original){
+ const auto& layer=*pass.shader.transparency;
+ *layer.requestRecorded=recordTransparencyGeometry(command,*pass.layerCall,layer);
+ tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,original);
+}
 using RelatedSkinDraw=std::pair<uint64_t,ms::LogicDriver::RelatedDraw>;
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
                                        VkCommandBuffer command,const TintCmd& bind,const SkinSource* source,unsigned vertexBindings,
@@ -9132,7 +9206,6 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw,&undo);
- report(result.texFxNotes);
  for(const auto& name:result.shaderCalls){
   const auto shader=profile.modelShader(name);
   if(!shader||!shader->reason.empty()){
@@ -9316,6 +9389,9 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    SkinLogic* pendingLogic=nullptr;
    std::optional<RelatedSkinDraw> pendingRelated;
    VertexSources vertices;
+   std::vector<SkinLayerPass> layers;
+   std::vector<std::shared_ptr<const TransparencyDraw>> texFxPlans;
+   std::vector<size_t> texFxPairedDraws;
    auto commitLogic=[&]{
     if(!pendingLogic)return;
     undo->commit();
@@ -9326,20 +9402,48 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
     pendingLogic->save(profile.logic->mainNs);
    };
-   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,uint32_t drawCount,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
-                      const std::shared_ptr<const customShader::RenderTarget>& target={}){
-    return planTexFxDraw(i->second.first,d,state,inputs,T().skinMods[shared.profile],
-     [&](unsigned slot,const std::string& ref)->std::optional<unsigned>{
+   const auto effectImage=[&](bool flipped){
+    return [&,flipped](unsigned slot,const std::string& ref)->std::optional<unsigned>{
       const auto at=profile.effectImages.find((slot==0?"69:":"70:")+ref+(flipped?":flip":""));
       return at==profile.effectImages.end()?std::nullopt:std::optional<unsigned>(at->second);
-     },flipped,states,target,plan.attachments.empty()&&selection.dispatches.empty(),drawCount);
+    };
+   };
+   auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,uint32_t drawCount,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
+                      const std::shared_ptr<const customShader::RenderTarget>& target={}){
+    const auto index=inputs.transparencyRequest;
+    const auto* request=index&&!texFxPlans.empty()?texFxPlans.at(*index).get():nullptr;
+    auto shader=planTexFxDraw(i->second.first,d,state,inputs,T().skinMods[shared.profile],effectImage(flipped),flipped,
+                             states,target,plan.attachments.empty()&&selection.dispatches.empty(),drawCount,request);
+    if(request&&shader.transparency){++texFxPairedDraws.at(*index);}
+    return shader;
    };
    const uint32_t callerCount=callerGeometry?callerGeometry->count:shared.count;
+   std::vector<std::optional<size_t>> layerRows;
+   bool packedLayers=false;
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
                             undo.emplace(),pendingLogic,pendingRelated,plan.attachments,vertices,callerGeometry);
     plan.preDraws=selection.pre;
-    if(selection.signature=="original"&&!selection.total){
+    if(selection.signature.empty())return;
+    if(!selection.texFxRequests.empty()&&plan.attachments.empty()&&selection.dispatches.empty()&&callerGeometry&&
+       !texFxOutline(d,state.pipeline)){
+     const auto& route=profile.logicPasses[shared.slot];
+     layerRows.resize(selection.texFxRequests.size());
+     for(size_t r=0;r<selection.texFxRequests.size();++r){
+      const auto& request=selection.texFxRequests[r];
+      if(request.packedSignature.empty()||!wantsTexFxLayers(request.issued.shaderRegex))continue;
+      const auto row=route.transparencyRows.find(request.packedSignature);
+      if(row!=route.transparencyRows.end()&&row->second){layerRows[r]=row->second;packedLayers=true;}
+     }
+    }
+    if(!selection.texFxRequests.empty()&&(!plan.attachments.empty()||!selection.dispatches.empty())){
+     for(const auto& request:selection.texFxRequests){
+      if(!request.pairedDraws){
+       reportSkinIni(pendingLogic,shared.profile,request.issued.where+"：独立 TexFx 透明绘制无法与同一规则中的附件操作或 dispatch 一起执行");
+      }
+     }
+    }
+    if(selection.signature=="original"&&!selection.total&&layerRows.empty()){
      if(selection.callerEffect){
       plan.callerShader=shaderFor(selection.callerEffect,callerCount,false);
       if(!plan.callerShader.pipeline&&!plan.attachments.empty())return;
@@ -9348,7 +9452,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      commitLogic();return;
     }
     static const std::vector<size_t> noPackedRows;
-    if(!selection.packed&&selection.total){liveRows=&noPackedRows;}
+    if(!selection.packed){liveRows=&noPackedRows;}
     else{
      const auto& route=profile.logicPasses[shared.slot];
      const auto selected=route.rows.find(selection.signature);
@@ -9373,12 +9477,12 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       return;
      }
     }
-    if(!selection.total){
-     if(!selection.original&&poseReady){plan.skip=true;publish();commitLogic();}
+    if(!selection.total&&layerRows.empty()){
+     if(!selection.original&&poseReady&&selection.texFxRequests.empty()){plan.skip=true;publish();commitLogic();}
      return;
     }
    }
-   const bool needsPacked=!live||selection.packed;
+   const bool needsPacked=!live||selection.packed||packedLayers;
    if(needsPacked&&!packedBindingsAvailable()){miss(SkinMiss::VertexBindings);return;}
    if(needsPacked&&!ensureSkinInputs(i->second.first,d,shared.profile)){miss(SkinMiss::Resources);return;}
    const auto at=d.textureSlots.find(state.pipeline);
@@ -9426,6 +9530,59 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(profile.generic()){
     const auto* assignment=live?nullptr:&skinAssignment(buffers,profile,shared.profile);
     const auto& rows=profile.iniDraws[shared.slot];
+    bool waitingImages=false,usesTextures=false;
+    const auto rowMaterial=[&](const SharedSkinDraw& row,VkDescriptorSet& set){
+     TintViews overrides{};unsigned textures=0;
+     bool waiting=false;
+     for(size_t role=0;role<bindings.size();role++){
+      const auto binding=bindings[role],im=row.images[role];
+      if(im==~0u||binding==~0u)continue;
+      if(!materials||binding>=tintBindings||!(imageMask(*materials)&(1u<<binding))||overrides[binding]){
+       miss(SkinMiss::Material);if(live)return false;
+       continue;
+      }
+      const auto replacement=skinImage(u,im);
+      if(!replacement){waiting=true;continue;}
+      overrides[binding]=replacement;textures|=1u<<role;
+     }
+     if(waiting){waitingImages=true;return false;}
+     if(textures){
+      usesTextures=true;set=material(overrides);
+      if(set){plan.textures|=textures;}else{miss(SkinMiss::Material);if(live)return false;}
+     }
+     if(!set&&overlay){plan.overlayUsed=true;}
+     return true;
+    };
+    if(!layerRows.empty()){
+     const ms::vkcap::RenderDraw caller{true,callerGeometry->count,callerGeometry->instances,callerGeometry->first,
+                                       callerGeometry->firstInstance,callerGeometry->baseVertex};
+     texFxPlans.resize(layerRows.size());texFxPairedDraws.resize(layerRows.size());
+     for(size_t r=0;r<layerRows.size();++r){
+      const auto& request=selection.texFxRequests[r];const auto& issued=request.issued;
+      if(!wantsTexFxLayers(issued.shaderRegex))continue;
+      const auto* row=layerRows[r]?&rows[*layerRows[r]]:nullptr;
+      std::optional<ms::vkcap::RenderDraw> call;
+      if(row){call=packedTexFxRange(issued,row->range,caller);}
+      else if(request.nativeGeometry){
+       call=issued.automatic?replayNativeTexFxAuto(issued,caller,c,state):replayDraw(issued,caller,false);
+      }
+      if(!call||!call->indexed||!call->count||!call->instances){
+       if(!request.pairedDraws){reportSkinIni(pendingLogic,shared.profile,issued.where+"：独立 TexFx 透明绘制缺少已转换的几何或材质范围");}
+       continue;
+      }
+      VkDescriptorSet set{};
+      if(row&&!rowMaterial(*row,set)){waitingImages=false;continue;}
+      const bool flipped=row&&row->flippedUv;
+      auto layer=planTexFxLayers(i->second.first,d,state,issued.shaderRegex,T().skinMods[shared.profile],effectImage(flipped),flipped);
+      if(!layer)continue;
+      layer->requestRecorded=std::make_shared<bool>(false);
+      TintDraw::Pass pass{};
+      pass.instances.callerGeometry=!row;
+      pass.material=set?set:originalMaterial;pass.layerCall=call;pass.shader.transparency=layer;
+      texFxPlans[r]=std::move(layer);
+      layers.push_back({request.beforeDraw,r,request.afterCaller,std::move(pass)});
+     }
+    }
     if(live){
      if(selection.original){
       plan.originalAfter=selection.pre;
@@ -9435,7 +9592,6 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       }
      }
     }else if(!ms::drawn(profile.replaceWhen,*assignment))return;
-    bool waitingImages=false,usesTextures=false;
     const SharedSkinDraw callerGeometry{};
     const auto image=[&](const std::string& name)->std::optional<unsigned>{
      const auto it=profile.shaderImages.find(name);
@@ -9462,28 +9618,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      auto instance=liveRows?selection.instances[drawIndex]:ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
      const auto& row=instance.packedGeometry()?rows[liveRows?(*liveRows)[packedIndex++]:drawIndex]:callerGeometry;
      if(!liveRows&&(!row.range.count||!ms::drawn(row.when,*assignment)))continue;
-     VkDescriptorSet set{};TintViews overrides{};unsigned textures=0;
-     bool waitingRow=false;
-     for(size_t role=0;role<bindings.size();role++){
-      const auto b=bindings[role],im=row.images[role];
-      if(im==~0u)continue;
-      if(b==~0u)continue; // This pass may use only some (or none) of the model's material textures.
-      if(!materials||b>=tintBindings||!(imageMask(*materials)&(1u<<b))){
-       miss(SkinMiss::Material);
-       if(live)return;
-       continue;
-      }
-      const auto replacement=skinImage(u,im);
-      if(!replacement){waitingRow=true;continue;}
-      if(overrides[b]){miss(SkinMiss::Material);if(live)return;continue;}
-      overrides[b]=replacement;textures|=1u<<role;
-     }
-     if(waitingRow){waitingImages=true;continue;}
-     if(textures){
-      usesTextures=true;set=material(overrides);
-      if(set){plan.textures|=textures;}else{miss(SkinMiss::Material);if(live)return;}
-     }
-     if(!set&&overlay){plan.overlayUsed=true;}
+     VkDescriptorSet set{};
+     if(!rowMaterial(row,set)){if(waitingImages)continue;return;}
      RegexDraw shader;
      ShaderViewports viewports;
      TextureDraw resources;
@@ -9568,7 +9704,15 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
     if(waitingImages){miss(SkinMiss::Resources);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
-    if(plan.draws.empty())return;
+    layers.erase(std::remove_if(layers.begin(),layers.end(),[&](const auto& layer){
+     return selection.texFxRequests[layer.request].pairedDraws!=texFxPairedDraws[layer.request];
+    }),layers.end());
+    insertSkinLayers(plan,layers);
+    if(plan.draws.empty()){
+     if(!selection.original&&poseReady&&selection.texFxRequests.empty()){plan.skip=true;publish();commitLogic();}
+     else if(plan.callerShader.pipeline){plan.bindings=0;publish();commitLogic();}
+     return;
+    }
     plan.replacement=plan.draws.front().material;finish();commitLogic();return;
    }
    plan.slot=profile.mesh->slots[shared.slot];if(!plan.slot.count){plan.skip=true;result=std::move(plan);return;}
@@ -9721,6 +9865,11 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       const auto& pass=plan.draws[i];
       if(pass.dispatch){
        recordComputeDispatch(command,*pass.dispatch,plan.restoreCompute.value());
+       continue;
+      }
+      if(pass.layerCall){
+       bindGeometry(pass.instances.packedGeometry());bindMaterial(pass.material);
+       recordSkinLayer(command,pass,plan.originalPipeline);
        continue;
       }
       if(pass.instances.procedural&&!pass.instances.procedural->count)continue;
@@ -11194,7 +11343,9 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    skin.iniDraws[size_t(slot)].push_back({draw.sub,draw.when,slotsForDraw,skin.rigid||material.mainRef.present()});
   }
   if(skin.logic){
-   for(size_t slot=0;slot<skin.logicPasses.size();slot++){indexLogicRows(skin.logicPasses[slot],*skin.logic,skin.iniDraws[slot]);}
+   for(size_t slot=0;slot<skin.logicPasses.size();slot++){
+    indexLogicRows(skin.logicPasses[slot],*skin.logic,skin.iniDraws[slot],bool(skin.effectLibraries));
+   }
   }
   skins.push_back(std::move(skin));
  }
