@@ -4791,7 +4791,7 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
 }
 const customShader::ShaderPtr& regexShader(unsigned effect){
  static const auto definitions=[]{
-  std::array<customShader::ShaderPtr,customShader::regex::FrontScalarLayer> out{};
+  std::array<customShader::ShaderPtr,customShader::regex::OutlineLayerDiscard> out{};
   for(unsigned i=0;i<out.size();i++){
    auto shader=std::make_shared<customShader::Shader>();
    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
@@ -4847,7 +4847,12 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  else if(scalar){outline=hasOutline?(flippedUv?OutlineScalarFlipped:OutlineScalar):OutlineScalarCutout;}
  const bool front=input.params[4]==-20.f;
  const unsigned layerShader=hasMask?(front?FrontLayer:BackLayer):(front?FrontScalarLayer:BackScalarLayer);
- for(const unsigned effect:{layer?0u:outline,layer?layerShader:hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
+ const bool layerOutline=layer&&texFxOutline(dev,bind.pipeline);
+ if(layerOutline&&!input.suppressLayerOutline()){
+  note(OutlineLayerDiscard,"当前参数不允许在透明层裁掉描边");return {};
+ }
+ for(const unsigned effect:{layer?0u:outline,layer?(layerOutline?unsigned(OutlineLayerDiscard):layerShader):
+                                        hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
   if(!effect)continue;
   const bool isOutline=outlineEffect(effect);
   if(!layer&&(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&input.params[3]!=1))continue;
@@ -4859,6 +4864,11 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader,target);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
+  if(effect==OutlineLayerDiscard){
+   bind.pinPipeline(pipeline);
+   note(effect,"透明层描边裁切管线就绪");
+   return {pipeline};
+  }
   const auto channels=variant.regexChannels&activeChannels;
   if(!isOutline&&!channels){note(effect,"当前着色器缺少请求效果的数据流");continue;}
   if(bind.graphicsSetsUsed>variant.set){note(effect,"独立描述符槽与原版绑定冲突");continue;}
@@ -7081,7 +7091,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      },false,states,target);
     if(result.pipeline){
      plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
-     plan.bindings.push_back(result.descriptor);
+     if(result.descriptor.replacement){plan.bindings.push_back(result.descriptor);}
     }
     return bool(result.pipeline);
    };

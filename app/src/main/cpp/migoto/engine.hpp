@@ -156,6 +156,9 @@ struct ShaderRegexInputs {
          (params[5]!=0||params[6]!=0||params[7]!=0);
  }
  bool transparentLayer()const{return params[4]<-1.f;}
+ bool suppressLayerOutline()const{
+  return (params[4]==-10.f||params[4]==-20.f)&&std::fmod(std::trunc(std::fabs(params[0])),2.f)==0.f;
+ }
  explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
 };
 struct DrawArguments {

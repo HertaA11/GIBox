@@ -874,6 +874,9 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
   }
   if(standalone){require(vertex&&fragment&&!regexEffect,"Present 需要完整的自定义 VS 和 PS");}
+  if(regexEffect==regex::OutlineLayerDiscard){
+   for(auto& entry:blends){entry=defaultBlend;entry.colorWriteMask=0;}
+  }
   if(target&&!independentBlend){
    for(auto& entry:blends){
     if(entry.blendEnable)continue;
@@ -932,7 +935,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
            "ShaderRegex 附件或片元阶段不兼容");
-   if(layer){
+   if(layer&&regexEffect!=regex::OutlineLayerDiscard){
     const auto& coverage=blends.back();
     require(!blend.logicOpEnable&&!coverage.blendEnable&&coverage.colorWriteMask==15&&!samples.alphaToCoverageEnable&&
             depth.depthTestEnable&&depth.depthWriteEnable&&

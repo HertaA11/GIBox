@@ -112,6 +112,7 @@ OpFunctionEnd
  patch(fragment,ScalarCutout,cutoutChannel);
  patch(fragment,BackLayer,cutoutChannel,3);
  patch(fragment,FrontScalarLayer,cutoutChannel,3);
+ patch(fragment,OutlineLayerDiscard,0,3); // A material draw must never become an outline discard.
  patch(fragment,BackLayer,0,0); // Existing shader output.
  patch(fragment,FrontLayer,0); // No detached coverage location.
  auto early=fragment;
@@ -135,6 +136,37 @@ OpReturn
  std::cout<<"Vulkan TexFx material cutout: PASS (independent of emission, unsafe exits rejected)\n";
 }
 #endif
+static void texFxOutlineLayerTrial(){
+ using namespace customShader::regex;
+ TintDevice device;
+ TintCmd command;
+ command.pipeline=fake<VkPipeline>(980);
+ auto source=std::make_shared<customShader::Graphics>();
+ source->texFxOutline=true;
+ source->attachments.color={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SRGB,VK_FORMAT_R8G8B8A8_SRGB};
+ source->attachments.depth=VK_FORMAT_D24_UNORM_S8_UINT;
+ source->samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ device.shaders.originals.emplace(command.pipeline,source);
+ auto target=std::make_shared<customShader::RenderTarget>();
+ target->layout={source->attachments,VK_SAMPLE_COUNT_1_BIT,true};
+ target->layout.formats.color.push_back(VK_FORMAT_R8G8B8A8_UNORM);
+ migoto::ShaderRegexInputs input;
+ auto plan=[&](float pass,const std::shared_ptr<const customShader::RenderTarget>& output){
+  input.params[4]=pass;
+  return planShaderRegex({},device,command,input,"outline layer test",[](unsigned,const std::string&)->std::optional<unsigned>{
+   assert(false);return {};
+  },false,{},output);
+ };
+ assert(!plan(-10,{}).pipeline&&!plan(-11,target).pipeline&&device.shaders.pending.empty());
+ assert(!plan(-10,target).pipeline&&device.shaders.pending.size()==1);
+ const auto& request=device.shaders.pending.front();
+ assert(request.shaders.size()==1&&request.shaders.front()->regexEffect==OutlineLayerDiscard);
+ auto& cached=device.shaders.cached.at(request.key);
+ cached.done=true;cached.variant.handle=fake<VkPipeline>(981);
+ const auto front=plan(-20,target);
+ assert(front.pipeline==cached.variant.handle&&!front.descriptor.replacement&&command.gpuPipelines.count(front.pipeline));
+ assert(device.shaders.pending.size()==1&&device.shaders.parameters.empty()&&command.gpuSets.empty());
+}
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
@@ -731,6 +763,21 @@ run = CommandList\TexFx\FO.D
 drawindexed = 3, 3, 0
 run = CommandList\TexFx\FO.Disable
 drawindexed = 3, 6, 0
+[TextureOverrideLayers]
+hash = 11223349
+handling = skip
+ib = ResourceIB
+x70 = -10
+drawindexed = 3, 0, 0
+run = CommandList\TexFx\FO.Enable
+x70 = -20
+drawindexed = 3, 3, 0
+x70 = -11
+drawindexed = 3, 6, 0
+x69 = x69 + 1
+x70 = -10
+drawindexed = 3, 9, 0
+x70 = 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -788,6 +835,13 @@ drawindexed = 3, 0, 0
   assert(!c.effects.front().hsvEnabled());
   const auto d=draw(0x11223347,outline);
   assert(d.effects[0].params[0]==42&&d.effects[1].params[0]==34&&d.effects[2].params[0]==34);
+  const auto layers=draw(0x11223349,outline);
+  assert(layers.effects.size()==4);
+  for(size_t i=0;i<4;i++){
+   const auto& effect=layers.effects[i];
+   assert(bool(effect)==(i<3)&&effect.transparentLayer()==(i<3)&&effect.suppressLayerOutline()==(i<2));
+   assert(effect.textures[0].kind==migoto::Ref::None&&effect.textures[1].kind==migoto::Ref::None);
+  }
  }
  const auto rejected=observed(0x11223348,true);
  {
@@ -2606,6 +2660,7 @@ int main(){
 #ifdef GIBOX_VK_SPIRV_VALIDATION
  materialCutoutTrial();
 #endif
+ texFxOutlineLayerTrial();
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();

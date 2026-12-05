@@ -17,11 +17,11 @@ namespace ms::vkshader::regex {
 
 enum Effect : unsigned { Bloom=1, ScalarCutout, Outline, OutlineFlipped, OutlineMask, OutlineMaskFlipped,
                          OutlineCutout, OutlineScalar, OutlineScalarFlipped, OutlineScalarCutout,
-                         BackLayer, FrontLayer, BackScalarLayer, FrontScalarLayer };
-inline bool outlineEffect(unsigned effect){return effect>=Outline&&effect<=OutlineScalarCutout;}
+                         BackLayer, FrontLayer, BackScalarLayer, FrontScalarLayer, OutlineLayerDiscard };
+inline bool outlineEffect(unsigned effect){return (effect>=Outline&&effect<=OutlineScalarCutout)||effect==OutlineLayerDiscard;}
 inline bool outlineFlipped(unsigned effect){return effect==OutlineFlipped||effect==OutlineMaskFlipped||effect==OutlineScalarFlipped;}
-inline bool layerEffect(unsigned effect){return effect>=BackLayer&&effect<=FrontScalarLayer;}
-inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout||layerEffect(effect);}
+inline bool layerEffect(unsigned effect){return effect>=BackLayer&&effect<=OutlineLayerDiscard;}
+inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout||(layerEffect(effect)&&!outlineEffect(effect));}
 inline constexpr unsigned maskBinding=69,outlineBinding=70,paramsBinding=120;
 inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3,cutoutChannel=1u<<4;
 
@@ -70,7 +70,8 @@ struct Patch {
     ++entries;
     if(x[1]==SpvExecutionModelFragment&&x.name(3)==entry)main=x[2];
    }
-   if(x.is(SpvOpExecutionMode,3)&&x[2]==SpvExecutionModeEarlyFragmentTests){earlyTests=true;}
+   if(x.is(SpvOpExecutionMode,3)&&(x[2]==SpvExecutionModeEarlyFragmentTests||
+                                 x[2]==SpvExecutionModeEarlyAndLateFragmentTestsAMD)){earlyTests=true;}
    if(x.is(SpvOpTypeVoid,2)){voidType=x[1];}
    if(x.is(SpvOpTypeFloat,3)&&x[2]==32)floatType=x[1];
    if(x.is(SpvOpTypeBool,2))boolType=x[1];
@@ -718,9 +719,27 @@ struct Patch {
   return found;
  }
 
+ void discardOutlineFragments(){
+  // Call a terminating helper before executing the original fragment body. This keeps
+  // the entry block's label, predecessors and shader interfaces intact.
+  size_t at=function+1; // The fragment entry has no parameters.
+  while(at+1<instructions.size()){
+   const auto op=instructions[at+1][0]&0xffff;
+   if(op!=SpvOpVariable&&op!=SpvOpLine&&op!=SpvOpNoLine)break;
+   ++at;
+  }
+  const auto procedure=id(),entry=id(),call=id();
+  emit(after[at],SpvOpFunctionCall,{voidType,call,procedure});
+  emit(functions,SpvOpFunction,{voidType,procedure,SpvFunctionControlMaskNone,instructions[function][4]});
+  emit(functions,SpvOpLabel,{entry});
+  emit(functions,SpvOpKill,{});
+  emit(functions,SpvOpFunctionEnd,{});
+ }
+
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false,
                              unsigned coverageLocation=UINT32_MAX){
   const bool layer=layerEffect(effect);
+  const bool discardOutline=effect==OutlineLayerDiscard;
   if(layer&&(coverageLocation>=8||hdr))return {};
   const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
   const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
@@ -730,15 +749,16 @@ struct Patch {
                  instructions[sample+1][2]==instructions[sample][2]&&
                  valueType(instructions[sample+1][1],SpvStorageClassPrivate)==vec4;
   const auto outline=outlineEffect(effect)?outlineSite():OutlineSite{};
+  if(discardOutline&&(!outline.at||earlyTests||!voidType))return {};
   const bool material=!deferred.empty()||emission.selected;
   const bool outlineMask=outline.at&&(effect==OutlineMask||effect==OutlineMaskFlipped||effect==OutlineCutout);
   const bool coverage=(materialEffect(effect)&&(material||materialCutoutSample()))||outlineMask||
-                      (outline.at&&effect>=OutlineScalar);
+                      (outline.at&&effect>=OutlineScalar&&!discardOutline);
   const auto sites=coverage?cutoutSites():std::vector<size_t>{};
   const bool cutout=!sites.empty();
-  if(layer&&!cutout)return {};
+  if(layer&&!discardOutline&&!cutout)return {};
   uint32_t layerOutput=0;
-  if(layer){
+  if(layer&&!discardOutline){
    for(const auto& [variable,info]:variables){
     if(info[3]==SpvStorageClassOutput&&decorated(variable,SpvDecorationLocation)==coverageLocation)return {};
    }
@@ -747,10 +767,11 @@ struct Patch {
    emit(annotations,SpvOpDecorate,{layerOutput,SpvDecorationLocation,coverageLocation});
    emit(declarations,SpvOpVariable,{pointer,layerOutput,SpvStorageClassOutput});
   }
-  const bool palette=outline.at&&effect!=OutlineCutout&&effect!=OutlineScalarCutout;
+  const bool palette=outline.at&&effect!=OutlineCutout&&effect!=OutlineScalarCutout&&!discardOutline;
   const bool lighting=material&&materialMask;
   const bool mask=lighting||(cutout&&(materialMask||outlineMask));
-  if(!lighting&&!palette&&!cutout)return {};
+  if(!lighting&&!palette&&!cutout&&!discardOutline)return {};
+  if(discardOutline){discardOutlineFragments();}
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
   auto& sampling=after[sample];
   auto sampleTexture=[&](unsigned binding,uint32_t constOffset=0){
