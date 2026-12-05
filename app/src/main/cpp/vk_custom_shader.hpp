@@ -371,6 +371,7 @@ inline State parseState(const migoto::Section& section){
 struct Attachments {
  std::vector<VkFormat> color;
  VkFormat depth=VK_FORMAT_UNDEFINED,stencil=VK_FORMAT_UNDEFINED;
+ bool legacyWithoutRateAttachment=false;
 };
 struct RenderTargetLayout {
  Attachments formats;
@@ -696,7 +697,8 @@ inline ColorOutput attachmentColor(VkFormat format){
  return {};
 }
 inline void validateIndependentColor(const RenderTargetLayout& target,const Interface& fragment,
-                                     const std::vector<VkPipelineColorBlendAttachmentState>& blends,bool coverage){
+                                     const std::vector<VkPipelineColorBlendAttachmentState>& blends,bool coverage,
+                                     const Attachments* inherited=nullptr){
  std::array<unsigned,8> written{};
  for(const auto& [slot,type]:fragment.output){
   if(slot.first>=target.formats.color.size()||target.formats.color[slot.first]==VK_FORMAT_UNDEFINED)continue;
@@ -714,6 +716,9 @@ inline void validateIndependentColor(const RenderTargetLayout& target,const Inte
  };
  for(size_t i=0;i<target.formats.color.size();++i){
   if(target.formats.color[i]==VK_FORMAT_UNDEFINED)continue;
+  // A native fragment shader can leave an MRT location entirely undeclared, in which case
+  // Vulkan preserves that attachment. This is different from omitting components of a declared output.
+  if(!written[i]&&inherited&&i<inherited->color.size()&&inherited->color[i]==target.formats.color[i])continue;
   const auto shape=attachmentColor(target.formats.color[i]);
   require(shape.kind!=ColorOutput::Unknown,"离屏颜色附件的数值类型未验证");
   const auto& blend=blends.at(i);
@@ -767,7 +772,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
            state!=VK_DYNAMIC_STATE_LINE_WIDTH&&state!=VK_DYNAMIC_STATE_DEPTH_BIAS&&
            state!=VK_DYNAMIC_STATE_DEPTH_BOUNDS&&state!=VK_DYNAMIC_STATE_BLEND_CONSTANTS&&
            state!=VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK&&state!=VK_DYNAMIC_STATE_STENCIL_WRITE_MASK&&
-           state!=VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+           state!=VK_DYNAMIC_STATE_STENCIL_REFERENCE&&state!=VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
    });
   };
   if(target){
@@ -778,6 +783,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(formats.color.size()<=8&&formats.color.size()<=limit.maxColorAttachments&&
            formats.color.size()<=limit.maxFragmentOutputAttachments,"离屏颜色槽超过设备限制");
    const auto count=target->layout.samples;
+   if(dynamic({VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR})){
+    // Independent passes inherit the command's dynamic rate. Both passes must lack a rate attachment,
+    // and the inherited rate must still be valid at the original rasterization sample count.
+    require(!standalone&&game.attachments.legacyWithoutRateAttachment&&samples.rasterizationSamples==count,
+            "离屏管线无法继承原版片段着色率");
+   }
    require(count&&(!hasDepth||(limit.framebufferDepthSampleCounts&count))&&
            (!hasStencil||(limit.framebufferStencilSampleCounts&count)),"离屏深度或模板采样数不受支持");
    for(auto format:{formats.depth,formats.stencil}){
@@ -980,7 +991,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
    require(subset(ps.input,vs.output),"VS / PS 阶段接口不兼容");
-   if(target)validateIndependentColor(target->layout,ps,blends,samples.alphaToCoverageEnable);
+   if(target)validateIndependentColor(target->layout,ps,blends,samples.alphaToCoverageEnable,fragment?nullptr:&game.attachments);
   }
   struct LayoutOwner {
    VkDevice device;

@@ -3066,6 +3066,7 @@ template<class Info>void captureRenderPass(VkDevice device,const Info& info,VkRe
  std::vector<customShader::Attachments> subpasses(info.subpassCount);
  for(unsigned i=0;i<info.subpassCount;i++){
   const auto& sub=info.pSubpasses[i];auto& out=subpasses[i];
+  out.legacyWithoutRateAttachment=std::is_same_v<Info,VkRenderPassCreateInfo>&&!info.pNext;
   if(sub.pColorAttachments&&sub.colorAttachmentCount<=8)for(unsigned j=0;j<sub.colorAttachmentCount;j++){
    out.color.push_back(format(sub.pColorAttachments[j].attachment));
   }

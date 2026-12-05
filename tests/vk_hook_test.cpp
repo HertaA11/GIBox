@@ -571,6 +571,21 @@ static void attachmentTargetTrial(){
  try{customShader::validateIndependentColor(offscreenLayout,fragment,writes,false);}
  catch(const std::runtime_error&){rejectedOutput=true;}
  assert(rejectedOutput);
+ customShader::RenderTargetLayout lightingMrt;
+ lightingMrt.formats.color={VK_FORMAT_B10G11R11_UFLOAT_PACK32,VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+ const VkPipelineColorBlendAttachmentState nativeBlend{VK_TRUE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+  VK_BLEND_OP_ADD,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,VK_BLEND_OP_ADD,15};
+ const std::vector<VkPipelineColorBlendAttachmentState> nativeWrites(2,nativeBlend);
+ customShader::Interface pointLight;
+ pointLight.output[{0,0}]=VK_FORMAT_R32G32B32A32_SFLOAT;
+ customShader::validateIndependentColor(lightingMrt,pointLight,nativeWrites,false,&lightingMrt.formats);
+ auto passesColorValidation=[&](const customShader::Attachments* inherited){
+  try{customShader::validateIndependentColor(lightingMrt,pointLight,nativeWrites,false,inherited);return true;}
+  catch(const std::runtime_error&){return false;}
+ };
+ assert(!passesColorValidation(nullptr));
+ pointLight.output[{1,0}]=VK_FORMAT_R32G32B32_SFLOAT; // Declared MRT requires alpha for its blend factors.
+ assert(!passesColorValidation(&lightingMrt.formats));
  customShader::Graphics sourcePipeline;
  sourcePipeline.attachments.color={formats[0]};
  sourcePipeline.blends.resize(1);
@@ -643,6 +658,24 @@ static void attachmentTargetTrial(){
  sourcePipeline.depth.front.writeMask=255;
  sourcePipeline.depth.front.passOp=VK_STENCIL_OP_REPLACE;
  assert(!mergedDepth().handle);
+ sourcePipeline.depth.front.passOp=VK_STENCIL_OP_KEEP;
+ sourcePipeline.dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+ sourcePipeline.dynamic.dynamicStateCount=2;
+ assert(!mergedDepth().handle);
+ sourcePipeline.attachments.legacyWithoutRateAttachment=dev.shaders.attachments.at(pass).front().legacyWithoutRateAttachment;
+ assert(sourcePipeline.attachments.legacyWithoutRateAttachment);
+ builder.createPipeline=+[](VkDevice,VkPipelineCache,uint32_t,const VkGraphicsPipelineCreateInfo* info,
+                            const VkAllocationCallbacks*,VkPipeline* out){
+  const auto* dynamic=info->pDynamicState;
+  assert(dynamic&&dynamic->dynamicStateCount==2&&dynamic->pDynamicStates[0]==VK_DYNAMIC_STATE_STENCIL_REFERENCE&&
+         dynamic->pDynamicStates[1]==VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+  *out=fake<VkPipeline>(9676);
+  return VK_SUCCESS;
+ };
+ assert(mergedDepth().handle);
+ stencilTarget.layout.samples=VK_SAMPLE_COUNT_4_BIT;
+ auto differentRateSamples=mergedDepth();
+ assert(!differentRateSamples.handle&&differentRateSamples.reason.find("无法继承原版片段着色率")!=std::string::npos);
  const auto extraImage=fake<VkImage>(9668);
  const auto extraView=fake<VkImageView>(9669);
  auto extra=infos[0];extra.samples=VK_SAMPLE_COUNT_4_BIT;extra.mipLevels=1;
