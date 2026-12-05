@@ -125,6 +125,12 @@ inline float storedFloat(const std::vector<uint8_t>& bytes,uint64_t offset){
  return value;
 }
 
+struct DrawArguments {
+ bool indexed=false;
+ uint32_t count=0,instances=1,first=0,firstInstance=0;
+ int32_t baseVertex=0;
+};
+
 // One draw as the adapter sees it: what the game bound, the draw arguments it knows, and the order in which the
 // host configuration (d3dx.ini ShaderOverride / ShaderRegex lists) runs checktextureoverride for it. That order is
 // configuration, not 3DMigoto code, so the adapter states it.
@@ -132,6 +138,7 @@ struct DrawInfo {
  std::map<std::string,Ref> bindings;
  std::vector<std::string> checks;
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
+ std::optional<DrawArguments> callerGeometry{};
  bool live=false;
  bool presentGraphics=false;
  bool shaderParams=false;
@@ -157,10 +164,12 @@ struct DrawInfo {
  bool attachmentClears=false;
 };
 struct ShaderRegexInputs {
+ struct IndexSpan {uint32_t offset=0,count=0;};
  std::array<Ref,2> textures{};
  // Two vec4 rows in the Vulkan uniform block, indexed as INI params 69 and 70.
  std::array<float,8> params{0,1,1,0,0,0,0,0};
  bool transparency=false,backFace=false;
+ std::optional<IndexSpan> transparencySpan{};
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -170,11 +179,6 @@ struct ShaderRegexInputs {
   return (params[4]==-10.f||params[4]==-20.f)&&std::fmod(std::trunc(std::fabs(params[0])),2.f)==0.f;
  }
  explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
-};
-struct DrawArguments {
- bool indexed=false;
- uint32_t count=0,instances=1,first=0,firstInstance=0;
- int32_t baseVertex=0;
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  std::vector<std::string> shaderStack{};
@@ -235,6 +239,11 @@ struct AttachmentBinding {
  std::string where;
 };
 struct DrawResult {
+ struct TransparencyRequest {
+  IssuedDraw draw;
+  size_t beforeDraw;
+  bool afterCaller,paired=false;
+ };
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
  size_t preDraws=0;
@@ -245,6 +254,8 @@ struct DrawResult {
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
  std::vector<std::string> shaderCalls;
  ShaderRegexInputs shaderRegex{};
+ std::vector<TransparencyRequest> texFxRequests{};
+ std::vector<std::string> texFxNotes{};
  std::vector<AttachmentClear> clears{};
  std::vector<ResourceCopy> copies{};
  std::vector<AttachmentBinding> outputs{};
@@ -276,7 +287,7 @@ struct RunState;
 enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
-struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};};
+struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
 // A section with command lists ([TextureOverride], [CommandList], [Present], [Constants], a key's run). Locals live
 // with the section, start at 0 and keep their value between runs (upstream static_vars).
 struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> locals;};
@@ -296,6 +307,7 @@ struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
+ bool captureTexFxDraw=false;
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
@@ -535,9 +547,12 @@ public:
    return;
   }
   if(l.commands.empty())return;
+  const bool capture=s.captureTexFxDraw;
+  s.captureTexFxDraw|=l.captureTexFxDraw;
   if(recursive)s.recursion++;
   for(size_t i=0;i<l.commands.size()&&!s.aborted;i++)l.commands[i]->run(s);
-  if(recursive)s.recursion--;}
+  if(recursive)s.recursion--;
+  s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
  void activate(KeySection& k,Preset& p,bool hold);
  void deactivate(Preset& p);
@@ -995,6 +1010,10 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
+  if(s.captureTexFxDraw){
+   if(s.result&&d.shaderRegex.transparency){s.result->texFxRequests.push_back({std::move(d),s.result->draws.size(),s.afterCaller});}
+   return;
+  }
   if(type=="dispatch"){
    for(const auto& [slot,ref]:d.bindings){
     if(startsWith(slot,"cs-u")&&ref.buffer){s.bufferWrites.erase({ref.buffer.handle,ref.buffer.generation});}
@@ -1440,6 +1459,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   };
   texFxDrawLists={projected("CommandList\\TexFx\\GIBoxMaterialDraw"),projected("CommandList\\TexFx\\GIBoxOutlineDraw")};
   texFxDrawCleanup=projected("CommandList\\TexFx\\GIBoxEndDraw");
+  if(auto* capture=projected("CommandList\\TexFx\\GIBoxCaptureTransparency")){capture->pre.captureTexFxDraw=true;}
   texFxOutlineOverride=global("$outline_mode_supercide","TexFx");
   texFxTransparency={global("$gibox_transparency","TexFx"),global("$back_render","TexFx"),
                      global("$back_render_supercide","TexFx")};
@@ -1609,6 +1629,59 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  return {};
 }
 
+// `auto` spans the bound index buffer. A paired draw has its own validated bounds,
+// so only the common range can be sent to the native transparency pass.
+inline std::optional<DrawArguments> texFxIndexedRange(const IssuedDraw& draw,const DrawInfo& caller){
+ if(draw.fromCaller){return caller.callerGeometry;}
+ if(!draw.automatic){return draw.explicitArguments();}
+ if(draw.kind!="drawindexed"&&draw.kind!="drawindexedinstanced")return {};
+ DrawArguments range{true,UINT32_MAX,1,0,0,0};
+ if(draw.kind=="drawindexedinstanced"){
+  if(!caller.callerGeometry)return {};
+  range.instances=caller.callerGeometry->instances;
+  range.firstInstance=caller.callerGeometry->firstInstance;
+ }
+ return range;
+}
+
+inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
+ if(result.texFxRequests.empty())return;
+ const auto pair=[&](const IssuedDraw& draw,ShaderRegexInputs& input,size_t index,bool post){
+  if(!input||input.transparency)return; // Component already owns this draw.
+  const auto actual=texFxIndexedRange(draw,caller);
+  if(!actual||!actual->indexed||!actual->count||!actual->instances)return;
+  for(auto it=result.texFxRequests.rbegin();it!=result.texFxRequests.rend();++it){
+   auto& request=*it;
+   const auto& layer=request.draw;
+   if(request.afterCaller!=post||request.beforeDraw>index||layer.shaderStack!=draw.shaderStack||
+      layer.bindings!=draw.bindings||layer.shaderRegex.textures!=input.textures||layer.shaderRegex.params!=input.params)continue;
+   const auto wanted=texFxIndexedRange(layer,caller);
+   if(!wanted||!wanted->indexed||wanted->baseVertex!=actual->baseVertex||wanted->instances!=actual->instances||
+      wanted->firstInstance!=actual->firstInstance)continue;
+   const auto first=std::max(wanted->first,actual->first);
+   const auto end=std::min(uint64_t(wanted->first)+wanted->count,uint64_t(actual->first)+actual->count);
+   if(end<=first)continue;
+   input.transparency=true;
+   input.backFace=layer.shaderRegex.backFace;
+   if(first!=actual->first||end!=uint64_t(actual->first)+actual->count){
+    input.transparencySpan=ShaderRegexInputs::IndexSpan{first-actual->first,uint32_t(end-first)};
+   }
+   request.paired=true;
+   return;
+  }
+ };
+ for(size_t i=0;i<result.draws.size();i++){
+  auto& draw=result.draws[i];pair(draw,draw.shaderRegex,i,i>=result.preDraws);
+ }
+ if(!result.skip){
+  IssuedDraw draw;draw.fromCaller=true;draw.bindings=result.bindings;
+  pair(draw,result.shaderRegex,result.preDraws,false);
+ }
+ for(const auto& request:result.texFxRequests){
+  if(!request.paired){result.texFxNotes.push_back(request.draw.where+"：TexFx T 的透明范围与后续绘制的几何、资源或参数未能配对，保留完整的不透明覆盖");}
+ }
+}
+
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
@@ -1626,12 +1699,12 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
  RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
- shaders(pre);
  if(regex){
   // These virtual TexFx slots start empty unless a public command or the MOD fills them.
   for(const auto* slot:{"ps-t69","ps-t70"}){r.bindings.try_emplace(slot,Ref{Ref::Null,0,{}});}
-  runList(regex->pre,pre);
  }
+ shaders(pre);
+ if(regex){runList(regex->pre,pre);}
  for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
  r.preDraws=r.draws.size();const bool skip=r.skip;
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
@@ -1650,6 +1723,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
   }
  }
  r.skip=skip;
+ pairTexFxTransparency(r,d);
  if(localUndo&&!r.unsupported){localUndo->commit();}
  return r;}
 

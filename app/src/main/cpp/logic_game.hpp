@@ -84,7 +84,8 @@ public:
  struct ShaderDraw {migoto::IssuedDraw issued;std::vector<std::string> deferredSlots;};
  struct LiveDraw {std::string signature;size_t pre=0,total=0,packed=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
-                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
+                  migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<std::string> texFxNotes{};
+                  std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
@@ -260,6 +261,7 @@ public:
    plan.outputs=std::move(result.outputs);
   }
   plan.callerEffect=std::move(result.shaderRegex);
+  plan.texFxNotes=std::move(result.texFxNotes);
   plan.signature=signature(part,&result,&d.bindings,
                            plan.packed>1&&!plan.shaderCalls.empty()?&plan.packedSignatureEnds:nullptr);
   if(!undo){local.commit();}

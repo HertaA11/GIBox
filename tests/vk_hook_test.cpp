@@ -268,6 +268,48 @@ static void texFxCompositionRecordingTrial(){
  state.commands.erase(command);state.commands.erase(other);state.devices.erase(logical);
  std::cout<<"Vulkan TexFx coverage: PASS (paired material and layer variants, command ownership, reset and failed End)\n";
 }
+static void texFxTransparencySpanTrial(){
+ const auto command=fake<VkCommandBuffer>(1001);
+ const auto device=fake<VkDevice>(1002);
+ auto& state=tintState();state.devices.try_emplace(device);
+ auto& bind=state.commands.try_emplace(command,device,TintCmd{}).first->second.second;
+ bind.targets.framebuffer=fake<VkFramebuffer>(1003);
+ bind.deferred=std::make_unique<DeferredRecording>();
+ bind.deferred->setPass(DeferredRecording::Pass::Geometry);
+ bind.deferred->transparency={fake<VkBuffer>(1004),7};
+ bind.deferred->layers[0].recorded=true;
+ auto resume=std::make_shared<ResumedPass>();resume->handle=fake<VkRenderPass>(1005);
+ bind.isolatedPass=resume;
+ TransparencyDraw plan;
+ plan.original={bind.targets.framebuffer,{},resume};plan.sides[0].output={fake<VkFramebuffer>(1006),{},resume};
+ plan.token=bind.deferred->transparency;plan.range={3,6};
+ plan.opaque.pipeline=fake<VkPipeline>(1007);plan.unpaired.pipeline=fake<VkPipeline>(1008);
+ plan.sides[0].shader.pipeline=fake<VkPipeline>(1009);
+ const auto begin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo*,VkSubpassContents){});
+ const auto end=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){});
+ const auto descriptor=tintCmdBindDescriptorSets.exchange(+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,
+                                                           const VkDescriptorSet*,uint32_t,const uint32_t*){});
+ const auto barrier=upCmdPipelineBarrier.exchange(+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,
+                                                      uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,
+                                                      uint32_t,const VkImageMemoryBarrier*){});
+ static uintptr_t pipeline=0;
+ static std::vector<std::array<int,6>> draws;
+ const auto pipelineCall=tintCmdBindPipeline.exchange(+[](VkCommandBuffer,VkPipelineBindPoint,VkPipeline p){pipeline=gpuHandle(p);});
+ const auto drawCall=cmdDrawIndexed.exchange(+[](void*,uint32_t n,uint32_t i,uint32_t first,int32_t base,uint32_t fi){
+  draws.push_back({int(pipeline),int(n),int(i),int(first),base,int(fi)});
+ });
+ const ms::vkcap::RenderDraw indexed{true,12,4,21,7,-1};
+ recordTexFxDraw(command,indexed,plan,[]{});
+ assert((draws==std::vector<std::array<int,6>>{{1009,6,4,24,-1,7},{1008,3,4,21,-1,7},
+                                                  {1007,6,4,24,-1,7},{1008,3,4,30,-1,7}}));
+ draws.clear();bind.deferred->transparency={};
+ recordTexFxDraw(command,indexed,plan,[]{});
+ assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
+ state.commands.erase(command);state.devices.erase(device);
+ gpuCmdBeginRenderPass=begin;gpuCmdEndRenderPass=end;upCmdPipelineBarrier=barrier;
+ tintCmdBindDescriptorSets=descriptor;tintCmdBindPipeline=pipelineCall;cmdDrawIndexed=drawCall;
+ std::cout<<"Vulkan TexFx range: PASS (paired subrange, instances, signed base and original coverage fallback)\n";
+}
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
@@ -1164,7 +1206,8 @@ static void texFxLifecycleTrial(){
  const std::string root="third_party/gimi-libraries/Libraries/TexFx/";
  ms::vkhook::LibraryPacks libraries{};
  for(const auto* file:{"Config.ini","Main.ini","hic_sunt_dracones/DiffusePixelShaderRegex.ini",
-                       "hic_sunt_dracones/OutlinePixelShaderRegex.ini","hic_sunt_dracones/LegacyCommands.ini"}){
+                       "hic_sunt_dracones/OutlinePixelShaderRegex.ini","hic_sunt_dracones/LegacyCommands.ini",
+                       "hic_sunt_dracones/TransparencyDriver.ini"}){
   libraries[0].files.push_back({"texfx",{root+file,ms::text(root+file),true}});
  }
  const auto effects=ms::vkhook::texFxEffects(libraries);
@@ -1189,10 +1232,10 @@ $\TexFx\hue = 0.125
 $\TexFx\sat = -0.25
 $\TexFx\val = 0.375
 run = CommandList\TexFx\FO.E
-run = CommandList\TexFx\T
 run = CommandList\TexFx\BFT.E
 ps-t69 = ResourceMask
 ps-t70 = ResourceOutline
+run = CommandList\TexFx\T
 drawindexed = 3, 0, 0
 ps-t69 = null
 run = CommandList\TexFx\ForceOutline.Disable
@@ -1263,6 +1306,33 @@ ib = ResourceIB
 $\TexFx\alpha = 0.25
 run = CommandList\TexFx\TransparencyNatlan.1
 drawindexed = 3, 0, 0
+[TextureOverrideTransparencyRange]
+hash = 1122334c
+handling = skip
+ib = ResourceIB
+ps-t69 = ResourceMask
+$\TexFx\alpha = 0.375
+$\TexFx\_1 = 6
+$\TexFx\_2 = 9
+$\TexFx\_3 = -1
+run = CommandList\TexFx\BFT.Enable
+run = CommandList\TexFx\T.1
+$\TexFx\_2 = 99
+drawindexedinstanced = 12, 4, 6, -1, 7
+drawindexedinstanced = 3, 4, 21, -1, 7
+ps-t69 = ResourceOutline
+drawindexedinstanced = 6, 4, 9, -1, 7
+$\TexFx\_1 = 0
+$\TexFx\_2 = 0
+$\TexFx\_3 = 0
+[ShaderOverrideTransparency]
+allow_duplicate_hash = true
+hash = 1122334d
+handling = skip
+ib = ResourceIB
+$\TexFx\alpha = 0.375
+run = CommandList\TexFx\T
+drawindexed = 3, 0, 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1287,7 +1357,10 @@ drawindexed = 3, 0, 0
  auto observed=[](uint32_t hash,bool outline){
   migoto::DrawInfo d;d.live=true;d.shaderRegex=true;d.shaderRegexOutline=outline;
   d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(hash);
-  d.call={{"instance_count",hash==0x1122334a&&!outline?4.f:0.f},{"first_instance",7.f}};
+  const bool instanced=(hash==0x1122334a&&!outline)||hash==0x1122334c;
+  d.call={{"instance_count",instanced?4.f:0.f},{"first_instance",instanced||hash==0x1122334a?7.f:0.f}};
+  d.callerGeometry=migoto::DrawArguments{true,24,instanced?4u:1u,0,instanced?7u:0u,0};
+  if(hash==0x1122334d){d.shaderLists.push_back("ShaderOverrideTransparency");}
   return d;
  };
  auto draw=[&](uint32_t hash,bool outline){
@@ -1303,6 +1376,9 @@ drawindexed = 3, 0, 0
    assert(packed.effects[i].textures==raw.draws[i].shaderRegex.textures);
    assert(packed.effects[i].transparency==raw.draws[i].shaderRegex.transparency);
    assert(packed.effects[i].backFace==raw.draws[i].shaderRegex.backFace);
+   const auto span=packed.effects[i].transparencySpan,other=raw.draws[i].shaderRegex.transparencySpan;
+   assert(bool(span)==bool(other));
+   if(span){assert(span->offset==other->offset&&span->count==other->count);}
   }
   undo.commit();
   return packed;
@@ -1317,7 +1393,7 @@ drawindexed = 3, 0, 0
   assert(first.textures[0]==migoto::Ref::mod("resourcemask")&&first.textures[1]==migoto::Ref::mod("resourceoutline"));
   for(size_t i:{1u,2u}){
    assert(a.effects[i].params[0]==34&&a.effects[i].params[3]==1);
-   assert(a.effects[i].transparency&&!a.effects[i].backFace);
+   assert(!a.effects[i].transparency&&!a.effects[i].backFace);
    assert(a.effects[i].textures[0].kind==migoto::Ref::None&&a.effects[i].textures[1]==first.textures[1]);
   }
   const auto b=draw(0x11223345,!outline);
@@ -1347,6 +1423,12 @@ drawindexed = 3, 0, 0
   assert(!component.effects[2].transparency&&component.effects[2].params[3]==0.f);
   const auto legacy=draw(0x1122334b,outline);
   assert(legacy.total==1&&legacy.effects[0].transparency&&legacy.effects[0].params[3]==0.25f);
+  const auto range=draw(0x1122334c,outline);
+  assert(range.total==3&&range.effects[0].transparency&&range.effects[0].backFace);
+  assert(range.effects[0].transparencySpan&&range.effects[0].transparencySpan->offset==3&&range.effects[0].transparencySpan->count==6);
+  assert(!range.effects[1].transparency&&!range.effects[2].transparency);
+  const auto shader=draw(0x1122334d,false);
+  assert(shader.total==1&&shader.effects[0].transparency&&shader.effects[0].params[3]==0.375f);
  }
  const auto rejected=observed(0x11223348,true);
  {
@@ -3230,6 +3312,7 @@ int main(){
 #endif
  texFxOutlineLayerTrial();
  texFxCompositionRecordingTrial();
+ texFxTransparencySpanTrial();
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
