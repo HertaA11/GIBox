@@ -230,7 +230,7 @@ def package(output):
             bindings = ["--shift-uav-binding", "256", "--shift-ubo-binding", "512",
                         "--shift-sampler-binding", "768"] if stage == "cs" else []
             subprocess.run([compiler, "-D", "-V", "--target-env", "vulkan1.1", "-e", "main",
-                            "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1", *bindings,
+                            "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1", "-DSV_Position0=SV_Position", *bindings,
                             *(["--invert-y"] if stage == "vs" else []),
                             f"-I{source.parent}", f"-I{ROOT}", "-S", gl_stage, "-o", str(dest), str(source)], check=True)
             subprocess.run([validator, "--target-env", "vulkan1.1", str(dest)], check=True)

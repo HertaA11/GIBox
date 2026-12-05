@@ -40,6 +40,7 @@ private const val LOGGER = "importer"
 sealed interface Screen : Serializable {
     data object Home : Screen
     data object Mods : Screen
+    data object ExternalLibraries : Screen
     data object Accessibility : Screen
     data object AboutSettings : Screen
     data object About : Screen
@@ -150,6 +151,9 @@ class AppState private constructor(private val context: Context) {
     @Volatile private var sharedModels: SharedMods? = null
     private val installedDefaultLibraries = mutableSetOf<String>()
     private var bundledLibraries: BundledLibraries? = null
+    private val externalLibraries = ExternalLibraries(context.filesDir)
+    var externalLibraryNames by mutableStateOf(externalLibraries.names())
+        private set
 
     private val initialGame = game
     private val startup = scope.async(Dispatchers.IO) {
@@ -220,6 +224,35 @@ class AppState private constructor(private val context: Context) {
     private fun gameRoots(pkg: String) =
         Control.GAMES.filter { packageInfo(it) != null || Control.shared(it).isDirectory }.ifEmpty { listOf(pkg) }
 
+    internal fun importLibrary(uri: Uri, directory: Boolean, update: String?) {
+        val pkg = game
+        work("导入公共库", "正在准备公共库…", { log ->
+            installDefaultLibraries(pkg)
+            val resolver = context.contentResolver
+            val folder = if (directory) LibraryFolder(resolver, uri) else null
+            val archive = if (directory) null else SafSource(resolver, uri, context.cacheDir)
+            val name = update ?: folder?.name() ?: archive!!.name().substringBeforeLast(".")
+            val source = ExternalLibraries.Source { target ->
+                if (folder != null) folder.copyTo(target) else archive!!.copyTo(target, log)
+            }
+            externalLibraries.change(name, source, update != null, gameRoots(pkg).map(Control::shared), decoder, log)
+        }, ::librariesChanged)
+    }
+
+    internal fun deleteLibrary(name: String) {
+        val pkg = game
+        prompt = Prompt("删除公共库", "删除「$name」后，依赖它的 MOD 将缺少对应组件。", "删除", {
+            work("删除公共库", "正在更新公共库…", { log ->
+                externalLibraries.change(name, null, true, gameRoots(pkg).map(Control::shared), decoder, log)
+            }, ::librariesChanged)
+        }, "取消", destructive = true)
+    }
+
+    private fun librariesChanged(errors: List<String>) {
+        externalLibraryNames = externalLibraries.names()
+        if (errors.isNotEmpty()) prompt = Prompt("公共库同步失败", errors.joinToString("\n"))
+    }
+
     private fun installDefaultLibraries(pkg: String) = synchronized(installedDefaultLibraries) {
         val pending = gameRoots(pkg).filterNot(installedDefaultLibraries::contains)
         if (pending.isEmpty()) return@synchronized
@@ -238,9 +271,19 @@ class AppState private constructor(private val context: Context) {
     }
 
     private fun convertShared(job: () -> Importer.Result): Pair<Importer.Result, List<String>> {
-        installDefaultLibraries(game)
+        val pkg = game
+        installDefaultLibraries(pkg)
         val shared = sharedModels ?: configureShared()
-        return shared.convert { val result = job(); Pair(result, shared.publish(result.model)) }
+        return shared.convert {
+            val result = job()
+            val notes = shared.publish(result.model)
+            runCatching { NativeBridge.missingLibraries(Control.shared(pkg), result.model) }
+                .onSuccess { missing ->
+                    if (!missing.isNullOrBlank()) result.summary += "\n缺少公共库，请在「第三方公共库」中安装对应组件。\n$missing"
+                }
+                .onFailure { AppLog.warning(pkg, LOGGER, "library-dependency-check ${it.message}") }
+            Pair(result, notes)
+        }
     }
 
     // ---------------------------------------------------------------- navigation
@@ -285,7 +328,12 @@ class AppState private constructor(private val context: Context) {
             startup.await()
             val controlRevision = revision
             val snapshot = withContext(Dispatchers.IO) {
-                if (canReadStorage) installDefaultLibraries(pkg)
+                if (canReadStorage) {
+                    installDefaultLibraries(pkg)
+                    for (error in externalLibraries.deploy(gameRoots(pkg).map(Control::shared))) {
+                        AppLog.warning(pkg, LOGGER, "external-libraries-sync $error")
+                    }
+                }
                 val prior = readLibrary(pkg, canReadStorage)
                 if (canReadStorage && upgradeTexturePacks(pkg, prior.mods)) readLibrary(pkg, true) else prior
             }

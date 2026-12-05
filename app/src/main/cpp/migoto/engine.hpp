@@ -14,6 +14,7 @@
 // a recorded effect or a diagnostic; nothing here touches DirectX, Windows, Unity or JNI.
 #pragma once
 #include "expr.hpp"
+#include "input.hpp"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -259,6 +260,7 @@ struct DrawResult {
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
  size_t preDraws=0;
  bool unsupported=false;
+ bool pointerRead=false;
  std::vector<std::string> unsupportedCommands;
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
@@ -312,7 +314,14 @@ struct Preset {
  std::map<Var*,float> vars,saved;std::map<std::pair<int,char>,float> params,savedParams;int transition=0,releaseTransition=0;bool cosine=false,releaseCosine=false;
  bool conditional=false,active=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
 };
-struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;std::vector<Preset> presets;int current=-1;bool wrap=true,smart=true;int delay=0,releaseDelay=0;};
+struct KeySection {
+ struct Physical {std::vector<KeyChord> chords;double since=0;bool matched=false,pressed=false;};
+ std::string name,ns,type;
+ std::vector<std::string> keys,backs;
+ std::vector<Preset> presets;
+ Physical forward,back;
+ int current=-1;bool wrap=true,smart=true;int delay=0,releaseDelay=0;
+};
 
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
@@ -350,6 +359,8 @@ public:
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::vector<KeySection> keys;
+ Buttons lastPhysical;
+ bool physicalPending=false;
  std::map<std::pair<int,char>,float> params;
  std::map<std::string,Ref> contextBindings;                   // slots set outside a draw (Present, keys)
  ResourceBindings customResources;                           // what `ResourceX = ref ps-t0` left in a [Resource]
@@ -532,6 +543,31 @@ public:
  void keyUp(const std::string& section){queue(section,Input::Up);}
  void keyBack(const std::string& section){queue(section,Input::Back);}
  void keySelect(const std::string& section,int index){queue(section,Input::Select,index);}
+ bool usesPointerButtons()const{
+  return std::any_of(keys.begin(),keys.end(),[](const auto& key){
+   return std::any_of(key.forward.chords.begin(),key.forward.chords.end(),[](const auto& chord){return chord.pointer();})||
+          std::any_of(key.back.chords.begin(),key.back.chords.end(),[](const auto& chord){return chord.pointer();});
+  });
+ }
+ void physicalInput(const Buttons& buttons,double seconds,bool reset=false){
+  if(!reset&&!physicalPending&&buttons==lastPhysical)return;
+  lastPhysical=buttons;
+  physicalPending=false;
+  for(size_t i=0;i<keys.size();++i){
+   auto& key=keys[i];
+   const auto dispatch=[&](KeySection::Physical& state,Input::Kind press){
+    const bool matched=!reset&&std::any_of(state.chords.begin(),state.chords.end(),[&](const auto& chord){return chord.matches(buttons);});
+    if(state.matched!=matched){state.matched=matched;state.since=seconds;}
+    if(state.pressed==matched)return;
+    const int delay=matched?key.delay:key.releaseDelay;
+    if(!reset&&seconds-state.since<double(std::max(0,delay))/1000.0){physicalPending=true;return;}
+    state.pressed=matched;
+    if(matched||press==Input::Down)queued.push_back({i,matched?press:Input::Up});
+   };
+   dispatch(key.forward,Input::Down);
+   if(key.type=="cycle"){dispatch(key.back,Input::Back);}
+  }
+ }
  // What each key shows now: a cycle's preset matching the variables (smart's resync, without changing anything; -1 none),
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
  struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;};
@@ -855,6 +891,8 @@ struct ClearAttachment:Command {
   const auto ref=resolveResource(s,slot);
   if(backBufferSlot(slot)&&ref.kind!=Ref::Attachment){unsupported(s,"当前 Vulkan 绘制未确认对应的交换链图像");return;}
   if(emptyResource(s.e,ref))return;
+  // XXMI's ClearViewCommand cannot clear a shader-resource view. Keep storage and attachment clears intact.
+  if(startsWith(slot,"ps-t")||startsWith(slot,"vs-t")||startsWith(slot,"cs-t"))return;
   if(!resourceVisible(s,ref,request.where+" "+line))return;
   const bool buffer=ref.kind==Ref::Buffer&&ref.buffer.stride&&!depthStencil;
   const bool supported=s.draw&&s.draw->attachmentClears&&s.result&&(outputSlot(slot)||ref.kind==Ref::Attachment||buffer);
@@ -910,7 +948,8 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
-   const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&options=="set_viewport";
+   const bool setViewport=options=="set_viewport"||options=="set_viewport no_view_cache"||options=="no_view_cache set_viewport";
+   const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&setViewport;
    if(!slot||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
     resourceUnsupported(s,where,"Vulkan 输出槽位需要有效的附件引用或 null");return;
    }
@@ -1076,6 +1115,7 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
    else if(observing){result->unsupportedCommands.push_back(n+" 未在当前 Vulkan 观测中提供");}
   }
   e.limitation(n,"适配层未提供绘制调用的 "+n+"，按 0 读取");return 0;}
+ if(result&&draw&&draw->presentGraphics&&startsWith(n,"cursor_")){result->pointerRead=true;}
  if(draw&&draw->renderTargetSize&&(n=="rt_width"||n=="rt_height")){
   if(const auto it=outputs.find(0);it!=outputs.end()){
    if(it->second.kind==Ref::Attachment&&draw->describeAttachment){
@@ -1416,7 +1456,7 @@ inline void Engine::parseKey(const Section& s){
  k.type=first.count("type")?lower(first["type"]):"activate";
  if(k.type!="activate"&&k.type!="hold"&&k.type!="toggle"&&k.type!="cycle"){warning("["+s.name+"]","未知的按键类型 "+k.type);k.type="activate";}
  k.delay=first.count("delay")?std::atoi(first["delay"].c_str()):0;k.releaseDelay=first.count("release_delay")?std::atoi(first["release_delay"].c_str()):0;
- if(k.delay||k.releaseDelay)limitation("["+s.name+"]","按键 delay / release_delay 未移植");
+ k.forward.chords=keyChords(k.keys);k.back.chords=keyChords(k.backs);
  auto parseRun=[&](Preset& p,const std::string& text){if(text.empty())return;std::string v=lower(trim(text));ListSection* t=listSection(v,k.ns);
   if(!t){warning("["+s.name+"]","无效的 run=\""+text+"\"");return;}
   p.run=std::make_unique<ListSection>();p.run->name=s.name+" run";auto c=std::make_shared<RunList>();c->target=t;c->where="["+s.name+"] run = "+v;

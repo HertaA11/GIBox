@@ -157,7 +157,8 @@ inline bool iniParamsBinding(unsigned binding,const Resource& res){
 inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
                           unsigned appendSet,std::map<unsigned,ExtraBinding>& extra){
  require(std::all_of(shader.capabilities.begin(),shader.capabilities.end(),[&](auto cap){
-          return cap==SpvCapabilitySampledBuffer||cap==SpvCapabilitySampled1D||game.capabilities.count(cap);
+          return cap==SpvCapabilitySampledBuffer||cap==SpvCapabilitySampled1D||
+                 cap==SpvCapabilityImageQuery||game.capabilities.count(cap);
          })&&
          std::includes(game.extensions.begin(),game.extensions.end(),shader.extensions.begin(),shader.extensions.end()),
          "Shader 需要原阶段未验证的 SPIR-V 能力或扩展");

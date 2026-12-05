@@ -54,6 +54,7 @@ run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.SharedModsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.BundledLibrariesTest'])
+run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ExternalLibrariesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.GliderModTest'])
 patterns=out/'gimi-patterns'
 if patterns.exists():shutil.rmtree(patterns)

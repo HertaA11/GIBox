@@ -117,6 +117,8 @@ internal fun ModManagementScreen(
                             enabled = state.libraryReady, change = state::setReplacement)
                         Divider()
                         ActionRow("刷新", click = state::refreshInBackground)
+                        Divider()
+                        ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
                     }
                 }
                 item {

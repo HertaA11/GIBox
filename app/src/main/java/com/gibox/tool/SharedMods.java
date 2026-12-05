@@ -63,7 +63,7 @@ public final class SharedMods {
     }
     private static boolean payload(File dir){return ModelManifest.exists(dir);}
     private static boolean runtime(String name){return name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
-    private static void copy(File from,File to,boolean payloadOnly)throws Exception{
+    static void copy(File from,File to,boolean payloadOnly)throws Exception{
         Json.check(!Files.isSymbolicLink(from.toPath()),"转换目录不能包含符号链接："+from);
         if(from.isDirectory()){Files.createDirectories(to.toPath());File[] list=from.listFiles();if(list==null)throw new IOException("无法读取 "+from);for(File child:list)if(!payloadOnly||!runtime(child.getName()))copy(child,new File(to,child.getName()),payloadOnly);}
         else Files.copy(from.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING);
@@ -110,9 +110,10 @@ public final class SharedMods {
         }catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}
         return failed;
     }}
-    private static void deployLibraries(File source,File root)throws Exception{
+    static void deployLibraries(File source,File root)throws Exception{
         File target=new File(root,source.getName());
         if(source.equals(target)||(new File(target,TextureMod.FILE).isFile()&&same(source,target)))return;
+        Files.createDirectories(root.toPath());
         File stage=Files.createTempDirectory(root.toPath(),".shared-libraries-").toFile();
         try{copy(source,stage,true);replace(stage,target,false);}
         finally{if(stage.exists())ModelConverter.remove(stage);}

@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "logfmt.hpp"
 #include "logic_import.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,22 @@
 #include "vk_capture.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "ui_input.hpp"
+
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIEnv*,jclass,jint code,jboolean down){
+ ms::uiInput().key(unsigned(code),down==JNI_TRUE);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(JNIEnv*,jclass,jint width,jint height){
+ ms::uiInput().window(unsigned(std::max(0,width)),unsigned(std::max(0,height)));
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
+                                                                              jboolean mouse,jboolean visible){
+ ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputReset(JNIEnv*,jclass){ms::uiInput().reset();}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputCaptured(JNIEnv*,jclass){
+ return ms::uiInput().capture.load(std::memory_order_acquire)?JNI_TRUE:JNI_FALSE;
+}
 
 namespace {
 std::atomic<bool> started{false};std::unique_ptr<ms::Runtime> runtime;
@@ -126,6 +143,12 @@ std::string sharedDir(const std::string& pkg){return "/storage/emulated/0/Androi
 void bootLog(const std::string& pkg,const std::string& state,const std::string& detail=""){try{auto dir=sharedDir(pkg);auto level=ms::levelOf(state);if(int(level)<ms::logThresholdOf(dir))return;
  std::filesystem::create_directories(dir);ms::appendLog(dir,ms::logLine("bootstrap",level,detail.empty()?state:state+' '+detail));}catch(const std::exception&){}}
 void bootStatus(const std::string& pkg,const std::string& state,const std::string& detail){auto dir=sharedDir(pkg);try{std::filesystem::create_directories(dir);auto s="{\"state\":"+ms::quote(state)+",\"detail\":"+ms::quote(detail)+",\"characterId\":0,\"model\":\"\"}";ms::write(dir+"/status.json.tmp",s);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");}catch(const std::exception&){}bootLog(pkg,state,detail);}
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLibrarySymbols(JNIEnv* env,jclass,jstring shared,jstring converted){
+ try{
+  const auto result=ms::vkhook::missingPublicLibraries(jstringValue(env,shared),jstringValue(env,converted));
+  return env->NewStringUTF(result.c_str());
+ }catch(const std::exception& error){if(!env->ExceptionCheck()){exception(env,error);}return nullptr;}
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData){try{
  auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;

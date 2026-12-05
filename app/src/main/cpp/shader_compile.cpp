@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <regex>
 #include <stdexcept>
 #include <vector>
 
@@ -28,9 +29,14 @@ bool inside(const fs::path& root,const fs::path& file){
  const auto path=file.lexically_relative(root);
  return !path.empty()&&*path.begin()!=".."&&!path.is_absolute();
 }
+std::string normalizeHlslSystemValues(const std::string& contents){
+ // D3D accepts the explicit zero index for SV_Position. glslang otherwise maps it to a user location.
+ static const std::regex position("(:[ \\t\\r\\n]*)sv_position0\\b",std::regex::icase);
+ return std::regex_replace(contents,position,"$1SV_Position");
+}
 class ModIncludes final : public glslang::TShader::Includer {
  const fs::path root;
- const std::array<fs::path,2> libraries;
+ const std::array<fs::path,3> libraries;
  size_t total=0;
  struct Include {
   std::string text;
@@ -47,13 +53,31 @@ class ModIncludes final : public glslang::TShader::Includer {
    const fs::path entry(normalized);
    const auto first=entry.begin();
    fs::path asset;
-   if(first!=entry.end()&&*first=="Libraries"){
-    for(const auto& library:libraries){
-     if(library.empty())continue;
+   if(first!=entry.end()&&(*first=="Mods"||*first=="Libraries")){
+    const auto relative=entry.lexically_relative(*first);
+    const auto probe=[&](const fs::path& base,const fs::path& candidate){
      std::error_code error;
-     auto candidate=fs::canonical(library/entry.lexically_relative("Libraries"),error);
-     if(!error&&inside(library,candidate)&&fs::is_regular_file(candidate)){asset=std::move(candidate);break;}
+     auto file=fs::canonical(candidate,error);
+     if(error||!inside(base,file)||!fs::is_regular_file(file))return;
+     if(!asset.empty()&&asset!=file)throw std::runtime_error("Shader Include 路径有多个提供者");
+     asset=std::move(file);
+    };
+    if(relative.empty()||std::any_of(relative.begin(),relative.end(),[](const auto& part){return part=="..";}))return nullptr;
+    const auto find=[&](const fs::path& base,bool packages){
+     probe(base,base/entry);
+     if(asset.empty())probe(base,base/relative);
+     if(!asset.empty()||!packages)return;
+     for(const auto& package:fs::directory_iterator(base)){
+      if(!package.is_directory())continue;
+      probe(base,package.path()/entry);
+      probe(base,package.path()/relative);
+     }
+    };
+    if(*first=="Mods"){find(root,true);}
+    for(size_t i=0;asset.empty()&&i<libraries.size();++i){
+     if(!libraries[i].empty()){find(libraries[i],i==1);}
     }
+    if(asset.empty()&&*first=="Libraries"){find(root,true);}
    }
    if(asset.empty()){
     auto candidate=fs::canonical(dir/entry);
@@ -64,18 +88,18 @@ class ModIncludes final : public glslang::TShader::Includer {
    if(asset.empty()||!fs::is_regular_file(asset))return nullptr;
    auto contents=readShader(asset,maxSource-total);
    total+=contents.size();
-   return &(new Include(asset,std::move(contents)))->result;
+   return &(new Include(asset,normalizeHlslSystemValues(contents)))->result;
   }catch(const std::exception&){return nullptr;}
  }
 public:
- explicit ModIncludes(fs::path dir,std::array<fs::path,2> shared):root(std::move(dir)),libraries(std::move(shared)){}
+ explicit ModIncludes(fs::path dir,std::array<fs::path,3> shared):root(std::move(dir)),libraries(std::move(shared)){}
  IncludeResult* includeLocal(const char* name,const char* from,size_t depth)override{
   return include(name,fs::path(from).parent_path(),depth);
  }
  IncludeResult* includeSystem(const char* name,const char*,size_t depth)override{return include(name,root,depth);}
  void releaseInclude(IncludeResult* value)override{if(value){delete static_cast<Include*>(value->userData);}}
 };
-std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,2>& libraries){
+std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,3>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
  if(stage<0||stage>2)throw std::runtime_error("只接受 VS、PS 和 CS");
  auto contents=readShader(entry,maxCode);
@@ -91,6 +115,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
    throw std::runtime_error("无效的 HLSL 或 SPIR-V 文件");
   static const bool initialized=glslang::InitializeProcess();
   if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
+  contents=normalizeHlslSystemValues(contents);
   constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute};
   const auto language=languages[stage];
   glslang::TShader shader(language);
@@ -143,10 +168,10 @@ std::string stringOf(JNIEnv* env,jstring value){
  env->ReleaseStringUTFChars(value,data);
  return out;
 }
-jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring bundled,jstring libraries,jint stage){
+jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring bundled,jstring managed,jstring libraries,jint stage){
  try{
   const auto dir=[&](jstring path){return path?fs::canonical(stringOf(env,path)):fs::path{};};
-  const std::array<fs::path,2> shared{dir(bundled),dir(libraries)};
+  const std::array<fs::path,3> shared{dir(bundled),dir(managed),dir(libraries)};
   const auto code=shaderCode(fs::canonical(stringOf(env,root)),fs::canonical(stringOf(env,entry)),stage,shared);
   const auto size=jsize(code.size()*sizeof(uint32_t));
   const auto result=env->NewByteArray(size);
@@ -162,9 +187,13 @@ jbyteArray compile(JNIEnv* env,jstring root,jstring entry,jstring bundled,jstrin
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileGraphicsSpirv(
   JNIEnv* env,jclass,jstring root,jstring entry,jint stage){
- return compile(env,root,entry,nullptr,nullptr,stage);
+ return compile(env,root,entry,nullptr,nullptr,nullptr,stage);
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileSharedGraphicsSpirv(
   JNIEnv* env,jclass,jstring root,jstring entry,jstring bundled,jstring libraries,jint stage){
- return compile(env,root,entry,bundled,libraries,stage);
+ return compile(env,root,entry,bundled,nullptr,libraries,stage);
+}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_compileManagedGraphicsSpirv(
+  JNIEnv* env,jclass,jstring root,jstring entry,jstring bundled,jstring managed,jstring libraries,jint stage){
+ return compile(env,root,entry,bundled,managed,libraries,stage);
 }

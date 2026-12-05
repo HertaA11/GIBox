@@ -1,6 +1,7 @@
 #include "portable_synthesis.hpp"
 #include <array>
 #include "runtime.hpp"
+#include "ui_input.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
 #include "model.hpp"
@@ -2641,7 +2642,9 @@ struct Runtime::Impl {
   catch(const std::exception& ex){L.driver.reset();L.failed=true;log("logic-error",s.name+"："+ex.what()+"；保持 "+fallback(s));}}
  // One engine frame of a set's logic: the App's outfit values, the Presents since the last frame, the misses.
  // Returns the choice to show, or -1 for no change.
- int logicStep(Set& s,uint32_t frame,uint64_t now){auto& L=s.logic;auto& d=*L.driver;
+ int logicStep(Set& s,uint32_t frame,uint64_t now,const UiInput::Frame& physical){auto& L=s.logic;auto& d=*L.driver;
+  physical.pointer.apply(d.core(),0,0);
+  physical.dispatch(d.core());
   bool changed=pushSharedChoice(s);
   if(!animated(s)&&!s.logicSpec.driven){std::string missing;size_t before=L.pushed.size();auto old=L.pushed;if(!pushChoice(s,missing))throw std::runtime_error("款式变量 "+missing+" 不在 INI 逻辑中");
    if(old!=L.pushed||before!=L.pushed.size())changed|=d.reselect();}
@@ -2652,21 +2655,27 @@ struct Runtime::Impl {
   if(d.stats.misses>L.misses){L.misses=d.stats.misses;if(d.miss!=L.missLogged&&L.missLines<=8){L.missLogged=d.miss;
     log("logic-miss",s.name+(++L.missLines>8?"：还有选择与预先转换的内容不符，不再逐条记录（计入统计）":"：绘制段选中的内容没有预先转换的对应项，保持 "+shownText(s)+"。"+d.miss));}}
   return changed?d.frame():-1;}
- void animationTick(uint64_t now){if(inTick||!ctl.enabled)return;bool any=false;
+ uint64_t unityInputSeen=0;
+ bool unityInputActive=false;
+ void animationTick(uint64_t now){if(inTick)return;
+  if(!ctl.enabled){unityInputActive=false;return;}
+  bool any=false;
   for(auto& s:sets)any|=s->built&&wantedSet(*s)&&((animated(*s)&&s->animation.ready&&!s->animation.stopped)||(!animated(*s)&&(s->logic.driver||(ctl.exp.logicCore&&s->logicSpec.present()&&!s->logic.failed))));
-  if(!any)return;
+  if(!any){unityInputActive=false;return;}
+  auto physical=uiInput().frame(unityInputSeen);
+  if(!std::exchange(unityInputActive,true)){physical.changes.clear();}
   inTick=true;
   try{uint32_t frame=uint32_t(e.call<int32_t>(abi::frameCount,Ptr(0)));bool debug=logLevel.load(std::memory_order_relaxed)==int(Level::Debug);
    for(auto& ptr:sets){auto& s=*ptr;auto& a=s.animation;if(!s.built||!wantedSet(s))continue;
     // An outfit model: the logic picks the converted outfit; nothing else runs per frame.
     if(!animated(s)){logicSwitch(s);if(!s.logic.driver)continue;
-     try{int next=logicStep(s,frame,now);if(next>=0){s.logic.want=pick(s.variants,s.logicSpec.assignments[size_t(next)]);if(s.logic.want!=s.assignment){applyVariant(s,s.logic.want);if(debug)log("logic-outfit",s.name+"：引擎帧 "+std::to_string(frame)+"，"+choiceText(s,next));}}
+     try{int next=logicStep(s,frame,now,physical);if(next>=0){s.logic.want=pick(s.variants,s.logicSpec.assignments[size_t(next)]);if(s.logic.want!=s.assignment){applyVariant(s,s.logic.want);if(debug)log("logic-outfit",s.name+"：引擎帧 "+std::to_string(frame)+"，"+choiceText(s,next));}}
       if(debug&&now>=s.logic.lastStats+5000){auto& st=s.logic.driver->stats;log("logic-stats",s.name+"："+shownText(s)+"，Present "+std::to_string(st.presents)+" 次，切换 "+std::to_string(st.changes)+" 次，未匹配 "+std::to_string(st.misses)+" 次，逻辑平均 "+std::to_string(st.presents?st.stepUs/st.presents:0)+" us，最长 "+std::to_string(st.maxStepUs)+" us");s.logic.lastStats=now;}}
      catch(const std::exception& ex){s.logic.failed=true;stopLogic(s,"logic-error",ex.what());}
      continue;}
     if(!a.ready||a.stopped)continue;
     try{logicSwitch(s);bool changed=false;size_t next=a.loop.current;
-     if(s.logic.driver){try{int f=logicStep(s,frame,now);if(f>=0){changed=true;next=size_t(f);}}
+     if(s.logic.driver){try{int f=logicStep(s,frame,now,physical);if(f>=0){changed=true;next=size_t(f);}}
       catch(const std::exception& ex){s.logic.failed=true;stopLogic(s,"logic-error",ex.what());}}
      else{changed=a.loop.tick(frame);next=a.loop.current;}
      if(changed&&next!=a.applied){auto start=debug?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};applyAnimation(s,next);a.updates++;

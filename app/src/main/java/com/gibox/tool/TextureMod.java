@@ -72,6 +72,7 @@ final class TextureMod {
         File root=o.sourcePath==null?src:new File(o.sourcePath);
         if(!Importer.inside(ini.file,root))root=src;
         TextureIni original=TextureIni.read(root,ini.file,doc,log);
+        original.managedIncludes=o.managedShaderLibraryRoot;
         File shared=dest.getAbsoluteFile().getParentFile().getParentFile();
         if(shared!=null){
             original.libraryIncludes=new File(shared,"Libraries");
@@ -91,7 +92,6 @@ final class TextureMod {
         File root=new File(shared,"Libraries"),output=new File(shared,".vulkan-libraries");
         try {
             if(!root.isDirectory()){return;}
-            List<File> files=ModConfig.allInis(root);
             String signature=ModLibrary.signature(root);
             File manifest=new File(output,FILE);
             if(manifest.isFile()){
@@ -99,15 +99,22 @@ final class TextureMod {
                 if(old.get("gpuComponent") instanceof Number&&((Number)old.get("gpuComponent")).intValue()==1&&
                     signature.equals(old.get("librarySignature")))return;
             }
-            // The component list can be empty after removing its source INIs. Publish an empty catalog as well.
-            Map<String,Object> doc=Json.of("format","gibox-texture-diag","version",TextureDiag.VERSION,"name",output.getName(),
-                "ini","Libraries.ini","character",10000000,"characterName","","prefix","","rules",new ArrayList<>(),
-                "resources",new ArrayList<>(),"variables",new ArrayList<>(),"otherInis",new ArrayList<>(),"notes",new ArrayList<>());
-            TextureIni ini=TextureIni.read(root,null,doc,log,true);
-            ModelConverter.Options opts=new ModelConverter.Options().replace(true).source(root.getAbsolutePath(),signature);
-            installDocument(root,10000000,output,opts,decoder,log,doc,ini,true);
-            log.append("Vulkan 公共组件：已准备 ").append(files.size()).append(" 个 INI\n");
+            buildComponents(root,output,null,null,false,decoder,log);
         }catch(Exception ex){log.append("Vulkan 公共组件无法更新：").append(ex.getMessage()).append('\n');}
+    }
+
+    static void buildComponents(File root,File output,File bundled,File external,boolean managed,
+                                ModelConverter.TextureDecoder decoder,StringBuilder log)throws Exception {
+        String signature=ModLibrary.signature(root);
+        Map<String,Object> doc=Json.of("format","gibox-texture-diag","version",TextureDiag.VERSION,"name",output.getName(),
+            "ini","Libraries.ini","character",10000000,"characterName","","prefix","","rules",new ArrayList<>(),
+            "resources",new ArrayList<>(),"variables",new ArrayList<>(),"otherInis",new ArrayList<>(),"notes",new ArrayList<>());
+        TextureIni ini=TextureIni.read(root,null,doc,log,true,managed);
+        ini.bundledIncludes=bundled;
+        ini.libraryIncludes=external;
+        ModelConverter.Options options=new ModelConverter.Options().replace(true).source(root.getAbsolutePath(),signature);
+        installDocument(root,10000000,output,options,decoder,log,doc,ini,true);
+        log.append("Vulkan 公共组件：已准备 ").append(ModConfig.allInis(root).size()).append(" 个 INI\n");
     }
 
     private static File installDocument(File base,int id,File dest,ModelConverter.Options o,ModelConverter.TextureDecoder decoder,

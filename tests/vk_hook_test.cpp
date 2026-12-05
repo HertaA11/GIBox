@@ -590,6 +590,16 @@ post cs-u0 = null
  std::cout<<"Packed INI compute: PASS (dispatches around packed geometry, resource and parameter snapshots, rollback)\n";
 }
 static void shaderViewportTrial(){
+ customShader::Interface standalone,menu;
+ standalone.capabilities.insert(SpvCapabilityShader);
+ menu.capabilities={SpvCapabilityShader,SpvCapabilitySampled1D,SpvCapabilityImageQuery};
+ std::map<unsigned,customShader::ExtraBinding> extra;
+ customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
+ menu.capabilities.insert(SpvCapabilityFloat64);
+ try{
+  customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
+  assert(false);
+ }catch(const std::runtime_error&){}
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
  const std::array<VkViewport,2> mixed{negative,positive};
  RecordedViewports command;

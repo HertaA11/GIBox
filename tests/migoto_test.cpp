@@ -4,6 +4,7 @@
 #include "migoto/adapters.hpp"
 #include "migoto/rehearsal.hpp"
 #include "logic_game.hpp"
+#include "ui_input.hpp"
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -965,13 +966,21 @@ post $post = $count
 
  Engine overlay;
  overlay.load({{"",R"ini(
+[ResourcePanel]
+filename = panel.png
+[ResourceSlider]
+filename = slider.png
 [Present]
-o0 = set_viewport bb
-x70 = 1
+o0 = set_viewport no_view_cache bb
+ps-t100 = ResourcePanel
+x70 = rt_width
 run = CustomShaderComposite
+clear = ps-t100
 clear = bb 0 0 1 1
-x70 = 2
+ps-t100 = ResourceSlider
+x70 = cursor_x
 run = CustomShaderComposite
+ps-t100 = null
 [CustomShaderComposite]
 draw = 3, 0
 )ini"}},true);
@@ -981,12 +990,25 @@ draw = 3, 0
   CHECK(overlay.planPresentPre(info,undo).unsupported);
  }
  info.presentGraphics=true;info.shaderParams=true;
- DrawUndo undo;
- const auto composite=overlay.planPresentPre(info,undo);
- CHECK(!composite.unsupported&&composite.preDraws==2&&composite.clears.size()==1);
- CHECK(composite.draws[0].outputs.at(0)==back&&composite.draws[1].outputs.at(0)==back);
- CHECK(composite.draws[0].shaderParams.at({70,'x'})==1&&composite.draws[1].shaderParams.at({70,'x'})==2);
- CHECK_EQ(composite.clears[0].beforeDraw,size_t(1));
+ for(const unsigned width:{800u,1200u}){
+  const ms::UiPointer pointer{width,600,300,200,300,200,true,true,true};
+  pointer.apply(overlay,width,600);
+  info.renderTargetSize=[width]{return std::optional(std::array<uint32_t,2>{width,600});};
+  info.describeAttachment=[width,&back](const auto& ref)->std::optional<ImageDimensions>{
+   if(ref==back.attachment)return ImageDimensions{width,600,1,1};
+   return {};
+  };
+  DrawUndo undo;
+  const auto composite=overlay.planPresentPre(info,undo);
+  CHECK(!composite.unsupported&&composite.pointerRead&&composite.preDraws==2&&composite.clears.size()==1);
+  if(composite.draws.size()!=2||composite.clears.size()!=1)continue;
+  CHECK(composite.draws[0].outputs.at(0)==back&&composite.draws[1].outputs.at(0)==back);
+  CHECK(composite.draws[0].bindings.at("ps-t100")==Ref::mod("resourcepanel"));
+  CHECK(composite.draws[1].bindings.at("ps-t100")==Ref::mod("resourceslider"));
+  CHECK(composite.draws[0].shaderParams.at({70,'x'})==float(width));
+  CHECK(composite.draws[1].shaderParams.at({70,'x'})==300.f/float(width));
+  CHECK_EQ(composite.clears[0].beforeDraw,size_t(1));
+ }
 }
 
 static void timing(){
@@ -1025,6 +1047,50 @@ static void keys(){
  release("KeyHold2");CHECK_EQ(var(e,"$h"),3.0f);   // Hold2 saved 5, but the last release takes the shared save   // the last release restores the shared save
  press("KeyCond");CHECK_EQ(var(e,"$cond"),0.0f);CHECK(!state("KeyCond").matches);e.globals["$enabled"].value=1;press("KeyCond");CHECK_EQ(var(e,"$cond"),1.0f);CHECK(state("KeyCond").matches);
  e.keyDown("KeyTrans");e.frame(t=10.0);CHECK_EQ(var(e,"$tr"),0.0f);e.frame(10.25);CHECK_EQ(var(e,"$tr"),2.5f);e.frame(10.5);CHECK_EQ(var(e,"$tr"),5.0f);e.frame(11.0);CHECK_EQ(var(e,"$tr"),10.0f);}
+
+static void physicalInput(){
+ const std::string ini="[Constants]\nglobal $menu = 0\nglobal $style = 0\nglobal $drag = 0\nglobal $saved = 0\nglobal $slider = 0\n"
+  "[Present]\nif $drag\n $slider = cursor_x\nendif\n"
+  "[KeyMenu]\nkey = alt h\ntype = toggle\n$menu = 1\n"
+  "[KeyStyle]\nkey = no_modifiers h\nback = VK_XBUTTON1\ntype = cycle\n$style = 0,1,2\n"
+  "[KeyDrag]\nkey = VK_LBUTTON\ntype = hold\ncondition = $menu == 1\n$drag = 1\n"
+  "[KeyDelayed]\nkey = VK_F10\ndelay = 100\n$saved = 1\n";
+ auto engine=loaded({{"",ini}}), unity=loaded({{"",ini}});
+ ms::UiInput input;
+ uint64_t seen=0,unitySeen=0,focus=0;
+ const auto frame=[&](Engine& e,uint64_t& revision,double seconds){
+  const auto current=input.frame(revision);
+  current.pointer.apply(e,1920,1080);current.dispatch(e);e.frame(seconds);
+ };
+ input.window(960,540);
+ input.motion(384,294,360,270,true,true);
+ input.key(164,true);input.key('H',true);input.key('H',true);input.key('H',false);input.key(164,false);
+ frame(engine,seen,0);frame(unity,unitySeen,0);
+ CHECK_EQ(var(engine,"$menu"),1.f);CHECK_EQ(var(unity,"$menu"),1.f);CHECK_EQ(var(engine,"$style"),0.f);
+ CHECK_EQ(engine.host["cursor_x"],0.375f);CHECK_EQ(engine.host["cursor_y"],0.5f);
+ CHECK_EQ(engine.host["cursor_screen_x"],384.f);CHECK_EQ(engine.host["cursor_window_x"],360.f);
+ CHECK_EQ(engine.host["res_width"],1920.f);CHECK_EQ(engine.host["cursor_showing"],1.f);
+ input.key('H',true);frame(engine,seen,0.01);frame(engine,seen,0.02);CHECK_EQ(var(engine,"$style"),1.f);
+ input.key('H',false);input.key(5,true);input.key(5,false);frame(engine,seen,0.03);CHECK_EQ(var(engine,"$style"),0.f);
+ input.position(focus);input.captureIfCurrent(focus,true);CHECK(input.capture.load());
+ input.motion(604,444,580,420,false,false);
+ input.key(1,true);frame(engine,seen,0.04);CHECK_EQ(var(engine,"$drag"),1.f);CHECK_EQ(engine.host["cursor_showing"],0.f);
+ input.motion(744,444,720,420,false,false);
+ frame(engine,seen,0.045);CHECK_EQ(var(engine,"$slider"),0.75f);
+ input.key(1,false);
+ frame(engine,seen,0.046);
+ input.motion(504,444,480,420,true,true);
+ frame(engine,seen,0.047);CHECK_EQ(var(engine,"$slider"),0.75f);
+ input.key(1,true);
+ frame(engine,seen,0.048);CHECK_EQ(var(engine,"$drag"),1.f);
+ input.reset();input.captureIfCurrent(focus,true);frame(engine,seen,0.05);
+ CHECK_EQ(var(engine,"$drag"),0.f);CHECK(!input.capture.load());CHECK(!engine.host.count("cursor_x"));
+ input.motion(384,294,360,270,true,true);
+ input.window(1920,1080);frame(engine,seen,0.06);CHECK(!engine.host.count("cursor_x"));
+ Buttons buttons;buttons.set(121);
+ engine.physicalInput(buttons,10);engine.frame(10);CHECK_EQ(var(engine,"$saved"),0.f);
+ engine.physicalInput(buttons,10.2);engine.frame(10.2);CHECK_EQ(var(engine,"$saved"),1.f);
+}
 
 // TextureOverride: hash plus draw context (match_first_index), sorted by match_priority then section name;
 // filter_index and the texture filter values (CommandList.cpp process_texture_filter); checktextureoverride inside
@@ -1198,7 +1264,7 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
 int main(){
- expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

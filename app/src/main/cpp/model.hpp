@@ -364,7 +364,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
  const auto& keys=j.at("keys");if(keys.type!=Json::Null)for(auto& k:jarr(j,"keys",0,256)){LogicSpec::Key x;x.file=size_t(juint(k,"file",0,l.files.size()-1));x.section=jstr(k,"section",256);x.type=jstr(k,"type",16);x.back=jbool(k,"back",false);
   require(x.section.size()>3&&(x.section[0]|32)=='k'&&(x.section[1]|32)=='e'&&(x.section[2]|32)=='y'&&x.section.find_first_of("\\[]\r\n")==std::string::npos,"logic：按键段名无效："+x.section);require(x.type=="cycle"||x.type=="toggle"||x.type=="activate"||x.type=="hold","logic：按键类型无效："+x.type);l.keys.push_back(std::move(x));}
  return l;}
-struct ModelFile {std::string name,path,generation;unsigned id=0;std::vector<std::string> names;bool originalMaterials=false,diffuseOnly=false;Variants variants;std::vector<PartFile> parts;std::map<std::string,MaterialFile> materials;uint64_t blobSize=0;uint32_t blobCrc=0;AnimationSpec animation;std::vector<TextureSwap> swaps;LogicSpec logic;std::map<std::string,TexRef> shaderTextures;};
+struct ModelFile {std::string name,path,generation;unsigned id=0;std::vector<std::string> names;bool originalMaterials=false,diffuseOnly=false;Variants variants;std::vector<PartFile> parts;std::map<std::string,MaterialFile> materials;uint64_t blobSize=0;uint32_t blobCrc=0;AnimationSpec animation;std::vector<TextureSwap> swaps;LogicSpec logic;std::map<std::string,TexRef> shaderTextures,presentTextures;};
 
 namespace detail {
 // model.bin, checked whole (size, CRC-32 streamed in 1 MiB steps) before any view is read from it; views are then read
@@ -446,6 +446,14 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
   for(const auto& [key,ref]:shaderTextures.object){
    require(key.size()<=1024&&(key.rfind("69:resource",0)==0||key.rfind("70:resource",0)==0),"ShaderRegex 贴图键无效");
    out->shaderTextures.emplace(key,detail::textureRef(ref,size,key));
+  }
+ }
+ const auto& presentTextures=m.at("presentTextures");
+ if(presentTextures.type!=Json::Null){
+  require(presentTextures.type==Json::Object&&presentTextures.object.size()<=128,"Present 贴图列表无效");
+  for(const auto& [key,ref]:presentTextures.object){
+   require(key.size()<=1024&&key.rfind("resource\\",0)==0,"Present 贴图键无效");
+   out->presentTextures.emplace(key,detail::textureRef(ref,size,key));
   }
  }
  // Materials first: draws refer to them by name.

@@ -201,6 +201,10 @@ public final class Importer {
         ModelConverter.Options opt = new ModelConverter.Options().mapping(o.containsKey("map") ? o.get("map") : "").variants(true).replace(true).fallback("Body").ini(ini);
         opt.indexedVulkan=true;
         opt.shaderLibraryRoot=sharedDir;
+        File modLibrary=mod.getAbsoluteFile().getParentFile();
+        if(modLibrary!=null&&modLibrary.getParentFile()!=null&&Control.mods(modLibrary.getParentFile()).equals(modLibrary)){
+            opt.managedShaderLibraryRoot=new ExternalLibraries(modLibrary.getParentFile()).sources();
+        }
         opt.transparencyCore=request -> {try{return NativeBridge.draws(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException("3dm 后端不可用："+e.getMessage());}};
         opt.transparencyRehearsal=request -> {try{return NativeBridge.rehearse(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException("逻辑核心预演不可用："+e.getMessage());}};
         opt.deviceRenderers(DeviceHashes.load(boneRoot.getAbsoluteFile().getParentFile()).renderers(id, outfit != null ? outfit.prefab : null));

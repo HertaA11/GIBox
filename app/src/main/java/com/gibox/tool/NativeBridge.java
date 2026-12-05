@@ -1,8 +1,10 @@
 package com.gibox.tool;
 
+import java.io.File;
+
 /** All native entry points are implemented in app/src/main/cpp. */
 public final class NativeBridge {
-    private static boolean loaded;
+    private static volatile boolean loaded;
     private NativeBridge() {}
     public static synchronized void loadModule(String absoluteLibrary) {
         if (!loaded) { System.load(absoluteLibrary); loaded=true; }
@@ -27,13 +29,20 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
     }
-    static synchronized byte[] graphicsShader(String root,String source,String bundled,String libraries,int stage) {
+    static synchronized byte[] graphicsShader(String root,String source,String bundled,String managed,String libraries,int stage) {
         System.loadLibrary("gibox_shader");
+        if(managed!=null)return compileManagedGraphicsSpirv(root,source,bundled,managed,libraries,stage);
         return bundled==null&&libraries==null?compileGraphicsSpirv(root,source,stage):
             compileSharedGraphicsSpirv(root,source,bundled,libraries,stage);
     }
     private static native byte[] compileGraphicsSpirv(String root,String source,int stage);
     private static native byte[] compileSharedGraphicsSpirv(String root,String source,String bundled,String libraries,int stage);
+    private static native byte[] compileManagedGraphicsSpirv(String root,String source,String bundled,String managed,String libraries,int stage);
+    static synchronized String missingLibraries(File shared,File converted) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return missingLibrarySymbols(shared.getAbsolutePath(),converted.getAbsolutePath());
+    }
+    private static native String missingLibrarySymbols(String shared,String converted);
     static byte[] decodePng(byte[] source) {
         android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
         bounds.inJustDecodeBounds = true; android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, bounds);
@@ -71,6 +80,12 @@ public final class NativeBridge {
     }
     private static native byte[] drawsUtf8(byte[] request);
     public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
+    static boolean inputReady() { return loaded; }
+    static native void inputKey(int code, boolean down);
+    static native void inputWindow(int width, int height);
+    static native void inputMotion(float screenX, float screenY, float windowX, float windowY, boolean mouse, boolean visible);
+    static native void inputReset();
+    static native boolean inputCaptured();
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
     private static native byte[] packDdsBlocks(byte[] dds);
