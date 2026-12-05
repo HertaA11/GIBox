@@ -1392,6 +1392,19 @@ post run = CommandList\TexFx\T.1
 hash = 11223350
 $\TexFx\alpha = 0.5
 run = CommandList\TexFx\T
+[TextureOverrideMaterialLayer]
+hash = 11223351
+handling = skip
+ib = ResourceIB
+ps-t69 = ResourceMask
+ps-t0 = ResourceOutline
+$\TexFx\alpha = 0.5
+$\TexFx\_1 = 0
+run = CommandList\TexFx\T
+ps-t0 = ResourceMask
+drawindexed = 3, 0, 0
+vb0 = ResourceIndependentIB
+drawindexed = 3, 3, 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1504,6 +1517,37 @@ drawindexed = 3, 0, 0
   assets.buffers.emplace("resourceindependentib",index);
   const auto range=replayTexFxLayer(request.draw,{true,3,1,5,0,-1},assets,{},TintCmd{},true);
   assert(range&&range->indexed&&range->count==36&&range->first==0&&range->baseVertex==0);
+ }
+ {
+  auto input=observed(0x11223351,false);
+  auto reference=engine.draw(input);
+  assert(reference.texFxRequests.size()==1&&reference.draws.size()==2&&!reference.texFxRequests[0].pairedDraws);
+  input.packedMaterials=true;
+  const auto candidate=engine.draw(input);
+  assert(candidate.texFxRequests.size()==1&&candidate.texFxRequests[0].pairedDraws==1);
+  const auto& paired=candidate.draws[0].shaderRegex;
+  assert(paired.transparency&&paired.transparencyRequest==0&&paired.confirmTransparencyMaterial);
+  assert(!candidate.draws[1].shaderRegex.transparency); // A different vertex input cannot be paired.
+  assert(candidate.texFxRequests[0].draw.bindings.at("ps-t0")==migoto::Ref::mod("resourceoutline"));
+  assert(candidate.draws[0].bindings.at("ps-t0")==migoto::Ref::mod("resourcemask"));
+  auto exact=reference.texFxRequests.front();
+  exact.draw.bindings=reference.draws[0].bindings;
+  reference.texFxRequests.insert(reference.texFxRequests.begin(),std::move(exact));
+  migoto::pairTexFxTransparency(reference,input);
+  assert(reference.draws[0].shaderRegex.transparencyRequest==0&&!reference.draws[0].shaderRegex.confirmTransparencyMaterial);
+  assert(reference.texFxRequests[0].pairedDraws==1&&!reference.texFxRequests[1].pairedDraws);
+
+  auto layer=std::make_shared<TransparencyDraw>();
+  const auto material=fake<VkDescriptorSet>(988),other=fake<VkDescriptorSet>(989);
+  SkinLayerCoverage published{layer,material,4,0,true,true};
+  assert(published.allows(true,material,true,true)&&published.expected==4);
+  assert(!published.allows(true,other,true,true));
+  assert(!published.allows(true,material,false,true));
+  assert(!published.allows(true,material,true,false));
+  assert(published.expected==1&&published.recorded==0);
+  SkinLayerCoverage absent{nullptr,material,1,0,true,true};
+  assert(!absent.allows(true,material,true,true)&&absent.expected==0);
+  assert(absent.allows(false,material,true,true)); // An exact match can still use the legacy inline layer.
  }
  {
   auto model=spec;

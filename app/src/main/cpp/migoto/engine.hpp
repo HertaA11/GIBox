@@ -145,6 +145,7 @@ struct DrawInfo {
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
  bool shaderRegexOutline=false;
+ bool packedMaterials=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
@@ -171,6 +172,7 @@ struct ShaderRegexInputs {
  bool transparency=false,backFace=false;
  std::optional<IndexSpan> transparencySpan{};
  std::optional<size_t> transparencyRequest{};
+ bool confirmTransparencyMaterial=false;
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -1648,30 +1650,50 @@ inline std::optional<DrawArguments> texFxIndexedRange(const IssuedDraw& draw,con
 
 inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
  if(result.texFxRequests.empty())return;
+ const auto samePackedGeometry=[](const auto& left,const auto& right){
+  const auto ib=left.find("ib");
+  if(ib==left.end()||ib->second.kind!=Ref::Mod)return false;
+  const auto same=[](const auto& a,const auto& b){
+   return std::all_of(a.begin(),a.end(),[&](const auto& item){
+    // The packed material application interprets these inputs before binding Vulkan descriptors.
+    if(startsWith(item.first,"ps-t")||startsWith(item.first,"mat-"))return true;
+    const auto at=b.find(item.first);
+    return at!=b.end()&&at->second==item.second;
+   });
+  };
+  return same(left,right)&&same(right,left);
+ };
  const auto pair=[&](const IssuedDraw& draw,ShaderRegexInputs& input,size_t index,bool post){
   if(!input||input.transparency)return; // Component already owns this draw.
   const auto actual=texFxIndexedRange(draw,caller);
   if(!actual||!actual->indexed||!actual->count||!actual->instances)return;
+  struct Match {DrawResult::TransparencyRequest* request=nullptr;uint32_t first=0;uint64_t end=0;bool confirm=false;};
+  Match match;
   for(auto it=result.texFxRequests.rbegin();it!=result.texFxRequests.rend();++it){
    auto& request=*it;
    const auto& layer=request.draw;
    if(request.afterCaller!=post||request.beforeDraw>index||layer.shaderStack!=draw.shaderStack||
-      layer.bindings!=draw.bindings||layer.shaderRegex.textures!=input.textures||layer.shaderRegex.params!=input.params)continue;
+      layer.shaderRegex.textures!=input.textures||layer.shaderRegex.params!=input.params)continue;
+   const bool differs=layer.bindings!=draw.bindings;
+   if(differs&&(!caller.packedMaterials||!samePackedGeometry(layer.bindings,draw.bindings)))continue;
    const auto wanted=texFxIndexedRange(layer,caller);
    if(!wanted||!wanted->indexed||wanted->baseVertex!=actual->baseVertex||wanted->instances!=actual->instances||
       wanted->firstInstance!=actual->firstInstance)continue;
    const auto first=std::max(wanted->first,actual->first);
    const auto end=std::min(uint64_t(wanted->first)+wanted->count,uint64_t(actual->first)+actual->count);
    if(end<=first)continue;
-   input.transparency=true;
-   input.backFace=layer.shaderRegex.backFace;
-   input.transparencyRequest=size_t(&request-result.texFxRequests.data());
-   if(first!=actual->first||end!=uint64_t(actual->first)+actual->count){
-    input.transparencySpan=ShaderRegexInputs::IndexSpan{first-actual->first,uint32_t(end-first)};
-   }
-   ++request.pairedDraws;
-   return;
+   if(!differs){match={&request,first,end,false};break;}
+   if(!match.request){match={&request,first,end,true};}
   }
+  if(!match.request)return;
+  input.transparency=true;
+  input.backFace=match.request->draw.shaderRegex.backFace;
+  input.transparencyRequest=size_t(match.request-result.texFxRequests.data());
+  input.confirmTransparencyMaterial=match.confirm;
+  if(match.first!=actual->first||match.end!=uint64_t(actual->first)+actual->count){
+   input.transparencySpan=ShaderRegexInputs::IndexSpan{match.first-actual->first,uint32_t(match.end-match.first)};
+  }
+  ++match.request->pairedDraws;
  };
  for(size_t i=0;i<result.draws.size();i++){
   auto& draw=result.draws[i];pair(draw,draw.shaderRegex,i,i>=result.preDraws);

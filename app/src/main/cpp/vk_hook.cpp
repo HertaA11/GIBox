@@ -9088,6 +9088,18 @@ std::optional<ms::vkcap::RenderDraw> packedTexFxRange(const migoto::IssuedDraw& 
  return ms::vkcap::RenderDraw{true,row.count,instances,row.start,first,0};
 }
 struct SkinLayerPass {size_t index,request;bool afterCaller;TintDraw::Pass pass;};
+struct SkinLayerCoverage {
+ std::shared_ptr<const TransparencyDraw> layer;
+ VkDescriptorSet material{};
+ size_t expected=0,recorded=0;
+ bool packed=false,flipped=false;
+ bool allows(bool confirmMaterial,VkDescriptorSet pairedMaterial,bool pairedPacked,bool pairedFlipped){
+  if(!confirmMaterial||(layer&&packed&&pairedPacked&&material==pairedMaterial&&flipped==pairedFlipped))return true;
+  // The layer still draws at its own INI call. An unrelated material's opaque draw must keep its coverage.
+  if(expected){--expected;}
+  return false;
+ }
+};
 void insertSkinLayers(TintDraw& plan,std::vector<SkinLayerPass>& layers){
  if(layers.empty())return;
  std::vector<TintDraw::Pass> ordered;ordered.reserve(plan.draws.size()+layers.size());
@@ -9161,7 +9173,8 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   }else{driver.useRelated(pass.name,cached->second);}
   break;
  }
- migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
+ migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.packedMaterials=true;
+ draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
  if(draw.shaderRegex){draw.callerGeometry=callerGeometry;}
  draw.shaderParams=bool(profile.shaderAssets);
  if(profile.shaderAssets){
@@ -9391,8 +9404,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    std::optional<RelatedSkinDraw> pendingRelated;
    VertexSources vertices;
    std::vector<SkinLayerPass> layers;
-   std::vector<std::shared_ptr<const TransparencyDraw>> texFxPlans;
-   std::vector<size_t> texFxPairedDraws;
+   std::vector<SkinLayerCoverage> texFxPlans;
    auto commitLogic=[&]{
     if(!pendingLogic)return;
     undo->commit();
@@ -9410,12 +9422,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     };
    };
    auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,uint32_t drawCount,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
-                      const std::shared_ptr<const customShader::RenderTarget>& target={}){
+                      const std::shared_ptr<const customShader::RenderTarget>& target={},VkDescriptorSet set={},bool packed=false){
     const auto index=inputs.transparencyRequest;
-    const auto* request=index&&!texFxPlans.empty()?texFxPlans.at(*index).get():nullptr;
+    auto* candidate=index&&!texFxPlans.empty()?&texFxPlans.at(*index):nullptr;
+    const bool coverage=candidate?candidate->allows(inputs.confirmTransparencyMaterial,set,packed,flipped):!inputs.confirmTransparencyMaterial;
+    const auto* request=coverage&&candidate?candidate->layer.get():nullptr;
     auto shader=planTexFxDraw(i->second.first,d,state,inputs,T().skinMods[shared.profile],effectImage(flipped),flipped,
-                             states,target,plan.attachments.empty()&&selection.dispatches.empty(),drawCount,request);
-    if(request&&shader.transparency){++texFxPairedDraws.at(*index);}
+                             states,target,coverage&&plan.attachments.empty()&&selection.dispatches.empty(),drawCount,request);
+    if(request&&shader.transparency){++candidate->recorded;}
     return shader;
    };
    const uint32_t callerCount=callerGeometry?callerGeometry->count:shared.count;
@@ -9564,9 +9578,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(!layerRows.empty()){
      const ms::vkcap::RenderDraw caller{true,callerGeometry->count,callerGeometry->instances,callerGeometry->first,
                                        callerGeometry->firstInstance,callerGeometry->baseVertex};
-     texFxPlans.resize(layerRows.size());texFxPairedDraws.resize(layerRows.size());
+     texFxPlans.resize(layerRows.size());
      for(size_t r=0;r<layerRows.size();++r){
       const auto& request=selection.texFxRequests[r];const auto& issued=request.issued;
+      texFxPlans[r].expected=request.pairedDraws;
       if(!wantsTexFxLayers(issued.shaderRegex))continue;
       const auto* row=layerRows[r];
       std::optional<ms::vkcap::RenderDraw> call;
@@ -9587,7 +9602,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       TintDraw::Pass pass{};
       pass.instances.callerGeometry=!row;
       pass.material=set?set:originalMaterial;pass.layerCall=call;pass.shader.transparency=layer;
-      texFxPlans[r]=std::move(layer);
+      texFxPlans[r]={std::move(layer),pass.material,request.pairedDraws,0,bool(row),flipped};
       layers.push_back({request.beforeDraw,r,request.afterCaller,std::move(pass)});
      }
     }
@@ -9670,7 +9685,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(drawIndex);
      if(!replacesShader&&drawIndex<selection.effects.size()&&selection.effects[drawIndex]){
       const uint32_t count=instance.callerGeometry?callerCount:instance.procedural?instance.procedural->count:row.range.count;
-      shader=shaderFor(selection.effects[drawIndex],count,row.flippedUv,states,target);
+      shader=shaderFor(selection.effects[drawIndex],count,row.flippedUv,states,target,set?set:originalMaterial,instance.packedGeometry());
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
      }
@@ -9713,7 +9728,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(waitingImages){miss(SkinMiss::Resources);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
     layers.erase(std::remove_if(layers.begin(),layers.end(),[&](const auto& layer){
-     return selection.texFxRequests[layer.request].pairedDraws!=texFxPairedDraws[layer.request];
+     const auto& candidate=texFxPlans[layer.request];return candidate.expected!=candidate.recorded;
     }),layers.end());
     insertSkinLayers(plan,layers);
     if(plan.draws.empty()){
