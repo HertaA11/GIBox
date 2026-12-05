@@ -362,6 +362,7 @@ struct TintCmd {
  std::set<std::shared_ptr<const void>,std::owner_less<std::shared_ptr<const void>>> attachmentPins{};
  attachments::Recording targets{};
  std::shared_ptr<const ResumedPass> isolatedPass{};
+ std::shared_ptr<const ResumedPass> preservedPass{};
  bool conditionalRendering=false;
  uint32_t openQueries=0;
  bool queryStateUnknown=false;
@@ -385,12 +386,30 @@ struct OwnedRenderTarget : customShader::RenderTarget {
  ~OwnedRenderTarget(){if(pass){destroy(device,pass,nullptr);}}
 };
 struct ResumedPass {
+ static constexpr uint64_t preservationWindow=8; // graphics queue submissions
  VkRenderPass handle{};
+ VkRenderPass first{},final{};
  uint64_t used=0;
  bool unavailable=false;
  VkFramebuffer framebuffer{};
  std::vector<std::shared_ptr<const void>> views{};
  std::shared_ptr<const customShader::RenderTarget> independent{};
+ std::map<std::pair<VkFramebuffer,uint64_t>,uint64_t> preservationDemand;
+ void expectPreservation(const attachments::Recording& recording,uint64_t clock){
+  for(auto it=preservationDemand.begin();it!=preservationDemand.end();){
+   if(clock-it->second>preservationWindow){it=preservationDemand.erase(it);}
+   else{++it;}
+  }
+  preservationDemand[{recording.framebuffer,recording.framebufferGeneration}]=clock;
+ }
+ bool expectsPreservation(const attachments::Recording& recording,uint64_t clock)const{
+  const auto found=preservationDemand.find({recording.framebuffer,recording.framebufferGeneration});
+  return found!=preservationDemand.end()&&clock-found->second<=preservationWindow;
+ }
+};
+struct ResumeRequest {
+ attachments::ResumePass resume;
+ std::optional<std::pair<attachments::ResumePass,attachments::ResumePass>> preservation;
 };
 struct OutputFramebufferRequest {
  attachments::ResumePass renderPass;
@@ -917,7 +936,7 @@ struct TintDevice {
  bool trackedBufferWriters=false;
  bool externalSemaphoreFd=false;
  std::map<ResumeKey,std::shared_ptr<ResumedPass>> resumedPasses;
- std::map<ResumeKey,attachments::ResumePass> resumeRequests;
+ std::map<ResumeKey,ResumeRequest> resumeRequests;
  std::map<OutputFramebufferKey,std::shared_ptr<ResumedPass>> outputFramebuffers;
  std::map<OutputFramebufferKey,OutputFramebufferRequest> outputFramebufferRequests;
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
@@ -1946,6 +1965,9 @@ void collectTemporaryImages(VkDevice device,TintDevice& dev,bool pressure,const 
 void destroyResumedPass(VkDevice device,const ResumedPass& pass){
  if(pass.framebuffer){gpuDestroyFramebuffer.load()(device,pass.framebuffer,nullptr);}
  if(pass.handle&&!pass.independent){gpuDestroyRenderPass.load()(device,pass.handle,nullptr);}
+ for(auto variant:{pass.first,pass.final}){
+  if(variant){gpuDestroyRenderPass.load()(device,variant,nullptr);}
+ }
 }
 void destroyOutputFramebuffer(VkDevice device,TintDevice& dev,const ResumedPass& pass){
  dev.targets.framebuffers.erase(pass.framebuffer);
@@ -1978,7 +2000,19 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
  if(!dev.resumeRequests.empty()){
   auto request=dev.resumeRequests.extract(dev.resumeRequests.begin());
   auto& pass=*dev.resumedPasses.at(request.key());
-  if(!create||request.mapped().create(device,create,pass.handle)!=VK_SUCCESS){pass.handle={};pass.unavailable=true;}
+  const auto& recipe=request.mapped();
+  auto make=[&](const attachments::ResumePass& source,VkRenderPass& handle){
+   VkRenderPass created{};
+   if(!create||source.create(device,create,created)!=VK_SUCCESS)return false;
+   handle=created;
+   return true;
+  };
+  if(!make(recipe.resume,pass.handle)||(recipe.preservation&&
+     (!make(recipe.preservation->first,pass.first)||!make(recipe.preservation->second,pass.final)))){
+   destroyResumedPass(device,pass);
+   pass.handle=pass.first=pass.final={};
+   pass.unavailable=true;
+  }
  }
  if(dev.outputFramebufferRequests.empty())return;
  auto request=dev.outputFramebufferRequests.extract(dev.outputFramebufferRequests.begin());
@@ -3180,13 +3214,26 @@ void resourceOnDestroySwapchainKHR(VkDevice d,VkSwapchainKHR swapchain,const VkA
  });
  gpuDestroySwapchainKHR.load()(d,swapchain,a);
 }
-void captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
+const char* transferScopeError(const TintDevice& device,const TintCmd& command);
+VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
+ VkRenderPass replacement{};
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
   auto& [device,command]=found->second;
-  command.targets=p?s.devices.at(device).targets.begin(*p,contents):attachments::Recording{};
+  const auto& dev=s.devices.at(device);
+  command.targets=p?dev.targets.begin(*p,contents):attachments::Recording{};
   command.targets.legacy=legacy;
+  command.preservedPass.reset();
+  if(!p||!legacy||dev.resumedPasses.empty())return;
+  const auto& recording=command.targets;
+  const auto at=dev.resumedPasses.find({recording.pass,recording.passGeneration});
+  if(at==dev.resumedPasses.end()||!at->second->first||!at->second->expectsPreservation(recording,dev.upload.clock)||
+     transferScopeError(dev,command)||!dev.targets.canPreserve(recording))return;
+  command.preservedPass=at->second;
+  command.attachmentPins.insert(at->second);
+  replacement=at->second->first;
  });
+ return replacement;
 }
 void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
  tintObserve([&](auto& s){
@@ -3198,13 +3245,36 @@ void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
  });
 }
 void resourceOnCmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents){
- gpuCmdBeginRenderPass.load()(c,p,contents);captureAttachmentPass(c,p,contents);
+ if(const auto first=captureAttachmentPass(c,p,contents)){
+  auto begin=*p;
+  begin.renderPass=first;
+  gpuCmdBeginRenderPass.load()(c,&begin,contents);
+ }else{gpuCmdBeginRenderPass.load()(c,p,contents);}
 }
 void resourceOnCmdNextSubpass(VkCommandBuffer c,VkSubpassContents contents){
  gpuCmdNextSubpass.load()(c,contents);advanceAttachmentPass(c,contents);
 }
 void resourceOnCmdEndRenderPass(VkCommandBuffer c){
- gpuCmdEndRenderPass.load()(c);captureAttachmentPass(c,nullptr,VK_SUBPASS_CONTENTS_INLINE);
+ gpuCmdEndRenderPass.load()(c);
+ VkRenderPassBeginInfo finish{};
+ tintObserve([&](auto& s){
+  const auto at=s.commands.find(c);
+  if(at==s.commands.end())return;
+  auto& command=at->second.second;
+  if(const auto& pass=command.preservedPass){
+   finish={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass->final,command.targets.framebuffer,command.targets.area,0,nullptr};
+   command.preservedPass.reset();
+  }
+  command.targets={};
+ });
+ if(!finish.renderPass)return;
+ // The final compatible pass restores the caller's store operations, including STORE_OP_NONE.
+ constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+ constexpr auto access=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+ const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,access,access};
+ upCmdPipelineBarrier.load()(c,all,all,0,1,&barrier,0,nullptr,0,nullptr);
+ gpuCmdBeginRenderPass.load()(c,&finish,VK_SUBPASS_CONTENTS_INLINE);
+ gpuCmdEndRenderPass.load()(c);
 }
 void conditionalAttachmentPass(VkCommandBuffer c,bool active){
  tintObserve([&](auto& state){
@@ -3982,19 +4052,31 @@ const char* requestResumePass(TintDevice& device,const TintCmd& command){
  if(command.isolatedPass)return nullptr;
  const ResumeKey key{command.targets.pass,command.targets.passGeneration};
  if(const auto found=device.resumedPasses.find(key);found!=device.resumedPasses.end()){
-  if(!device.targets.resume(command.targets))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
-  found->second->used=device.upload.clock;
-  if(found->second->unavailable)return "设备拒绝创建兼容的 Vulkan LOAD 渲染通道";
-  if(!found->second->handle)return "Vulkan LOAD 渲染通道正在准备";
+  auto& pass=*found->second;
+  if(!device.targets.resume(command.targets)){
+   if(!device.targets.canPreserve(command.targets))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
+   if(!pass.unavailable){pass.expectPreservation(command.targets,device.upload.clock);}
+  }
+  pass.used=device.upload.clock;
+  if(pass.unavailable)return "设备拒绝创建兼容的 Vulkan LOAD 渲染通道";
+  if(!pass.handle)return "Vulkan LOAD 渲染通道正在准备";
+  if(pass.first&&command.preservedPass!=found->second)
+   return "当前通道以 STORE_OP_NONE 开始，等待下一次开始时保留 Vulkan 附件";
   return nullptr;
  }
- attachments::ResumePass recipe;
- if(!device.targets.resume(command.targets,&recipe))return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
+ ResumeRequest request;
+ if(!device.targets.resume(command.targets,&request.resume)){
+  auto preservation=device.targets.preserve(command.targets);
+  if(!preservation)return "当前 Vulkan 附件无法通过 STORE / LOAD 保留内容";
+  request.resume=std::move(preservation->resume);
+  request.preservation.emplace(std::move(preservation->first),std::move(preservation->final));
+ }
  if(device.resumeRequests.size()>=16)return "等待排队创建 Vulkan LOAD 渲染通道";
  auto pass=std::make_shared<ResumedPass>();
  pass->used=device.upload.clock;
+ if(request.preservation){pass->expectPreservation(command.targets,device.upload.clock);}
  device.resumedPasses.emplace(key,std::move(pass));
- device.resumeRequests.emplace(key,std::move(recipe));
+ device.resumeRequests.emplace(key,std::move(request));
  return "Vulkan LOAD 渲染通道正在准备";
 }
 const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,const migoto::Ref& source){
@@ -5307,7 +5389,9 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const TintCmd& bin
    return {{},error};
   }
  }else{
-  if(!catalog.resume(bind.targets,&job.renderPass))return {{},"无法保留原 Vulkan 附件的内容"};
+  const bool resumable=bind.preservedPass?catalog.resumePreserved(bind.targets,job.renderPass):
+                                        catalog.resume(bind.targets,&job.renderPass);
+  if(!resumable)return {{},"无法保留原 Vulkan 附件的内容"};
   for(auto i:changed){job.renderPass.definitions[i].initialLayout=job.renderPass.definitions[i].finalLayout=VK_IMAGE_LAYOUT_GENERAL;}
  }
  auto pass=std::make_shared<ResumedPass>();pass->used=device.upload.clock;
@@ -5332,7 +5416,10 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
  const auto frame=catalog.framebuffers.find(recording.framebuffer);
  if(!outputs.empty()){
   if(const char* error=transferScopeError(device,bind))return outputs.front().where+"："+error;
-  if(frame==catalog.framebuffers.end()||!catalog.resume(recording))return outputs.front().where+"：无法保留原 Vulkan 附件的内容";
+  if(frame==catalog.framebuffers.end())return outputs.front().where+"：无法确认原 Vulkan framebuffer";
+  if(!catalog.resume(recording)){
+   if(const char* error=requestResumePass(device,bind))return outputs.front().where+"："+error;
+  }
   for(unsigned slot=0;slot<original.size();++slot){
    bool empty=false;
    const auto at=catalog.target(recording,slot<8?std::optional<unsigned>(slot):std::nullopt,&empty);

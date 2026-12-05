@@ -703,6 +703,117 @@ static void attachmentTargetTrial(){
  tintState().commands.erase(command);tintState().devices.erase(device);
  std::cout<<"Vulkan attachment tracking: PASS (subpass, mip and layer, generation, dimensions, swapchain backbuffer)\n";
 }
+static void attachmentPreservationTrial(){
+ const auto device=fake<VkDevice>(26001);
+ const auto command=fake<VkCommandBuffer>(26002);
+ const auto pool=fake<VkCommandPool>(26003);
+ const auto pass=fake<VkRenderPass>(26004);
+ const auto framebuffer=fake<VkFramebuffer>(26005);
+ auto& dev=tintState().devices[device];
+ auto& bind=tintState().commands.try_emplace(command,device,TintCmd{pool}).first->second.second;
+ dev.upload.queued=true;
+ dev.families[pool]=dev.upload.usedFamily;
+ dev.unprotectedPools.insert(pool);
+ constexpr auto colorLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+ constexpr auto depthLayout=VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+ const VkAttachmentReference colors[]={{0,colorLayout},{1,colorLayout}};
+ const VkAttachmentReference depth{2,depthLayout};
+ const VkSubpassDescription subpass{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,2,colors,nullptr,&depth,0,nullptr};
+ const VkAttachmentDescription info[]={
+  {0,VK_FORMAT_B10G11R11_UFLOAT_PACK32,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
+   VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,colorLayout},
+  {0,VK_FORMAT_B10G11R11_UFLOAT_PACK32,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_NONE,
+   VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,colorLayout},
+  {0,VK_FORMAT_D24_UNORM_S8_UINT,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_NONE,
+   VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_NONE,depthLayout,depthLayout}
+ };
+ dev.targets.pass(pass,VkRenderPassCreateInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,3,info,1,&subpass,0,nullptr});
+ std::array<VkImageView,3> views{};
+ for(unsigned i=0;i<views.size();i++){
+  const auto image=fake<VkImage>(26006+i);
+  views[i]=fake<VkImageView>(26009+i);
+  VkImageCreateInfo imageInfo{};
+  imageInfo.imageType=VK_IMAGE_TYPE_2D;imageInfo.format=info[i].format;imageInfo.extent={16,16,1};
+  imageInfo.mipLevels=imageInfo.arrayLayers=1;imageInfo.samples=VK_SAMPLE_COUNT_1_BIT;
+  imageInfo.usage=i<2?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  dev.targets.image(image,imageInfo);
+  VkImageViewCreateInfo view{};
+  view.image=image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=imageInfo.format;
+  view.subresourceRange={attachments::imageAspects(view.format),0,1,0,1};
+  dev.targets.view(views[i],view);
+ }
+ const VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,pass,3,views.data(),16,16,1};
+ dev.targets.framebuffer(framebuffer,fb);
+ VkClearValue clears[2]{};
+ const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,framebuffer,{{0,0},{16,16}},2,clears};
+ assert(!captureAttachmentPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE));
+ assert(!dev.targets.resume(bind.targets)&&dev.targets.canPreserve(bind.targets));
+ auto& depthInfo=dev.targets.passes.at(pass).attachments[2];
+ depthInfo.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
+ assert(!dev.targets.canPreserve(bind.targets));
+ depthInfo.stencilStoreOp=VK_ATTACHMENT_STORE_OP_NONE;
+ auto& depthImage=dev.targets.images.at(fake<VkImage>(26008));
+ depthImage.exclusive=false;
+ assert(!dev.targets.canPreserve(bind.targets));
+ depthImage.exclusive=true;
+
+ static std::vector<uintptr_t> events;
+ static unsigned created;
+ events.clear();created=0;
+ const auto prevCreate=gpuCreateRenderPass.exchange(+[](VkDevice,const VkRenderPassCreateInfo* def,const VkAllocationCallbacks*,VkRenderPass* out){
+  const unsigned index=created++;
+  assert(index<3&&def->attachmentCount==3&&def->subpassCount==1&&def->pSubpasses->colorAttachmentCount==2);
+  const auto* at=def->pAttachments;
+  assert(at[0].loadOp==(index==1?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_LOAD));
+  assert(at[1].initialLayout==(index==1?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+  assert(at[1].storeOp==(index==2?VK_ATTACHMENT_STORE_OP_NONE:VK_ATTACHMENT_STORE_OP_STORE));
+  assert(at[2].stencilLoadOp==VK_ATTACHMENT_LOAD_OP_LOAD);
+  assert(at[2].stencilStoreOp==(index==2?VK_ATTACHMENT_STORE_OP_NONE:VK_ATTACHMENT_STORE_OP_STORE));
+  *out=fake<VkRenderPass>(26020+index);
+  return VK_SUCCESS;
+ });
+ const auto prevDestroy=gpuDestroyRenderPass.exchange(+[](VkDevice,VkRenderPass pass,const VkAllocationCallbacks*){events.push_back(gpuHandle(pass));});
+ const auto prevBegin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
+  assert(contents==VK_SUBPASS_CONTENTS_INLINE);
+  const auto handle=gpuHandle(info->renderPass);
+  assert(info->clearValueCount==((handle==26004||handle==26021)?2u:0u));
+  events.push_back(handle);
+ });
+ const auto prevEnd=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){events.push_back(1);});
+ const auto prevBarrier=upCmdPipelineBarrier.exchange(+[](VkCommandBuffer,VkPipelineStageFlags src,VkPipelineStageFlags dst,
+     VkDependencyFlags,uint32_t count,const VkMemoryBarrier* barrier,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){
+  assert(src==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT&&dst==src&&count==1&&barrier->srcAccessMask&VK_ACCESS_MEMORY_WRITE_BIT);
+  events.push_back(2);
+ });
+ const auto prevBeginQuery=gpuCmdBeginQuery.exchange(+[](VkCommandBuffer,VkQueryPool,uint32_t,VkQueryControlFlags){});
+ const auto prevEndQuery=gpuCmdEndQuery.exchange(+[](VkCommandBuffer,VkQueryPool,uint32_t){});
+ assert(requestResumePass(dev,bind));
+ serviceResumedPasses(device,dev);
+ assert(created==3&&requestResumePass(dev,bind)); // A pass begun with NONE cannot be interrupted retroactively.
+ resourceOnCmdBeginRenderPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
+ assert(bind.preservedPass&&!requestResumePass(dev,bind));
+ const AttachmentTransferScope scope{framebuffer,bind.targets.area,bind.preservedPass};
+ for(unsigned i=0;i<2;i++){
+  gpuCmdEndRenderPass.load()(command);
+  RecordedOutputBinding{scope}.record(command);
+ }
+ resourceOnCmdEndRenderPass(command);
+ assert((events==std::vector<uintptr_t>{26021,1,2,26020,1,2,26020,1,2,26022,1}));
+ assert(!bind.targets.pass&&!bind.preservedPass&&bind.attachmentPins.size()==1);
+ dev.upload.clock+=9;
+ events.clear();
+ resourceOnCmdBeginRenderPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
+ resourceOnCmdEndRenderPass(command);
+ assert((events==std::vector<uintptr_t>{26004,1}));
+
+ for(const auto& entry:dev.resumedPasses){destroyResumedPass(device,*entry.second);}
+ assert((events==std::vector<uintptr_t>{26004,1,26020,26021,26022}));
+ tintState().commands.erase(command);
+ tintState().devices.erase(device);
+ gpuCreateRenderPass.store(prevCreate);gpuDestroyRenderPass.store(prevDestroy);
+ gpuCmdBeginRenderPass.store(prevBegin);gpuCmdEndRenderPass.store(prevEnd);upCmdPipelineBarrier.store(prevBarrier);
+ gpuCmdBeginQuery.store(prevBeginQuery);gpuCmdEndQuery.store(prevEndQuery);
+}
 static void recordedStoreTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();
@@ -2761,6 +2872,7 @@ int main(){
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
+ attachmentPreservationTrial();
  temporaryDepthSampleTrial();
  temporaryAttachmentFormatTrial();
  shaderViewportTrial();

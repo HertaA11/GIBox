@@ -21,6 +21,7 @@ struct Image {
  VkSampleCountFlagBits samples;
  uint32_t mips,layers;
  uint64_t generation;
+ bool exclusive=false;
 };
 struct View {
  VkImage image;
@@ -110,6 +111,9 @@ struct ResumePass {
   return createPass(device,&definition,nullptr,&pass);
  }
 };
+struct PreservedPasses {
+ ResumePass first, resume, final;
+};
 struct Clear {
  VkClearAttachment attachment{};
  VkClearRect rect{};
@@ -168,7 +172,7 @@ struct Catalog {
   if(info.imageType!=VK_IMAGE_TYPE_2D||info.flags||info.pNext||
      !(info.usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))return;
   images.insert_or_assign(handle,Image{info.format,{info.extent.width,info.extent.height},info.usage,info.samples,
-                                       info.mipLevels,info.arrayLayers,++generation});
+                                       info.mipLevels,info.arrayLayers,++generation,info.sharingMode==VK_SHARING_MODE_EXCLUSIVE});
  }
  void swapchain(VkSwapchainKHR handle,const VkSwapchainCreateInfoKHR& info){
   if(info.flags||info.pNext||info.imageArrayLayers!=1||!(info.imageUsage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))return;
@@ -182,7 +186,7 @@ struct Catalog {
    const auto image=handles[i];
    if(!image||std::find(swap.images.begin(),swap.images.end(),image)!=swap.images.end())continue;
    swap.images.push_back(image);
-   images.insert_or_assign(image,Image{swap.format,swap.size,swap.usage,VK_SAMPLE_COUNT_1_BIT,1,1,++generation});
+   images.insert_or_assign(image,Image{swap.format,swap.size,swap.usage,VK_SAMPLE_COUNT_1_BIT,1,1,++generation,false});
   }
  }
  void forgetSwapchain(VkSwapchainKHR handle){
@@ -337,12 +341,46 @@ struct Catalog {
   return candidate;
  }
  bool resume(const Recording& recording,ResumePass* recipe=nullptr)const{
+  return resumeRecipe(recording,recipe,false);
+ }
+ bool canPreserve(const Recording& recording)const{
+  return resumeRecipe(recording,nullptr,true);
+ }
+ bool resumePreserved(const Recording& recording,ResumePass& recipe)const{
+  return resumeRecipe(recording,&recipe,true);
+ }
+ std::optional<PreservedPasses> preserve(const Recording& recording)const{
+  PreservedPasses result;
+  if(!resumeRecipe(recording,&result.resume,true))return {};
+  result.first=result.final=result.resume;
+  const auto& original=passes.at(recording.pass).attachments;
+  for(size_t i=0;i<original.size();++i){
+   auto& first=result.first.definitions[i];
+   auto& final=result.final.definitions[i];
+   first.loadOp=original[i].loadOp;
+   first.stencilLoadOp=original[i].stencilLoadOp;
+   first.initialLayout=original[i].initialLayout;
+   final.storeOp=original[i].storeOp;
+   final.stencilStoreOp=original[i].stencilStoreOp;
+  }
+  return result;
+ }
+ private:
+ bool resumeRecipe(const Recording& recording,ResumePass* recipe,bool preserveNone)const{
   const auto found=passes.find(recording.pass);
   if(!recording.legacy||found==passes.end()||!found->second.resumeCompatible||recording.subpass)return false;
   const auto& original=found->second;
   const auto& sub=original.subpasses.front();
+  if(preserveNone){
+   const auto frame=framebuffers.find(recording.framebuffer);
+   const auto& area=recording.area;
+   if(frame==framebuffers.end()||area.offset.x||area.offset.y||
+      area.extent.width!=frame->second.size.width||area.extent.height!=frame->second.size.height)return false;
+  }
   if(recipe){*recipe={original.attachments,original.dependencies};recipe->colorCount=sub.colorCount;}
   std::array<bool,32> stored{};
+  std::array<VkImage,32> imagesInPass{};
+  bool needsPreservation=false;
   const auto attach=[&](Reference ref,std::optional<unsigned> slot,VkAttachmentReference* replacement){
    if(replacement){*replacement={ref.attachment,ref.layout};}
    if(ref.attachment==VK_ATTACHMENT_UNUSED)return true;
@@ -351,21 +389,39 @@ struct Catalog {
    const auto& desc=original.attachments[ref.attachment];
    const auto aspects=source->range.aspectMask;
    const auto main=aspects&(VK_IMAGE_ASPECT_COLOR_BIT|VK_IMAGE_ASPECT_DEPTH_BIT);
-   if(desc.flags||aspects!=imageAspects(desc.format)||(main&&desc.storeOp!=VK_ATTACHMENT_STORE_OP_STORE)||
-      ((aspects&VK_IMAGE_ASPECT_STENCIL_BIT)&&desc.stencilStoreOp!=VK_ATTACHMENT_STORE_OP_STORE))return false;
+   const bool stencil=bool(aspects&VK_IMAGE_ASPECT_STENCIL_BIT);
+   if(desc.flags||aspects!=imageAspects(desc.format))return false;
+   const auto validStore=[&](VkAttachmentStoreOp op){
+    if(op==VK_ATTACHMENT_STORE_OP_STORE)return true;
+    if(!preserveNone||op!=VK_ATTACHMENT_STORE_OP_NONE)return false;
+    needsPreservation=true;
+    return true;
+   };
+   if((main&&!validStore(desc.storeOp))||(stencil&&!validStore(desc.stencilStoreOp)))return false;
+   if(preserveNone){
+    // Each reopened pass uses the actual final layout of the interrupted pass.
+    // Exclude attachments that can be shared with an independent queue or aliased in the framebuffer.
+    const auto layout=desc.finalLayout;
+    if(!images.at(source->image).exclusive||source->samples!=VK_SAMPLE_COUNT_1_BIT||
+       std::find(imagesInPass.begin(),imagesInPass.end(),source->image)!=imagesInPass.end()||
+       (layout!=VK_IMAGE_LAYOUT_GENERAL&&layout!=ref.layout))return false;
+    imagesInPass[ref.attachment]=source->image;
+   }
    stored[ref.attachment]=true;
    if(recipe){
     auto& restored=recipe->definitions[ref.attachment];
-    if(main){restored.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
-    if(aspects&VK_IMAGE_ASPECT_STENCIL_BIT){restored.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
+    if(main){restored.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;restored.storeOp=VK_ATTACHMENT_STORE_OP_STORE;}
+    if(stencil){restored.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;restored.stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE;}
     restored.initialLayout=restored.finalLayout;
    }
    return true;
   };
   for(unsigned i=0;i<sub.colorCount;++i){if(!attach(sub.color[i],i,recipe?&recipe->color[i]:nullptr))return false;}
   return attach(sub.depth,{},recipe?&recipe->depth:nullptr)&&
-         size_t(std::count(stored.begin(),stored.end(),true))==original.attachments.size();
+         size_t(std::count(stored.begin(),stored.end(),true))==original.attachments.size()&&
+         (!preserveNone||needsPreservation);
  }
+ public:
  std::optional<Clear> clear(const Recording& recording,std::optional<unsigned> color,const std::array<float,4>& values,
                             uint8_t stencil,bool depthOnly,bool stencilOnly,const Framebuffer* replacement=nullptr)const{
   const auto current=target(recording,color,nullptr,replacement);
