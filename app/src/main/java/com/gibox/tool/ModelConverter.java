@@ -184,15 +184,14 @@ public final class ModelConverter {
         }
         return false;
     }
-    private static boolean texFxComponent(String name){return lower(name.trim()).matches("commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?");}
+    private static boolean texFxComponent(String name){return lower(name.trim()).matches("commandlist\\\\texfx\\\\(?:component(?:natlan)?|c(?:nat|n)?)(?:\\.[01])?");}
     private static boolean texFxArgument(String key){return key.matches("\\$\\\\texfx\\\\_[123]");}
     private static void componentDraw(Map<String,String> bindings,List<Draw> draws,String part){
         String prefix="$\\texfx\\"; // Namespace-qualified INI arguments, not local variant names.
-        check(bindings.containsKey(prefix+"_1"),"TexFx Component 缺少绘制数量："+part);
-        int count=Integer.parseInt(bindings.get(prefix+"_1")),start=Integer.parseInt(bindings.getOrDefault(prefix+"_2","0"));
+        int count=Integer.parseInt(bindings.getOrDefault(prefix+"_1","0")),start=Integer.parseInt(bindings.getOrDefault(prefix+"_2","0"));
         int base=Integer.parseInt(bindings.getOrDefault(prefix+"_3","0"));
-        check(count>=0&&start>=0&&base==0,"TexFx Component 绘制参数无效（仅支持 baseVertex=0）："+part);
-        if(count>0){Draw d=new Draw(part,bindings,count,start);d.bindings.put("compat:texfx-component","true");draws.add(d);}
+        check(count>=0&&start>=0,"TexFx Component 绘制参数无效："+part);
+        if(count>0){Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;d.bindings.put("compat:texfx-component","true");draws.add(d);}
         for(int i=1;i<=3;i++)bindings.remove(prefix+"_"+i);
     }
     // Captured input references are per application of a public material CommandList. These
@@ -268,9 +267,9 @@ public final class ModelConverter {
         for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
             else if(k.startsWith("resource\\gimi\\"))namedMaterialRef(bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
-            else if(texFxArgument(k)){long n=new Expr(v,vars).eval();check(n>=0&&n<=Integer.MAX_VALUE,"TexFx 绘制参数越界");bindings.put(k,Long.toString(n));}
+            else if(texFxArgument(k)){int n=drawArgument(v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
             else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
-                else if(texFxComponent(v)){componentDraw(bindings,draws,part);ini.compatibility.add("已还原 TexFx Component 的条件绘制区间；透明、发光和自定义描边使用手机原材质，未复刻 PC 着色器");}}
+                else if(texFxComponent(v)){componentDraw(bindings,draws,part);}}
             else if(k.equals("drawindexed")||k.equals("drawindexedinstanced")){
                 boolean instanced=k.equals("drawindexedinstanced");
                 boolean auto=v.equalsIgnoreCase("auto");
@@ -1526,7 +1525,9 @@ public final class ModelConverter {
         for(Draw d:L.firstDraw.values()){LogicSection own=L.byName.get(d.part);Long first=own==null?null:own.first;
             if(!keys.add(d.hash+"|"+first)){why.append(d.part).append(" 和另一个部件的 hash / match_first_index 相同，无法分开");return null;}
             Map<String,Object> b=new LinkedHashMap<>();b.put("ib",d.hash);if(hash[2]!=null)b.put(slot[2],hash[2]);
-            Map<String,Object> pass=Json.of("name",d.part,"bindings",b,"checks",Arrays.asList("vb0","vb1","vb2","ib"));if(first!=null)pass.put("call",Json.of("first_index",first));L.passes.add(pass);
+            Map<String,Object> call=Json.of("instance_count",1L,"first_instance",0L);
+            if(first!=null)call.put("first_index",first);
+            L.passes.add(Json.of("name",d.part,"bindings",b,"checks",Arrays.asList("vb0","vb1","vb2","ib"),"call",call));
             Map<String,Object> r=new LinkedHashMap<>();
             for(String f:LOGIC_FIELDS){String from=d.part,at=f;
                 if(!f.equals("ib")&&!f.startsWith("ps-t")){int k=f.equals("position")?0:f.equals("blend")?1:2;String v=d.bindings.get(streamKey(k));at=null;
@@ -1767,13 +1768,15 @@ public final class ModelConverter {
                 if(nnFix(x))log.append("已按 NNFix 识别贴图：ps-t0 为颜色图，ps-t1 为材质遮罩，不使用法线图\n");
                 else if(call.equals("commandlist\\global\\orfix\\orfix"))log.append("已按 ORFix 调用时的资源引用打包材质\n");
                 else if(MATERIAL_CALLS.containsKey(call))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap 按名称对应颜色、光照和法线贴图（").append(x).append(" 由 GIMI 提供）\n");
-                else if(call.equals("commandlist\\texfx\\t")||call.equals("commandlist\\texfx\\transparency"))
+                else if(texFxComponent(x)||call.equals("commandlist\\texfx\\t")||call.equals("commandlist\\texfx\\transparency"))
                     log.append("TexFx 命令由 Vulkan 实时 INI 处理：").append(x).append('\n');
                 else if(call.contains("\\")&&!texFxComponent(x))log.append("外部命令由实时 INI 查找公共组件：").append(x).append('\n');
                 else if(!texFxComponent(x))log.append("已忽略外部 CommandList：").append(x).append('\n');
             }
             boolean localShaderCalls=callsShader(ini);
-            boolean shaderLogic=localShaderCalls||ini.external.stream().anyMatch(call->call.contains("\\")&&!MATERIAL_CALLS.containsKey(lower(call)));
+            boolean shaderLogic=localShaderCalls||ini.external.stream().anyMatch(call->call.contains("\\")&&!MATERIAL_CALLS.containsKey(lower(call)))
+                ||ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
+                    .anyMatch(field->field!=null&&field[0].matches("(?:(?:pre|post)\\s+)?run")&&texFxComponent(field[1]));
             ini.external.clear();
             for(String note:ini.compatibility)log.append(note).append('\n');
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.

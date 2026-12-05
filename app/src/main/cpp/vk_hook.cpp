@@ -9880,9 +9880,7 @@ const LibraryPacks& loadIniLibraries(const std::string& shared,const std::string
  }
  return cached.second;
 }
-// Keep the upstream parameter commands. The T/Transparency entry points set parameters for
-// the opaque draw here; the D3D render-target program is not included.
-constexpr auto texFxTransparencyStatus="TexFx T/Transparency 仅传递实例参数，C/Component 与 BFT 的透明绘制待接入";
+constexpr auto texFxTransparencyStatus="TexFx T/Transparency、C/Component 与 BFT 已登记，透明层在可用的原生光照通道生效";
 std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPacks& libraries){
  migoto::IniSet ini;
  for(const auto& pack:libraries)for(const auto& file:pack.files){
@@ -9923,7 +9921,16 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
  source+="post run = CommandListClearInstanceValues\n";
  regexLists("GIBoxOutlineDraw",*outline);
  source+="[CommandListGIBoxEndDraw]\npost $gibox_transparency = 0\npost $back_render_supercide = 0\npost run = CommandListSetFlags\n";
- source+="[CommandListT]\n$gibox_transparency = 1\nrun = CommandListSetIV\n[CommandListTransparency]\nrun = CommandListT\n";
+ source+="[CommandListTransparecny_new]\n$gibox_transparency = 1\nrun = CommandListSetIV\n";
+ for(const auto* name:{"T","Transparency","T.0","T.1","Transparency.0","Transparency.1",
+                      "TN","TN.0","TN.1","TNat","TNat.0","TNat.1",
+                      "TransparencyNatlan","TransparencyNatlan.0","TransparencyNatlan.1"}){
+  if(const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name)){
+   source+="[CommandList"+std::string(name)+"]\n";
+   for(const auto& line:section->lines){source+=line.raw+'\n';}
+  }
+ }
+ source+=migoto::texFx::componentLists(true);
  return std::make_shared<const std::vector<migoto::IniFile>>(
   std::vector<migoto::IniFile>{{"GIBox\\TexFxEffects.ini",std::move(source),true,true}});
 }

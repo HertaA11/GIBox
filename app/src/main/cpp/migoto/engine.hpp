@@ -1627,7 +1627,11 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
  RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
  shaders(pre);
- if(regex){runList(regex->pre,pre);}
+ if(regex){
+  // These virtual TexFx slots start empty unless a public command or the MOD fills them.
+  for(const auto* slot:{"ps-t69","ps-t70"}){r.bindings.try_emplace(slot,Ref{Ref::Null,0,{}});}
+  runList(regex->pre,pre);
+ }
  for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
  r.preDraws=r.draws.size();const bool skip=r.skip;
  if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}

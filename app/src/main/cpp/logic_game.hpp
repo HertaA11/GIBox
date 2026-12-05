@@ -9,6 +9,7 @@
 // layout); their order of slot checks is an assumption about the host d3dx.ini, stated there.
 #pragma once
 #include "migoto/adapters.hpp"
+#include "migoto/tex_fx.hpp"
 #include "model.hpp"
 #include <algorithm>
 #include <map>
@@ -98,6 +99,7 @@ public:
                       const std::vector<migoto::IniFile>& libraries={},std::shared_ptr<migoto::Engine> publicScope={}):spec(s){
   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
   std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
+  if(source==Source::Replay){migoto::texFx::addComponentGeometry(files);}
   files.insert(files.end(),libraries.begin(),libraries.end());
   engine.linkPublic(std::move(publicScope));
   engine.materialCalls=spec.materialCalls;engine.load(files,source==Source::VulkanModel);engine.start(persisted);

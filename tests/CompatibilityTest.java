@@ -103,7 +103,7 @@ public final class CompatibilityTest {
         String text=GimiPatternsTest.ini("global persist $wings = 1\n","","drawindexed = 3,0,0\n","")
             .replace("drawindexed = auto\n","")
             .replace("ps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = 3,0,0\n",
-                "ps-t0 = ResourceCitlaliBodyDiffuse\nif $wings == 1\n$\\TexFx\\_1 = 3\n$\\TexFx\\_2 = 3\nrun = CommandList\\TexFx\\Component.1\nendif\n")
+                "ps-t0 = ResourceCitlaliBodyDiffuse\nif $wings == 1\n$\\TexFx\\_1 = 3\n$\\TexFx\\_2 = 3\n$\\TexFx\\_3 = -1\nrun = CommandList\\TexFx\\Component.1\nendif\n")
             +"\n[Present]\npost $wings = 1\n[Present]\nrun = CommandListMenu\n"+key+key
             +"[CommandListMenu]\nif $unknown_menu_only\nrun = CommandListMouseOnly\nendif\n";
         File archive=new File(base,"wrapper"),src=GimiPatternsTest.mod(archive,"HoHE",text),face=new File(src,"face");face.mkdirs();
@@ -125,8 +125,8 @@ public final class CompatibilityTest {
             else color|=pixel(out,m,"main")==7;
         }
         ByteBuffer ix=Fixtures.data(out,0,"indices"),positions=Fixtures.data(out,0,"positions");
-        ok(body&&color&&positions.getFloat(ix.getInt(12)*12)==5&&positions.getFloat(ix.getInt(16)*12)==4&&positions.getFloat(ix.getInt(20)*12)==3,"TexFx start offset survives vertex compaction; PNG and PC filename casing");
-        ok(log.toString().contains("重复 Present")&&log.toString().contains("重复按键")&&log.toString().contains("未复刻 PC 着色器")&&log.toString().contains("face.ini"),"compatibility decisions and limits must be visible");
+        ok(body&&color&&positions.getFloat(ix.getInt(12)*12)==4&&positions.getFloat(ix.getInt(16)*12)==3&&positions.getFloat(ix.getInt(20)*12)==2,"TexFx first index and signed base vertex survive compaction; PNG and PC filename casing");
+        ok(log.toString().contains("重复 Present")&&log.toString().contains("重复按键")&&log.toString().contains("TexFx Component 兼容转换")&&log.toString().contains("face.ini"),"compatibility decisions and limits must be visible");
         if(nativeChecker!=null){
             File replayOut=new File(base,"hohe-replay");
             StringBuilder replayLog=new StringBuilder();
@@ -134,8 +134,10 @@ public final class CompatibilityTest {
                 .core(request->runNative("--draws",request,base)),DECODE,replayLog);
             ok(Fixtures.draws(replayOut,0,Fixtures.set("$wings",0)).size()==1
                 &&Fixtures.draws(replayOut,0,Fixtures.set("$wings",1)).equals(on),
-                "core replay without TexFx must preserve the conditional Component geometry");
-            ok(replayLog.toString().contains("CitlaliBody 的公共 Component 绘制未被逻辑核心完整回放"),replayLog.toString());
+                "core replay preserves the conditional Component geometry");
+            Map<String,Object> manifest=Json.obj(Json.read(new File(replayOut,"model.json"),4L<<20),"model");
+            ok(manifest.containsKey("logic")&&!replayLog.toString().contains("未被逻辑核心完整回放"),replayLog.toString());
+            ok(new ProcessBuilder(nativeChecker,replayOut.toString()).inheritIO().start().waitFor()==0,"core replay finds packed Component variants");
         }
         // Two actual geometry INIs must never silently pick one, even when both have a face sidecar.
         GimiPatternsTest.put(src,"second.ini",text);boolean refused=false;

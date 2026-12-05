@@ -1164,7 +1164,7 @@ static void texFxLifecycleTrial(){
  const std::string root="third_party/gimi-libraries/Libraries/TexFx/";
  ms::vkhook::LibraryPacks libraries{};
  for(const auto* file:{"Config.ini","Main.ini","hic_sunt_dracones/DiffusePixelShaderRegex.ini",
-                       "hic_sunt_dracones/OutlinePixelShaderRegex.ini"}){
+                       "hic_sunt_dracones/OutlinePixelShaderRegex.ini","hic_sunt_dracones/LegacyCommands.ini"}){
   libraries[0].files.push_back({"texfx",{root+file,ms::text(root+file),true}});
  }
  const auto effects=ms::vkhook::texFxEffects(libraries);
@@ -1239,6 +1239,30 @@ x69 = x69 + 1
 x70 = -10
 drawindexed = 3, 9, 0
 x70 = 0
+[TextureOverrideComponent]
+hash = 1122334a
+handling = skip
+ib = ResourceIB
+ps-t69 = ResourceMask
+$\TexFx\alpha = 0.625
+run = CommandList\TexFx\BFT.Enable
+run = CommandList\TexFx\ForceOutline.Enable
+$\TexFx\_1 = 6
+$\TexFx\_2 = 12
+$\TexFx\_3 = -2
+run = CommandList\TexFx\C.1
+ps-t69 = null
+$\TexFx\_1 = 3
+run = CommandList\TexFx\ComponentNatlan.0
+run = CommandList\TexFx\CNat.1
+drawindexed = 3, 21, 0
+[TextureOverrideLegacyTransparency]
+hash = 1122334b
+handling = skip
+ib = ResourceIB
+$\TexFx\alpha = 0.25
+run = CommandList\TexFx\TransparencyNatlan.1
+drawindexed = 3, 0, 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1256,11 +1280,14 @@ drawindexed = 3, 0, 0
  spec.files.push_back({"","",source});
  spec.resources={{"resourceib","mesh"}};
  spec.parts["Body"]={{"ib","Body","ib"}};
- ms::LogicDriver skin(spec,{},ms::LogicDriver::Source::Live,*effects);
+ auto publicEffects=std::make_shared<migoto::Engine>();
+ publicEffects->load(*effects,true);publicEffects->start();
+ ms::LogicDriver skin(spec,{},ms::LogicDriver::Source::VulkanModel,{},publicEffects);
 
  auto observed=[](uint32_t hash,bool outline){
   migoto::DrawInfo d;d.live=true;d.shaderRegex=true;d.shaderRegexOutline=outline;
   d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(hash);
+  d.call={{"instance_count",hash==0x1122334a&&!outline?4.f:0.f},{"first_instance",7.f}};
   return d;
  };
  auto draw=[&](uint32_t hash,bool outline){
@@ -1308,6 +1335,18 @@ drawindexed = 3, 0, 0
    assert(bool(effect)==(i<3)&&effect.transparentLayer()==(i<3)&&effect.suppressLayerOutline()==(i<2));
    assert(effect.textures[0].kind==migoto::Ref::None&&effect.textures[1].kind==migoto::Ref::None);
   }
+  const auto component=draw(0x1122334a,outline);
+  assert(component.total==3&&component.pre==3&&component.instances.size()==3);
+  assert(component.instances[0].count==(outline?1u:4u)&&component.instances[0].first==7);
+  assert(component.instances[1].count==component.instances[0].count&&component.instances[1].first==7);
+  assert(component.signature.find("count=6;start=12;base=-2;")!=std::string::npos);
+  assert(component.signature.find("count=3;start=0;base=0;")!=std::string::npos);
+  assert(component.effects[0].transparency&&component.effects[0].backFace&&component.effects[0].params[3]==0.625f);
+  assert(component.effects[0].textures[0]==migoto::Ref::mod("resourcemask"));
+  assert(!component.effects[1].transparency&&!component.effects[1].backFace&&component.effects[1].params[3]==0.f);
+  assert(!component.effects[2].transparency&&component.effects[2].params[3]==0.f);
+  const auto legacy=draw(0x1122334b,outline);
+  assert(legacy.total==1&&legacy.effects[0].transparency&&legacy.effects[0].params[3]==0.25f);
  }
  const auto rejected=observed(0x11223348,true);
  {
@@ -1332,7 +1371,7 @@ drawindexed = 3, 0, 0
   assert(skin.drawLive("Body",good,&undo).total==3); // GPU planning can still reject the result.
  }
  assert(skin.value("$\\TexFx\\alpha")==0);
- std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, per-draw snapshots, FO aliases and rollback)\n";
+ std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, Component ranges and instances, draw snapshots and rollback)\n";
 }
 static void defaultLibraryPackTrial(){
  const char* path=std::getenv("GIBOX_TEST_LIBRARY_PACK");
