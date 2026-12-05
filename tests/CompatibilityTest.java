@@ -138,6 +138,19 @@ public final class CompatibilityTest {
             Map<String,Object> manifest=Json.obj(Json.read(new File(replayOut,"model.json"),4L<<20),"model");
             ok(manifest.containsKey("logic")&&!replayLog.toString().contains("未被逻辑核心完整回放"),replayLog.toString());
             ok(new ProcessBuilder(nativeChecker,replayOut.toString()).inheritIO().start().waitFor()==0,"core replay finds packed Component variants");
+
+            File vulkanOut=new File(base,"hohe-vulkan");
+            ModelConverter.Options vulkan=new ModelConverter.Options().variants(true).fallback("Body");
+            vulkan.indexedVulkan=true;
+            vulkan.transparencyCore=request->runNative("--draws",request,base);
+            replayLog.setLength(0);
+            ModelConverter.convert(src,null,vulkanOut,10000073,vulkan,DECODE,replayLog);
+            ok(Fixtures.manifest(vulkanOut).containsKey("logic")&&
+                Fixtures.draws(vulkanOut,0,Fixtures.set("$wings",0)).size()==1&&
+                Fixtures.draws(vulkanOut,0,Fixtures.set("$wings",1)).size()==2,
+                "Vulkan Component replay is available with the optional core converter disabled: "+replayLog);
+            ok(new ProcessBuilder(nativeChecker,vulkanOut.toString()).inheritIO().start().waitFor()==0,
+                "native replay finds Component variants from the dedicated Vulkan converter");
         }
         // Two actual geometry INIs must never silently pick one, even when both have a face sidecar.
         GimiPatternsTest.put(src,"second.ini",text);boolean refused=false;

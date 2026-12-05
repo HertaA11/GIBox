@@ -326,11 +326,13 @@ static void texFxTransparencySpanTrial(){
  bind.deferred->layers[0].recorded=true;
  auto resume=std::make_shared<ResumedPass>();resume->handle=fake<VkRenderPass>(1005);
  bind.isolatedPass=resume;
+ auto layer=std::make_shared<TransparencyDraw>();
+ layer->original={bind.targets.framebuffer,{},resume};layer->sides[0].output={fake<VkFramebuffer>(1006),{},resume};
+ layer->token=bind.deferred->transparency;
+ layer->sides[0].shader.pipeline=fake<VkPipeline>(1009);
  TransparencyDraw plan;
- plan.original={bind.targets.framebuffer,{},resume};plan.sides[0].output={fake<VkFramebuffer>(1006),{},resume};
- plan.token=bind.deferred->transparency;plan.range={3,6};
- plan.opaque.pipeline=fake<VkPipeline>(1007);plan.unpaired.pipeline=fake<VkPipeline>(1008);
- plan.sides[0].shader.pipeline=fake<VkPipeline>(1009);
+ plan.unpaired.pipeline=fake<VkPipeline>(1008);
+ plan.spans.push_back({{3,6},{fake<VkPipeline>(1007)},layer});
  const auto begin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo*,VkSubpassContents){});
  const auto end=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){});
  const auto descriptor=tintCmdBindDescriptorSets.exchange(+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,
@@ -351,13 +353,15 @@ static void texFxTransparencySpanTrial(){
  draws.clear();bind.deferred->transparency={};
  recordTexFxDraw(command,indexed,plan,[]{});
  assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
- draws.clear();bind.deferred->transparency=plan.token;
- auto request=std::make_shared<TransparencyDraw>(plan);
+ draws.clear();bind.deferred->transparency=layer->token;
+ auto request=std::make_shared<TransparencyDraw>(*layer);
  request->requestRecorded=std::make_shared<bool>(false);
  TextureDraw independent;independent.transparencyOnly=true;independent.transparency=request;
  independent.originalPipeline=plan.unpaired.pipeline;
  TextureDraw ordinary;ordinary.pipeline=ordinary.originalPipeline=plan.unpaired.pipeline;
- auto paired=ordinary;paired.transparency=request;paired.pipeline=plan.opaque.pipeline;
+ auto covered=std::make_shared<TransparencyDraw>(plan);
+ covered->spans.front().layer=request;
+ auto paired=ordinary;paired.transparency=covered;
  const ms::vkcap::RenderDraw different{true,9,4,60,7,-1};
  std::vector<TextureExecution::Pass> passes;
  passes.emplace_back(TextureExecution::Graphics{different,ordinary,{}});
@@ -371,10 +375,33 @@ static void texFxTransparencySpanTrial(){
  draws.clear();*request->requestRecorded=false;
  recordTexturePass(command,indexed,paired,true);
  assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
+ auto second=std::make_shared<TransparencyDraw>(*layer);
+ second->requestRecorded=std::make_shared<bool>(true);
+ covered->spans={{ {0,3},{fake<VkPipeline>(1007)},request },
+                 { {6,3},{fake<VkPipeline>(1010)},second }};
+ draws.clear();
+ recordTexturePass(command,indexed,paired,true);
+ assert((draws==std::vector<std::array<int,6>>{{1008,6,4,21,-1,7},{1010,3,4,27,-1,7},{1008,3,4,30,-1,7}}));
+ *request->requestRecorded=true;
+ draws.clear();
+ TextureExecution shaderOnly;
+ static_cast<TextureDraw&>(shaderOnly)=paired;
+ auto& counters=T().renderDraws;
+ shaderOnly.profile=unsigned(counters.size());
+ counters.emplace_back(0);
+ assert(executeTextureDraw(command,indexed,shaderOnly));
+ assert(counters.back().load()==1);
+ counters.pop_back();
+ assert((draws==std::vector<std::array<int,6>>{{1007,3,4,21,-1,7},{1008,3,4,24,-1,7},
+                                             {1010,3,4,27,-1,7},{1008,3,4,30,-1,7}}));
+ covered->spans.back().range.offset=2;
+ draws.clear();
+ recordTexturePass(command,indexed,paired,true);
+ assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
  state.commands.erase(command);state.devices.erase(device);
  gpuCmdBeginRenderPass=begin;gpuCmdEndRenderPass=end;upCmdPipelineBarrier=barrier;
  tintCmdBindDescriptorSets=descriptor;tintCmdBindPipeline=pipelineCall;cmdDrawIndexed=drawCall;
- std::cout<<"Vulkan TexFx range: PASS (ordered independent request, paired subrange, no duplicate layer and original coverage fallback)\n";
+ std::cout<<"Vulkan TexFx range: PASS (ordered layer requests, multiple paired ranges, independent fallback)\n";
 }
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
@@ -1451,6 +1478,31 @@ ps-t0 = ResourceMask
 drawindexed = 3, 0, 0
 vb0 = ResourceIndependentIB
 drawindexed = 3, 3, 0
+[TextureOverrideSeveralLayers]
+hash = 11223352
+handling = skip
+ib = ResourceIB
+ps-t69 = ResourceMask
+$\TexFx\alpha = 0.5
+$\TexFx\_1 = 12
+$\TexFx\_2 = 3
+$\TexFx\_3 = 0
+run = CommandList\TexFx\BFT.Disable
+run = CommandList\TexFx\T
+$\TexFx\alpha = 0.5
+$\TexFx\_1 = 3
+$\TexFx\_2 = 6
+run = CommandList\TexFx\BFT.Enable
+run = CommandList\TexFx\T
+$\TexFx\alpha = 0.5
+$\TexFx\_1 = 3
+$\TexFx\_2 = 18
+run = CommandList\TexFx\BFT.Disable
+run = CommandList\TexFx\T
+drawindexed = 24, 0, 0
+$\TexFx\_1 = 0
+$\TexFx\_2 = 0
+$\TexFx\_3 = 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1494,10 +1546,7 @@ drawindexed = 3, 0, 0
    assert(packed.effects[i].textures==raw.draws[i].shaderRegex.textures);
    assert(packed.effects[i].transparency==raw.draws[i].shaderRegex.transparency);
    assert(packed.effects[i].backFace==raw.draws[i].shaderRegex.backFace);
-   assert(packed.effects[i].transparencyRequest==raw.draws[i].shaderRegex.transparencyRequest);
-   const auto span=packed.effects[i].transparencySpan,other=raw.draws[i].shaderRegex.transparencySpan;
-   assert(bool(span)==bool(other));
-   if(span){assert(span->offset==other->offset&&span->count==other->count);}
+   assert(packed.effects[i].transparencyMatches==raw.draws[i].shaderRegex.transparencyMatches);
   }
   undo.commit();
   return packed;
@@ -1544,10 +1593,20 @@ drawindexed = 3, 0, 0
   assert(legacy.total==1&&legacy.effects[0].transparency&&legacy.effects[0].params[3]==0.25f);
   const auto range=draw(0x1122334c,outline);
   assert(range.total==3&&range.effects[0].transparency&&range.effects[0].backFace);
-  assert(range.effects[0].transparencySpan&&range.effects[0].transparencySpan->offset==3&&range.effects[0].transparencySpan->count==6);
+  using Match=migoto::ShaderRegexInputs::TransparencyMatch;
+  assert((range.effects[0].transparencyMatches==std::vector<Match>{{{3,6},0,false,true}}));
   assert(!range.effects[1].transparency&&!range.effects[2].transparency);
   const auto shader=draw(0x1122334d,false);
   assert(shader.total==1&&shader.effects[0].transparency&&shader.effects[0].params[3]==0.375f);
+ }
+ {
+  using Match=migoto::ShaderRegexInputs::TransparencyMatch;
+  const auto ranges=draw(0x11223352,false);
+  assert(ranges.total==1&&ranges.texFxRequests.size()==3);
+  const std::vector<Match> expected{{{3,3},0,false,false},{{6,3},1,false,true},
+                                    {{9,6},0,false,false},{{18,3},2,false,false}};
+  assert(ranges.effects.front().transparencyMatches==expected);
+  assert(ranges.texFxRequests[0].pairedDraws==2&&ranges.texFxRequests[1].pairedDraws==1&&ranges.texFxRequests[2].pairedDraws==1);
  }
  {
   const auto actual=observed(0x1122334e,false);
@@ -1572,7 +1631,8 @@ drawindexed = 3, 0, 0
   const auto candidate=engine.draw(input);
   assert(candidate.texFxRequests.size()==1&&candidate.texFxRequests[0].pairedDraws==1);
   const auto& paired=candidate.draws[0].shaderRegex;
-  assert(paired.transparency&&paired.transparencyRequest==0&&paired.confirmTransparencyMaterial);
+  assert(paired.transparency&&paired.transparencyMatches.size()==1&&paired.transparencyMatches[0].request==0&&
+         paired.transparencyMatches[0].confirmMaterial);
   assert(!candidate.draws[1].shaderRegex.transparency); // A different vertex input cannot be paired.
   assert(candidate.texFxRequests[0].draw.bindings.at("ps-t0")==migoto::Ref::mod("resourceoutline"));
   assert(candidate.draws[0].bindings.at("ps-t0")==migoto::Ref::mod("resourcemask"));
@@ -1580,7 +1640,8 @@ drawindexed = 3, 0, 0
   exact.draw.bindings=reference.draws[0].bindings;
   reference.texFxRequests.insert(reference.texFxRequests.begin(),std::move(exact));
   migoto::pairTexFxTransparency(reference,input);
-  assert(reference.draws[0].shaderRegex.transparencyRequest==0&&!reference.draws[0].shaderRegex.confirmTransparencyMaterial);
+  const auto& matches=reference.draws[0].shaderRegex.transparencyMatches;
+  assert(matches.size()==1&&matches[0].request==0&&!matches[0].confirmMaterial);
   assert(reference.texFxRequests[0].pairedDraws==1&&!reference.texFxRequests[1].pairedDraws);
 
   auto layer=std::make_shared<TransparencyDraw>();

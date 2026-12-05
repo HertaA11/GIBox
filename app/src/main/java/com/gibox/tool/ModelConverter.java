@@ -1483,6 +1483,13 @@ public final class ModelConverter {
         }
         return null;
     }
+    private static boolean usesTexFxComponent(Ini ini,File src)throws Exception{
+        for(File file:logicSet(ini,src))for(String raw:ModConfig.source(file).split("\\R")){
+            String[] command=kv(clean(raw));
+            if(command!=null&&command[0].matches("(?:(?:pre|post)\\s+)?run")&&texFxComponent(command[1]))return true;
+        }
+        return false;
+    }
     /** One draw as the comparison sees it: the part, its range and the file of every field. */
     private static String drawText(Draw d,Map<String,Resource> rs){StringBuilder t=new StringBuilder(d.part).append(" count=").append(d.count<0?"auto":Integer.toString(d.count)).append(" start=").append(d.start);
         String[] names={"ib","position","blend","texcoord"};String[] keys={"ib",streamKey(0),streamKey(1),streamKey(2)};
@@ -2108,6 +2115,7 @@ public final class ModelConverter {
          *  draws; null: the converter's own evaluation, as before. */
         public CoreDraws core=null;
         CoreDraws transparencyCore;
+        Rehearsal transparencyRehearsal;
         public Options core(CoreDraws c){core=c;return this;}
         public String mapping="",fallback=null,sourcePath=null,sourceSignature=null;public File ini=null;
         /** The INI scheme to convert when the mod folder holds several model INIs. */
@@ -2166,7 +2174,10 @@ public final class ModelConverter {
         else{check(Characters.isScene(id)||(id>=10000000&&id<=10001999),"角色 ID 越界");bones=bones(boneDir,id);}Map<String,String> map=new LinkedHashMap<>();
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
         deviceParts(ini,bones,map,o,log);
-        Animation animation;String driven=null;try{animation=Animation.parse(ini,src,o.rehearsal);}catch(Driven d){animation=null;driven=d.getMessage();}
+        boolean componentReplay=o.indexedVulkan&&o.core==null&&o.transparencyCore!=null&&usesTexFxComponent(ini,src);
+        Rehearsal rehearsal=o.rehearsal;
+        if(rehearsal==null&&componentReplay){rehearsal=o.transparencyRehearsal;}
+        Animation animation;String driven=null;try{animation=Animation.parse(ini,src,rehearsal);}catch(Driven d){animation=null;driven=d.getMessage();}
         if(animation!=null){check(!o.gpuScene,"场景逐帧网格仍需要内置目标");return convertAnimation(ini,src,bones,map,dest,id,o,decoder,log,animation);}
         // Variants: every assignment of the variables that an if of a drawing section reads (not the ones only key or
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
@@ -2201,6 +2212,7 @@ public final class ModelConverter {
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
         try{
             if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
+            else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
             memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&driven==null;
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
             packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
@@ -2258,7 +2270,9 @@ public final class ModelConverter {
             // A program that follows the game: every outfit its draws can show is converted, and the logic core picks
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
-                log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换；打开实验开关“逻辑核心驱动”时，进游戏由逻辑核心按真实时间和 App 里的按键选择款式；关闭时按款式表手动切换。原因：").append(driven).append('\n');}
+                log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换。")
+                    .append("有实时 INI 记录时，Vulkan 自动按游戏时序和按键选择款式；Unity 由“Unity 逻辑核心驱动”开关控制。原因：")
+                    .append(driven).append('\n');}
             boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
                 .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
                     field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));

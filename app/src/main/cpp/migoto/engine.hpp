@@ -166,13 +166,20 @@ struct DrawInfo {
 };
 struct ShaderRegexInputs {
  struct IndexSpan {uint32_t offset=0,count=0;};
+ struct TransparencyMatch {
+  IndexSpan range;
+  size_t request;
+  bool confirmMaterial,backFace;
+  bool operator==(const TransparencyMatch& other)const{
+   return range.offset==other.range.offset&&range.count==other.range.count&&request==other.request&&
+          confirmMaterial==other.confirmMaterial&&backFace==other.backFace;
+  }
+ };
  std::array<Ref,2> textures{};
  // Two vec4 rows in the Vulkan uniform block, indexed as INI params 69 and 70.
  std::array<float,8> params{0,1,1,0,0,0,0,0};
  bool transparency=false,backFace=false;
- std::optional<IndexSpan> transparencySpan{};
- std::optional<size_t> transparencyRequest{};
- bool confirmTransparencyMaterial=false;
+ std::vector<TransparencyMatch> transparencyMatches{};
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -1668,7 +1675,8 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
   const auto actual=texFxIndexedRange(draw,caller);
   if(!actual||!actual->indexed||!actual->count||!actual->instances)return;
   struct Match {DrawResult::TransparencyRequest* request=nullptr;uint32_t first=0;uint64_t end=0;bool confirm=false;};
-  Match match;
+  std::vector<Match> matches;
+  std::vector<uint64_t> boundaries;
   for(auto it=result.texFxRequests.rbegin();it!=result.texFxRequests.rend();++it){
    auto& request=*it;
    const auto& layer=request.draw;
@@ -1682,18 +1690,32 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
    const auto first=std::max(wanted->first,actual->first);
    const auto end=std::min(uint64_t(wanted->first)+wanted->count,uint64_t(actual->first)+actual->count);
    if(end<=first)continue;
-   if(!differs){match={&request,first,end,false};break;}
-   if(!match.request){match={&request,first,end,true};}
+   matches.push_back({&request,first,end,differs});
+   boundaries.push_back(first);
+   boundaries.push_back(end);
   }
-  if(!match.request)return;
+  if(matches.empty())return;
+  // Exact bindings take precedence over tentative packed-material matches.
+  // Within each group preserve the latest compatible INI call for each range.
+  std::stable_partition(matches.begin(),matches.end(),[](const auto& match){return !match.confirm;});
+  std::sort(boundaries.begin(),boundaries.end());
+  boundaries.erase(std::unique(boundaries.begin(),boundaries.end()),boundaries.end());
+  auto& paired=input.transparencyMatches;
+  for(size_t i=1;i<boundaries.size();++i){
+   const auto first=boundaries[i-1],end=boundaries[i];
+   const auto match=std::find_if(matches.begin(),matches.end(),[&](const auto& item){return item.first<=first&&item.end>=end;});
+   if(match==matches.end())continue;
+   const size_t request=match->request-result.texFxRequests.data();
+   const auto offset=uint32_t(first-actual->first),count=uint32_t(end-first);
+   if(!paired.empty()&&paired.back().request==request&&paired.back().range.offset+paired.back().range.count==offset){
+    paired.back().range.count+=count;
+   }else{
+    paired.push_back({{offset,count},request,match->confirm,match->request->draw.shaderRegex.backFace});
+    ++match->request->pairedDraws;
+   }
+  }
   input.transparency=true;
-  input.backFace=match.request->draw.shaderRegex.backFace;
-  input.transparencyRequest=size_t(match.request-result.texFxRequests.data());
-  input.confirmTransparencyMaterial=match.confirm;
-  if(match.first!=actual->first||match.end!=uint64_t(actual->first)+actual->count){
-   input.transparencySpan=ShaderRegexInputs::IndexSpan{match.first-actual->first,uint32_t(match.end-match.first)};
-  }
-  ++match.request->pairedDraws;
+  input.backFace=paired.front().backFace;
  };
  for(size_t i=0;i<result.draws.size();i++){
   auto& draw=result.draws[i];pair(draw,draw.shaderRegex,i,i>=result.preDraws);
