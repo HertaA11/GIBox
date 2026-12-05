@@ -108,6 +108,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_3);
   shader.setAutoMapLocations(true);
   shader.setHlslIoMapping(true);
+  if(stage==0){shader.setInvertY(true);}
   if(stage==2){
    // D3D uses separate register spaces for SRV, UAV, constant buffers and samplers.
    shader.setShiftBinding(glslang::EResUav,256);

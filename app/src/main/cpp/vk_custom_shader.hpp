@@ -183,6 +183,7 @@ inline void checkBindings(const Interface& shader,const Interface& game,VkShader
 struct Stage {
  std::vector<uint32_t> code;
  Interface bindings;
+ bool positiveViewport=false;
  std::shared_ptr<std::atomic<size_t>> capturedBytes;
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };
@@ -448,6 +449,7 @@ struct Graphics {
  std::vector<VkPipelineColorBlendAttachmentState> blends;
  VkPipelineDynamicStateCreateInfo dynamic{};
  std::vector<VkDynamicState> dynamicStates;
+ bool dynamicViewport=false,dynamicViewportCount=false;
 
  template<class T>static bool copy(std::vector<T>& out,const T* values,size_t count,size_t max){
   if(count>max)return false;
@@ -504,6 +506,8 @@ struct Graphics {
   if(out->viewport.pScissors&&!copy(out->scissors,out->viewport.pScissors,out->viewport.scissorCount,32))return {};
   if(out->samples.pSampleMask&&!copy(out->sampleMask,out->samples.pSampleMask,(unsigned(out->samples.rasterizationSamples)+31)/32,2))return {};
   out->vertex.pVertexBindingDescriptions=nullptr;out->vertex.pVertexAttributeDescriptions=nullptr;
+  out->dynamicViewportCount=std::find(out->dynamicStates.begin(),out->dynamicStates.end(),VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)!=out->dynamicStates.end();
+  out->dynamicViewport=out->dynamicViewportCount||std::find(out->dynamicStates.begin(),out->dynamicStates.end(),VK_DYNAMIC_STATE_VIEWPORT)!=out->dynamicStates.end();
   out->viewport.pViewports=nullptr;out->viewport.pScissors=nullptr;out->samples.pSampleMask=nullptr;
   out->blend.pAttachments=nullptr;out->dynamic.pDynamicStates=nullptr;
   out->state.sType=p.sType;out->state.layout=p.layout;out->state.renderPass=p.renderPass;out->state.subpass=p.subpass;
@@ -534,6 +538,8 @@ struct Variant {
  unsigned set=0;
  std::vector<ExtraBinding> extra{};
  unsigned regexChannels=0;
+ unsigned positiveViewports=0;
+ bool viewportWithCount=false;
 };
 inline bool regexHdr(const std::vector<VkFormat>& color){
  return color.size()==1&&color[0]==VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -995,6 +1001,19 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   auto input=game.vertex;input.pVertexBindingDescriptions=game.bindings.data();input.pVertexAttributeDescriptions=game.attributes.data();
   auto viewport=game.viewport;viewport.pViewports=game.viewports.empty()?nullptr:game.viewports.data();
+  std::vector<VkViewport> corrected;
+  if(vertex&&vertex->positiveViewport){
+   if(dynamic({VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT})){added.setup.viewportWithCount=true;}
+   else if(dynamic({VK_DYNAMIC_STATE_VIEWPORT})){
+    require(viewport.viewportCount&&viewport.viewportCount<=32,"动态视口数量超出支持范围");
+    added.setup.positiveViewports=viewport.viewportCount;
+   }else{
+    require(game.viewports.size()==viewport.viewportCount&&viewport.viewportCount,"缺少原版静态视口");
+    corrected=game.viewports;
+    for(auto& value:corrected){if(value.height<0){value.y+=value.height;value.height=-value.height;}}
+    viewport.pViewports=corrected.data();
+   }
+  }
   viewport.pScissors=game.scissors.empty()?nullptr:game.scissors.data();
   auto dyn=game.dynamic;dyn.pDynamicStates=game.dynamicStates.data();
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();

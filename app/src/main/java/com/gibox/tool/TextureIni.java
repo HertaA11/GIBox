@@ -1,5 +1,6 @@
 package com.gibox.tool;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -262,7 +263,13 @@ final class TextureIni {
                     Files.write(new File(dir,file).toPath(),code);
                     java.util.zip.CRC32 crc=new java.util.zip.CRC32();
                     crc.update(code);
-                    stages.add(Json.of("section",section.getKey(),"stage",stage.getKey(),"file",file,"bytes",code.length,"crc32",crc.getValue()));
+                    Map<String,Object> output=Json.of("section",section.getKey(),"stage",stage.getKey(),"file",file,"bytes",code.length,"crc32",crc.getValue());
+                    if(stage.getKey().equals("vs")){
+                        try(DataInputStream source=new DataInputStream(Files.newInputStream(stage.getValue().toPath()))){
+                            if(source.readInt()!=0x03022307)output.put("positiveViewport",true);
+                        }
+                    }
+                    stages.add(output);
                     bytes+=code.length;
                     log.append("vulkan-shader-compiled ").append(label).append(" ").append(code.length).append(" 字节\n");
                 }catch(Exception|LinkageError e){

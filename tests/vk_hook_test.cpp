@@ -114,6 +114,40 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void shaderViewportTrial(){
+ const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
+ const std::array<VkViewport,2> mixed{negative,positive};
+ RecordedViewports command;
+ customShader::Variant fixed;fixed.positiveViewports=2;
+ ShaderViewports missing;
+ assert(missing.prepare(fixed,command));
+ command.set(1,1,&positive,nullptr);
+ assert(missing.prepare(fixed,command));
+ command.set(0,1,&negative,nullptr);
+ static std::vector<std::pair<float,float>> changes;
+ changes.clear();
+ const auto old=tintCmdSetViewport.exchange(+[](VkCommandBuffer,uint32_t first,uint32_t n,const VkViewport* v){
+  assert(first==0&&n==2&&v[0].x==2&&v[0].width==8&&v[0].minDepth==0.25f&&v[0].maxDepth==0.75f&&v[1].height==25);
+  changes.emplace_back(v[0].y,v[0].height);
+ });
+ ShaderViewports update;
+ assert(!update.prepare(fixed,command));update.apply({},true);update.apply({},false);
+ assert((changes==std::vector<std::pair<float,float>>{{11,16},{27,-16}}));
+ command.set(0,1,&positive,nullptr);
+ ShaderViewports unchanged;
+ assert(!unchanged.prepare(fixed,command)&&unchanged.positive.empty());
+ customShader::Variant dynamic;dynamic.viewportWithCount=true;
+ assert(unchanged.prepare(dynamic,command));
+ static unsigned extCalls;
+ extCalls=0;
+ command.set(0,2,mixed.data(),+[](VkCommandBuffer,uint32_t n,const VkViewport* v){
+  assert(n==2&&v[0].height==(extCalls?-16:16));++extCalls;
+ });
+ ShaderViewports counted;
+ assert(!counted.prepare(dynamic,command));counted.apply({},true);counted.apply({},false);
+ assert(extCalls==2);
+ tintCmdSetViewport=old;
+}
 static void temporaryDepthSampleTrial(){
  TintDevice device{};
  TintCmd command{};
@@ -2117,6 +2151,7 @@ int main(){
  attachmentFallbackTrial();
  attachmentTargetTrial();
  temporaryDepthSampleTrial();
+ shaderViewportTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();

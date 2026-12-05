@@ -87,7 +87,7 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateShaderModule) X(DestroyShaderModule) X(CreateGraphicsPipelines) X(DestroyPipeline) \
  X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(FreeDescriptorSets) X(ResetDescriptorPool) X(DestroyDescriptorPool) \
  X(AllocateCommandBuffers) X(FreeCommandBuffers) X(ResetCommandBuffer) X(ResetCommandPool) X(DestroyCommandPool) X(DestroyDevice) \
- X(CmdBindPipeline) X(CmdBindDescriptorSets)
+ X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdSetViewport)
 #define UPLOAD_HOOKS(X) X(CreateDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(CreateCommandPool) X(QueueSubmit)
 #define UPLOAD_API(X) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceFormatProperties) X(GetPhysicalDeviceImageFormatProperties) X(GetPhysicalDeviceProperties) \
  X(CreateImage) X(GetImageMemoryRequirements) X(BindImageMemory) X(AllocateMemory) X(FreeMemory) X(CreateBuffer) X(DestroyBuffer) \
@@ -108,6 +108,8 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
+TINT_DECLARE(CmdSetViewportWithCount)
+TINT_DECLARE(CmdSetViewportWithCountEXT)
 TINT_DECLARE(CreateDescriptorPool)
 TINT_DECLARE(UpdateDescriptorSetWithTemplate)
 std::atomic<PFN_vkUpdateDescriptorSetWithTemplate> tintUpdateDescriptorSetWithTemplateKHR{nullptr};
@@ -321,6 +323,21 @@ struct CommandPins {
 uint64_t commandPinsRevision=1; // guarded by TintState::mutex
 uint64_t geometryRevision=1;
 struct ResumedPass;
+std::atomic<bool> trackShaderViewports{false};
+struct RecordedViewports {
+ std::vector<VkViewport> values;
+ uint32_t known=0,count=0;
+ PFN_vkCmdSetViewportWithCount countSetter=nullptr;
+ void set(uint32_t first,uint32_t n,const VkViewport* source,PFN_vkCmdSetViewportWithCount setter){
+  countSetter=setter;
+  if(setter){known=0;}
+  count=setter?n:0;
+  if(!source||!n||first>=32||n>32-first){known=count=0;return;}
+  if(values.size()<first+n){values.resize(first+n);}
+  std::copy_n(source,n,values.begin()+first);
+  known|=(UINT32_MAX>>(32-n))<<first;
+ }
+};
 struct TintCmd {
  VkCommandPool pool{};VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
  VkPipelineLayout sampledLayout{};std::array<VkDescriptorSet,8> sampledSets{};
@@ -347,6 +364,7 @@ struct TintCmd {
  bool conditionalRendering=false;
  uint32_t openQueries=0;
  bool queryStateUnknown=false;
+ RecordedViewports recordedViewports{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
@@ -2435,7 +2453,12 @@ VkPipeline queueShaderPipeline(TintDevice& device,VkPipeline original,std::vecto
  ShaderPipelines::Key key{original,{},target?std::optional(target->layout):std::nullopt};
  auto& versions=std::get<1>(key);
  versions.reserve(stack.size());
- for(const auto& shader:stack){versions.push_back(shader->version);}
+ for(const auto& shader:stack){
+  versions.push_back(shader->version);
+  if(shader->vertex&&shader->vertex->positiveViewport&&!trackShaderViewports.load(std::memory_order_relaxed)){
+   trackShaderViewports.store(true,std::memory_order_relaxed);
+  }
+ }
  if(auto cached=shaders.cached.find(key);cached!=shaders.cached.end()){
   if(cached->second.source!=recipe->second){reason="原始 Vulkan 管线正在更新";return {};}
   cached->second.used=device.upload.clock;
@@ -3516,6 +3539,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
   auto parent=state.commands.find(command);if(parent==state.commands.end())return;
   auto& to=parent->second.second;
   // Core secondary execution leaves the primary compute state undefined.
+  to.recordedViewports={};
   to.compute={};to.computeLayout={};to.computeSets={};
   to.computeRestoreLayout={};to.computeRestoreRecipe.reset();to.computeRestoreSets={};
   to.computeRestoreOffsets={};to.computeRestoreUnknown=false;
@@ -3532,11 +3556,37 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
   }
  });
 }
+void rememberViewports(VkCommandBuffer command,uint32_t first,uint32_t n,const VkViewport* viewports,PFN_vkCmdSetViewportWithCount setter){
+ if(!trackShaderViewports.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found!=state.commands.end()){found->second.second.recordedViewports.set(first,n,viewports,setter);}
+ });
+}
+void tintOnCmdSetViewport(VkCommandBuffer c,uint32_t first,uint32_t n,const VkViewport* values){
+ tintCmdSetViewport.load()(c,first,n,values);rememberViewports(c,first,n,values,nullptr);
+}
+void tintOnCmdSetViewportWithCount(VkCommandBuffer c,uint32_t n,const VkViewport* values){
+ const auto set=tintCmdSetViewportWithCount.load();set(c,n,values);rememberViewports(c,0,n,values,set);
+}
+void tintOnCmdSetViewportWithCountEXT(VkCommandBuffer c,uint32_t n,const VkViewport* values){
+ const auto set=tintCmdSetViewportWithCountEXT.load();set(c,n,values);rememberViewports(c,0,n,values,set);
+}
 void tintOnCmdBindPipeline(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipeline pipe){
  if(T().gpuEnabled()&&(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||bp==VK_PIPELINE_BIND_POINT_COMPUTE))
   T().bindPipeline(gpuHandle(c),bp==VK_PIPELINE_BIND_POINT_COMPUTE,gpuHandle(pipe));
  tintCmdBindPipeline.load()(c,bp,pipe);if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||(bp==VK_PIPELINE_BIND_POINT_COMPUTE&&(T().skinnedModel||T().renderTextures)))tintObserve([&](auto& s){auto i=s.commands.find(c);if(i!=s.commands.end()){
-  auto& cmd=i->second.second;if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS)cmd.pipeline=pipe;else cmd.compute=pipe;}});
+  auto& cmd=i->second.second;
+  if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS){
+   cmd.pipeline=pipe;
+   auto& views=cmd.recordedViewports;
+   if(views.known){
+    const auto& pipelines=s.devices.at(i->second.first).shaders.originals;
+    const auto source=pipelines.find(pipe);
+    if(source==pipelines.end()||!source->second->dynamicViewport){views.known=views.count=0;}
+    else if(!source->second->dynamicViewportCount){views.count=0;}
+   }
+  }else{cmd.compute=pipe;}}});
 }
 void rememberComputeBindings(TintCmd& cmd,const ShaderPipelines& shaders,VkPipelineLayout layout,uint32_t first,uint32_t n,
                              const VkDescriptorSet* sets,uint32_t offsetCount,const uint32_t* offsets){
@@ -4573,6 +4623,33 @@ struct ParameterUpdate {
   barrier(command,transfer,all,0,0,nullptr,0,nullptr,1,&layout);
  }
 };
+struct ShaderViewports {
+ std::vector<VkViewport> original,positive;
+ PFN_vkCmdSetViewportWithCount countSetter=nullptr;
+ const char* prepare(const customShader::Variant& shader,const RecordedViewports& command){
+  const bool withCount=shader.viewportWithCount;
+  countSetter=withCount?command.countSetter:nullptr;
+  if(!withCount&&!shader.positiveViewports)return nullptr;
+  const auto n=withCount?command.count:shader.positiveViewports;
+  if(!n||n>32||(command.known&(UINT32_MAX>>(32-n)))!=(UINT32_MAX>>(32-n)))return "HLSL VS 的动态视口尚未完整记录";
+  const auto end=command.values.begin()+n;
+  if(std::none_of(command.values.begin(),end,[](const auto& v){return v.height<0;}))return nullptr;
+  if(withCount?!countSetter:!tintCmdSetViewport.load()){
+   return "缺少恢复 Vulkan 动态视口的命令";
+  }
+  original.assign(command.values.begin(),end);
+  positive=original;
+  for(auto& v:positive){if(v.height<0){v.y+=v.height;v.height=-v.height;}}
+  return nullptr;
+ }
+ void apply(VkCommandBuffer command,bool mod)const{
+  const auto& views=mod?positive:original;
+  if(views.empty())return;
+  const auto n=uint32_t(views.size());
+  if(countSetter){countSetter(command,n,views.data());}
+  else{tintCmdSetViewport.load()(command,0,n,views.data());}
+ }
+};
 struct TextureDraw {
  struct Binding {
   uint32_t index;VkDescriptorSet original,replacement;TintViews views;TintSamplers samplers;TintBuffers buffers;
@@ -4593,6 +4670,7 @@ struct TextureDraw {
  std::optional<IndexBinding> index;
  std::vector<FirstImage> firstImages;
  std::optional<ParameterUpdate> parameters{};
+ ShaderViewports viewports{};
  unsigned profile=0,ui=0;
  bool skip=false,originalIni=false;
 };
@@ -6804,6 +6882,11 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      }
     }
     if(!bindings->pipeline&&variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
+    if(shader){
+     if(const auto* error=bindings->viewports.prepare(shader->variant,bind.recordedViewports)){
+      reason=error;reject(issued.where+" "+issued.line);return;
+     }
+    }
     TextureExecution::Graphics graphics{*replay,std::move(*bindings),{}};
     if(graphics.bindings.parameters){
      auto& scope=graphics.parameterScope.emplace();
@@ -6898,6 +6981,7 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
   }
  };
  if(plan.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.pipeline);}
+ plan.viewports.apply(command,true);
  bindTextureDraw(command,plan,true);
  bindVertices(true);
  if(plan.index){cmdBindIndexBuffer.load()(command,gpuHandle(plan.index->replacement),0,plan.index->replacementType);}
@@ -6908,6 +6992,7 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
                                    plan.index->originalSize,plan.index->originalRange);}
  bindVertices(false);
  if(plan.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
+ plan.viewports.apply(command,false);
  noteTextureDraw(command,plan);
 }
 void recordComputeDispatch(VkCommandBuffer command,const TextureExecution::Dispatch& pass,const TextureExecution::ComputeRestore& native){
@@ -7604,6 +7689,8 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
  if(T().tintHooks||T().gpuEnabled()){
 #define TINT_WRAP(F) if(n=="vk" #F)return wrap(tint##F,real,&tintOn##F);
   TINT_FUNCTIONS(TINT_WRAP)
+  TINT_WRAP(CmdSetViewportWithCount)
+  TINT_WRAP(CmdSetViewportWithCountEXT)
   TINT_WRAP(UpdateDescriptorSetWithTemplate)
   TINT_WRAP(UpdateDescriptorSetWithTemplateKHR)
 #undef TINT_WRAP
@@ -7725,6 +7812,7 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
    const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
    customShader::useTypedBufferViewFormats(module->code);
    module->bindings=customShader::reflect(module->code,"main",kind);
+   module->positiveViewport=stage=="vs"&&row.at("positiveViewport").type==Json::Bool&&row.at("positiveViewport").boolean;
    require(result.emplace(std::make_pair(section,stage),std::move(module)).second,"SPIR-V 阶段重复");
    total+=bytes;
   }catch(const std::exception& ex){errors.push_back("着色器 "+texdiag::str(row,"section")+"："+ex.what());}
@@ -9478,6 +9566,8 @@ bool install(std::string& detail){
   TINT_FUNCTIONS(TINT_LOAD)
   TINT_LOAD(CreateDescriptorPool)
 #undef TINT_LOAD
+  get(tintCmdSetViewportWithCount,"vkCmdSetViewportWithCount");
+  get(tintCmdSetViewportWithCountEXT,"vkCmdSetViewportWithCountEXT");
   get(tintUpdateDescriptorSetWithTemplate,"vkUpdateDescriptorSetWithTemplate");
   get(tintUpdateDescriptorSetWithTemplateKHR,"vkUpdateDescriptorSetWithTemplateKHR");
   if(!vkcap::tracker().paimonTextureMod.empty()||vkcap::tracker().allSkins||vkcap::tracker().renderTextures){

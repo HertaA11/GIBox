@@ -231,13 +231,14 @@ def package(output):
                         "--shift-sampler-binding", "768"] if stage == "cs" else []
             subprocess.run([compiler, "-D", "-V", "--target-env", "vulkan1.1", "-e", "main",
                             "--auto-map-locations", "--hlsl-iomap", f"-D{macro}=1", *bindings,
+                            *(["--invert-y"] if stage == "vs" else []),
                             f"-I{source.parent}", f"-I{ROOT}", "-S", gl_stage, "-o", str(dest), str(source)], check=True)
             subprocess.run([validator, "--target-env", "vulkan1.1", str(dest)], check=True)
             code = dest.read_bytes()
             if not 20 <= len(code) <= (4 << 20) or len(code) % 4 or code[:4] != b"\x03\x02\x23\x07":
                 raise ValueError(f"Invalid SPIR-V for {section} {stage}")
             modules.append({"section": section, "stage": stage, "file": name, "bytes": len(code),
-                            "crc32": zlib.crc32(code)})
+                            "crc32": zlib.crc32(code), **({"positiveViewport": True} if stage == "vs" else {})})
         if not modules:
             raise ValueError("The default public library has no compiled shaders")
         assets, unavailable = public_assets(ROOT, pack, entries, locked, inis)
