@@ -601,6 +601,70 @@ static void deferredLightingRouteTrial(){
  assert(!command.deferred&&deferredDrawScopes.load()==0&&device.deferredRoutes.count({1,1}));
  std::cout<<"Vulkan deferred scene: PASS (copied depth, reordered color views, stencil sky boundary)\n";
 }
+static void deferredReplayStateTrial(){
+ TintDevice device;
+ TintCmd command;
+ auto source=std::make_shared<customShader::Graphics>();
+ auto layout=std::make_shared<customShader::PipelineLayout>();
+ auto images=std::make_shared<customShader::SetLayout>();
+ auto uniforms=std::make_shared<customShader::SetLayout>();
+ uniforms->bindings={{1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+                     {4,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
+ layout->sets={images,uniforms};
+ source->layout=layout;
+ source->state.layout=fake<VkPipelineLayout>(9900);
+ source->viewport.viewportCount=source->viewport.scissorCount=1;
+ source->dynamicStates={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                         VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR};
+ source->depth.stencilTestEnable=VK_TRUE;
+ source->bindings={{1,16,VK_VERTEX_INPUT_RATE_VERTEX}};
+ device.shaders.layouts[source->state.layout]=layout;
+ command.deferred=std::make_unique<DeferredRecording>();
+ auto& scene=*command.deferred;
+ const auto logical=fake<VkDevice>(9901);
+ const auto buffer=fake<VkCommandBuffer>(9902);
+ auto& state=tintState();
+ auto& tracked=state.commands.try_emplace(buffer,logical,TintCmd{}).first->second.second;
+ static unsigned rateCalls=0;
+ rateCalls=0;
+ const auto rate=+[](VkCommandBuffer,const VkExtent2D*,const VkFragmentShadingRateCombinerOpKHR*){++rateCalls;};
+ const auto rateHandle=sceneFragmentRateHook(reinterpret_cast<PFN>(rate));
+ const VkExtent2D fragment{1,2};
+ const VkFragmentShadingRateCombinerOpKHR operations[]={VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+                                                      VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+ reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(rateHandle)(buffer,&fragment,operations);
+ assert(rateCalls==1&&tracked.fragmentRateKnown&&tracked.fragmentRate.size.height==2&&
+        tracked.fragmentRate.combiners[0]==operations[0]);
+ command.fragmentRate=tracked.fragmentRate;command.fragmentRateKnown=true;
+ state.commands.erase(buffer);
+ command.pipeline=fake<VkPipeline>(9903);
+ command.vertex[1]=fake<VkBuffer>(9904);command.vertexOffset[1]=64;
+ command.index=fake<VkBuffer>(9905);command.indexOffset=40;command.indexSize=100;
+ command.indexType=VK_INDEX_TYPE_UINT32;
+ const VkViewport view{0,0,16,8,0,1};
+ command.recordedViewports.set(0,1,&view,nullptr);
+ scene.scissor=VkRect2D{{2,1},{12,6}};
+ command.stencilReference={128,132};
+ const VkDescriptorSet sets[]={fake<VkDescriptorSet>(9906),fake<VkDescriptorSet>(9907)};
+ const uint32_t offsets[]={256,1024,1536};
+ assert(!rememberSceneDescriptors(scene.descriptors,device.shaders,source->state.layout,0,2,sets,2,offsets));
+ assert(rememberSceneDescriptors(scene.descriptors,device.shaders,source->state.layout,0,2,sets,3,offsets));
+ const ms::vkcap::RenderDraw indexed{true,18,4,9,3,-5};
+ const auto first=snapshotSceneDraw(device,command,source,{},indexed);
+ assert(first&&first->draw.firstInstance==3&&first->draw.baseVertex==-5&&first->draw.instances==4);
+ assert(first->vertices[1]==command.vertex[1]&&first->offsets[1]==64&&first->indexSize==100&&first->indexOffset==40);
+ assert(first->viewport->width==16&&first->scissor->offset.x==2&&(*first->stencil)[1]==132&&first->rate->size.height==2);
+ assert(first->descriptors.offsets[0].empty()&&first->descriptors.offsets[1]==std::vector<uint32_t>({256,1024,1536}));
+ const auto other=fake<VkDescriptorSet>(9908);
+ const uint32_t shifted[]={2048,2560,4096};
+ assert(rememberSceneDescriptors(scene.descriptors,device.shaders,source->state.layout,1,1,&other,3,shifted));
+ const auto second=snapshotSceneDraw(device,command,source,{},indexed);
+ assert(second&&second->descriptors.sets[0]==sets[0]&&second->descriptors.sets[1]==other);
+ assert(second->descriptors.offsets[1]==std::vector<uint32_t>({2048,2560,4096})&&first->descriptors.sets[1]==sets[1]);
+ command.fragmentRateKnown=false;
+ assert(!snapshotSceneDraw(device,command,source,{},indexed));
+ std::cout<<"Vulkan deferred replay state: PASS (per-draw dynamic offsets, viewport, scissor, stencil, rate and geometry)\n";
+}
 static void temporaryAttachmentFormatTrial(){
  TintDevice device;
  TintCmd command;
@@ -3109,6 +3173,7 @@ int main(){
  attachmentPreservationTrial();
  temporaryDepthSampleTrial();
  deferredLightingRouteTrial();
+ deferredReplayStateTrial();
  temporaryAttachmentFormatTrial();
  shaderViewportTrial();
  packedInstanceTrial();

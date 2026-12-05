@@ -33,6 +33,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <unistd.h>
 #include <variant>
 #include <vector>
@@ -106,7 +107,8 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CreateSemaphore) X(DestroySemaphore) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(ImportSemaphoreFdKHR) \
  X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
- X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery) X(CmdSetStencilReference)
+ X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery) \
+ X(CmdSetStencilReference) X(CmdSetScissor)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
 TINT_DECLARE(CmdSetViewportWithCount)
@@ -131,6 +133,8 @@ using BindIndexRange=void (VKAPI_PTR *)(VkCommandBuffer,VkBuffer,VkDeviceSize,Vk
 std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffer2KHR{nullptr};
 std::atomic<PFN_vkCmdClearAttachments> gpuCmdClearAttachments{nullptr};
 std::atomic<PFN_vkCmdClearDepthStencilImage> gpuCmdClearDepthStencilImage{nullptr};
+std::atomic<PFN_vkCmdSetScissorWithCount> gpuCmdSetScissorWithCount{nullptr};
+std::atomic<PFN_vkCmdSetScissorWithCountEXT> gpuCmdSetScissorWithCountEXT{nullptr};
 using ms::vkcap::ResourceKind;
 using ms::vkcap::ResourceBinding;
 namespace customShader=ms::vkshader;
@@ -326,6 +330,11 @@ uint64_t geometryRevision=1;
 struct ResumedPass;
 struct CompositionRecording;
 struct DeferredRecording;
+struct RecordedFragmentRate {
+ PFN_vkCmdSetFragmentShadingRateKHR command{};
+ VkExtent2D size{};
+ std::array<VkFragmentShadingRateCombinerOpKHR,2> combiners{};
+};
 std::atomic<bool> trackShaderViewports{false};
 struct RecordedViewports {
  std::vector<VkViewport> values;
@@ -372,6 +381,8 @@ struct TintCmd {
  bool queryStateUnknown=false;
  RecordedViewports recordedViewports{};
  std::array<std::optional<uint32_t>,2> stencilReference{};
+ RecordedFragmentRate fragmentRate{};
+ bool fragmentRateKnown=false;
  std::unique_ptr<CompositionRecording> composition{};
  std::unique_ptr<DeferredRecording> deferred{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
@@ -689,6 +700,35 @@ struct SceneShader {
  SceneDraw kind=SceneDraw::Other;
  std::array<std::optional<customShader::Interface::Slot>,SceneInputCount> inputs{};
 };
+struct SceneDescriptors {
+ VkPipelineLayout layout{};
+ std::array<VkDescriptorSet,8> sets{};
+ std::array<std::vector<uint32_t>,8> offsets{};
+};
+struct NativeSceneDraw {
+ VkPipeline pipeline{};
+ std::shared_ptr<const customShader::Graphics> recipe;
+ attachments::Recording targets{};
+ SceneShader shader{};
+ SceneDescriptors descriptors;
+ std::array<VkDescriptorImageInfo,SceneInputCount> samples{};
+ std::array<SceneImage,SceneInputCount> images{};
+ ms::vkcap::RenderDraw draw{};
+ std::array<VkBuffer,maxSkinVertexBindings> vertices{};
+ std::array<VkDeviceSize,maxSkinVertexBindings> offsets{};
+ VkBuffer index{};
+ VkDeviceSize indexOffset=0,indexSize=VK_WHOLE_SIZE;
+ VkIndexType indexType=VK_INDEX_TYPE_MAX_ENUM;
+ BindIndexRange indexRange=nullptr;
+ std::optional<VkViewport> viewport;
+ std::optional<VkRect2D> scissor;
+ std::optional<std::array<uint32_t,2>> stencil;
+ std::optional<RecordedFragmentRate> rate;
+};
+// A loader can return a trampoline or the device's extension entry. Keep a
+// distinct wrapper for each original so even an untracked command is forwarded.
+std::array<std::atomic<PFN_vkCmdSetFragmentShadingRateKHR>,4> fragmentRateEntries{};
+std::atomic<bool> fragmentRateTrackingIncomplete{false};
 std::atomic<unsigned> deferredDrawScopes{0};
 struct DeferredRecording {
  enum class Pass { Geometry,Between,DepthCopy,Lighting };
@@ -699,13 +739,23 @@ struct DeferredRecording {
  std::array<SceneImage,3> lightInputs{};
  unsigned depthDraws=0,directional=0,local=0;
  bool sky=false;
+ SceneDescriptors descriptors;
+ std::optional<VkRect2D> scissor;
+ std::optional<NativeSceneDraw> depthCopy;
+ std::optional<NativeSceneDraw> skyState;
+ std::vector<NativeSceneDraw> lights;
+ bool replayStateMissing=false;
  DeferredRecording()=default;
  ~DeferredRecording(){setPass(Pass::Between);}
+ bool observingDraws()const{return pass==Pass::DepthCopy||pass==Pass::Lighting;}
  void setPass(Pass next){
-  const auto watches=[](Pass scope){return scope==Pass::DepthCopy||scope==Pass::Lighting;};
-  if(watches(pass)&&!watches(next)){deferredDrawScopes.fetch_sub(1,std::memory_order_relaxed);}
-  else if(!watches(pass)&&watches(next)){deferredDrawScopes.fetch_add(1,std::memory_order_relaxed);}
+  const bool previously=observingDraws();
   pass=next;
+  if(previously&&!observingDraws()){deferredDrawScopes.fetch_sub(1,std::memory_order_relaxed);}
+  else if(!previously&&observingDraws()){
+   descriptors={};scissor.reset();
+   deferredDrawScopes.fetch_add(1,std::memory_order_relaxed);
+  }
  }
  DeferredRecording(const DeferredRecording&)=delete;
  DeferredRecording& operator=(const DeferredRecording&)=delete;
@@ -964,6 +1014,7 @@ struct ShaderPipelines {
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
  std::map<VkPipeline,SceneShader> sceneShaders;
+ std::unordered_set<VkPipeline> dynamicFragmentRate;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
  std::set<std::tuple<VkPipeline,unsigned,uint32_t,unsigned>> regexDrawReports;
@@ -974,6 +1025,7 @@ struct ShaderPipelines {
  std::array<uint32_t,3> computeGroupLimit{};
  std::set<uint32_t> computeFamilies;
  bool independentBlend=false;
+ bool alternateFragmentRate=false;
  const char* descriptorGuard=nullptr;
 };
 customShader::BuildApi shaderBuildApi(){
@@ -2785,6 +2837,7 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
    if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
    if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
    if(ext=="VK_KHR_external_semaphore_fd"){device.externalSemaphoreFd=true;}
+   if(ext=="VK_NV_fragment_shading_rate_enums"){device.shaders.alternateFragmentRate=true;}
    if(ext=="VK_AMD_buffer_marker"||ext=="VK_KHR_device_address_commands"||
       (ext=="VK_KHR_copy_commands2"&&(!gpuCmdCopyBuffer2KHR.load()||!gpuCmdCopyImageToBuffer2KHR.load()))){
     device.trackedBufferWriters=false;
@@ -3379,7 +3432,8 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
   if(scene.pass==Pass::Lighting){
    if(scene.sky&&device.deferredRoutes.size()<16&&device.deferredRoutes.emplace(scene.directional,scene.local).second){
     T().noteTextureEvent("vulkan-texfx-scene","识别到同一录制的原生深度副本、延迟光照和天空，方向光绘制 "+
-                         std::to_string(scene.directional)+"，局部光绘制 "+std::to_string(scene.local));
+                         std::to_string(scene.directional)+"，局部光绘制 "+std::to_string(scene.local)+
+                         (scene.replayStateMissing?"，部分原生绘制状态不可重放":"，已捕获原生绘制状态"));
    }
    command.deferred.reset();
   }else{
@@ -3403,11 +3457,11 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
     sceneExtent(scope.area,scene.size)&&sceneExtent(scope.area,depth->size)){
   const auto identity=sceneImage(catalog,*depth);
   if(identity==scene.depth&&scene.copiedDepth&&subpass.colorCount==2){
-   const auto hdr=catalog.target(scope,0),history=catalog.target(scope,1);
+   const auto mainColor=catalog.target(scope,0),secondaryColor=catalog.target(scope,1);
    const auto& depthUse=pass->second.attachments[depth->attachmentIndex];
-   if(hdr&&history&&hdr->format==VK_FORMAT_B10G11R11_UFLOAT_PACK32&&history->format==hdr->format&&
-      hdr->samples==VK_SAMPLE_COUNT_1_BIT&&history->samples==hdr->samples&&
-      sceneExtent(scope.area,hdr->size)&&sceneExtent(scope.area,history->size)&&
+   if(mainColor&&secondaryColor&&mainColor->format==VK_FORMAT_B10G11R11_UFLOAT_PACK32&&
+      secondaryColor->format==mainColor->format&&mainColor->samples==VK_SAMPLE_COUNT_1_BIT&&
+      secondaryColor->samples==mainColor->samples&&sceneExtent(scope.area,mainColor->size)&&sceneExtent(scope.area,secondaryColor->size)&&
       depthUse.loadOp==VK_ATTACHMENT_LOAD_OP_LOAD&&depthUse.stencilLoadOp==VK_ATTACHMENT_LOAD_OP_LOAD){
     scene.setPass(Pass::Lighting);command.stencilReference={};return;
    }
@@ -3415,7 +3469,7 @@ void observeDeferredPass(TintDevice& device,TintCmd& command,bool begin){
            pass->second.attachments[depth->attachmentIndex].storeOp==VK_ATTACHMENT_STORE_OP_STORE){
    if(scene.copiedDepth==identity){scene.copiedDepth={};}
    scene.depthOutput=identity;scene.depthDraws=0;
-   scene.setPass(Pass::DepthCopy);return;
+   scene.setPass(Pass::DepthCopy);command.stencilReference={};return;
   }
  }
  // Intervening passes such as AO can read the geometry. A write to one of its
@@ -3561,6 +3615,52 @@ void resourceOnCmdSetStencilReference(VkCommandBuffer command,VkStencilFaceFlags
   if(faces&VK_STENCIL_FACE_FRONT_BIT){value[0]=reference;}
   if(faces&VK_STENCIL_FACE_BACK_BIT){value[1]=reference;}
  });
+}
+void rememberSceneScissor(VkCommandBuffer command,const VkRect2D* scissor){
+ if(!deferredDrawScopes.load(std::memory_order_relaxed))return;
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end())return;
+  auto& scene=at->second.second.deferred;
+  if(scene&&scene->observingDraws()){scene->scissor=scissor?std::optional(*scissor):std::nullopt;}
+ });
+}
+void resourceOnCmdSetScissor(VkCommandBuffer command,uint32_t first,uint32_t count,const VkRect2D* scissors){
+ gpuCmdSetScissor.load()(command,first,count,scissors);
+ if(!first&&count){rememberSceneScissor(command,scissors);}
+}
+void resourceOnCmdSetScissorWithCount(VkCommandBuffer command,uint32_t count,const VkRect2D* scissors){
+ gpuCmdSetScissorWithCount.load()(command,count,scissors);rememberSceneScissor(command,nullptr);
+}
+void resourceOnCmdSetScissorWithCountEXT(VkCommandBuffer command,uint32_t count,const VkRect2D* scissors){
+ gpuCmdSetScissorWithCountEXT.load()(command,count,scissors);rememberSceneScissor(command,nullptr);
+}
+template<size_t Slot>
+void resourceOnCmdSetFragmentRate(VkCommandBuffer command,const VkExtent2D* size,const VkFragmentShadingRateCombinerOpKHR* combiners){
+ const auto original=fragmentRateEntries[Slot].load(std::memory_order_acquire);
+ original(command,size,combiners);
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end())return;
+  auto& bind=at->second.second;
+  bind.fragmentRateKnown=size&&combiners&&size->width&&size->height;
+  if(bind.fragmentRateKnown){bind.fragmentRate={original,*size,{combiners[0],combiners[1]}};}
+ });
+}
+PFN sceneFragmentRateHook(PFN real){
+ static constexpr std::array<PFN_vkCmdSetFragmentShadingRateKHR,fragmentRateEntries.size()> calls{
+  resourceOnCmdSetFragmentRate<0>,resourceOnCmdSetFragmentRate<1>,
+  resourceOnCmdSetFragmentRate<2>,resourceOnCmdSetFragmentRate<3>};
+ const auto original=reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(real);
+ for(size_t i=0;i<calls.size();++i){
+  PFN_vkCmdSetFragmentShadingRateKHR empty=nullptr;
+  if(fragmentRateEntries[i].compare_exchange_strong(empty,original,std::memory_order_acq_rel)||empty==original){
+   T().resolvedName(true);return reinterpret_cast<PFN>(calls[i]);
+  }
+ }
+ fragmentRateTrackingIncomplete.store(true,std::memory_order_release);
+ T().resolvedName(false);
+ return real;
 }
 #define ATTACHMENT_PASS_VERSION(suffix) \
 void resourceOnCmdBeginRenderPass2##suffix(VkCommandBuffer c,const VkRenderPassBeginInfo* p,const VkSubpassBeginInfo* b){ \
@@ -3709,6 +3809,10 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
    auto formats=fixedVertexFormats(p[i]);
    if(!formats.empty()){dev.vertexFormats.emplace(out[i],std::move(formats));}
    auto& recipes=dev.shaders;
+   recipes.dynamicFragmentRate.erase(out[i]);
+   if(const auto* dynamic=p[i].pDynamicState;dynamic&&dynamic->pDynamicStates&&
+      std::find(dynamic->pDynamicStates,dynamic->pDynamicStates+dynamic->dynamicStateCount,VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR)!=
+      dynamic->pDynamicStates+dynamic->dynamicStateCount){recipes.dynamicFragmentRate.insert(out[i]);}
    if(auto found=recipes.originals.find(out[i]);found!=recipes.originals.end()){
     found->second->alive.store(false,std::memory_order_release);recipes.originals.erase(found);
    }
@@ -3748,6 +3852,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
   dev.shaders.sceneShaders.erase(pipeline);
+  dev.shaders.dynamicFragmentRate.erase(pipeline);
   if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
   }
@@ -3950,7 +4055,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
  tintObserve([&](auto& state){
   auto parent=state.commands.find(command);if(parent==state.commands.end())return;
   auto& to=parent->second.second;
-  to.deferred.reset();to.stencilReference={};
+  to.deferred.reset();to.stencilReference={};to.fragmentRateKnown=false;
   // Core secondary execution leaves the primary compute state undefined.
   to.recordedViewports={};
   to.compute={};to.computeLayout={};to.computeSets={};
@@ -3970,10 +4075,13 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
  });
 }
 void rememberViewports(VkCommandBuffer command,uint32_t first,uint32_t n,const VkViewport* viewports,PFN_vkCmdSetViewportWithCount setter){
- if(!trackShaderViewports.load(std::memory_order_relaxed))return;
+ const bool all=trackShaderViewports.load(std::memory_order_relaxed);
+ if(!all&&!deferredDrawScopes.load(std::memory_order_relaxed))return;
  tintObserve([&](auto& state){
   const auto found=state.commands.find(command);
-  if(found!=state.commands.end()){found->second.second.recordedViewports.set(first,n,viewports,setter);}
+  if(found==state.commands.end())return;
+  auto& bind=found->second.second;
+  if(all||(bind.deferred&&bind.deferred->observingDraws())){bind.recordedViewports.set(first,n,viewports,setter);}
  });
 }
 void tintOnCmdSetViewport(VkCommandBuffer c,uint32_t first,uint32_t n,const VkViewport* values){
@@ -3993,17 +4101,24 @@ void tintOnCmdBindPipeline(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipeline p
   if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS){
    cmd.pipeline=pipe;
    auto& views=cmd.recordedViewports;
-   const bool watchStencil=cmd.deferred&&cmd.deferred->pass==DeferredRecording::Pass::Lighting;
-   if(views.known||watchStencil){
-    const auto& pipelines=s.devices.at(i->second.first).shaders.originals;
+   const bool watchScene=cmd.deferred&&cmd.deferred->observingDraws();
+   const auto& shaders=s.devices.at(i->second.first).shaders;
+   if(cmd.fragmentRateKnown&&!shaders.dynamicFragmentRate.count(pipe)){cmd.fragmentRateKnown=false;}
+   if(views.known||watchScene){
+    const auto& pipelines=shaders.originals;
     const auto source=pipelines.find(pipe);
+    const auto uses=[&](VkDynamicState dynamic){
+     return source!=pipelines.end()&&std::find(source->second->dynamicStates.begin(),source->second->dynamicStates.end(),dynamic)!=
+            source->second->dynamicStates.end();
+    };
     if(views.known){
      if(source==pipelines.end()||!source->second->dynamicViewport){views.known=views.count=0;}
      else if(!source->second->dynamicViewportCount){views.count=0;}
     }
-    if(watchStencil&&(source==pipelines.end()||
-      std::find(source->second->dynamicStates.begin(),source->second->dynamicStates.end(),VK_DYNAMIC_STATE_STENCIL_REFERENCE)==
-      source->second->dynamicStates.end())){cmd.stencilReference={};}
+    if(watchScene){
+     if(!uses(VK_DYNAMIC_STATE_STENCIL_REFERENCE)){cmd.stencilReference={};}
+     if(!uses(VK_DYNAMIC_STATE_SCISSOR)){cmd.deferred->scissor.reset();}
+    }
    }
   }else{cmd.compute=pipe;}}});
 }
@@ -4039,6 +4154,28 @@ void rememberComputeBindings(TintCmd& cmd,const ShaderPipelines& shaders,VkPipel
  }
  if(used!=offsetCount){cmd.computeRestoreUnknown=true;}
 }
+bool rememberSceneDescriptors(SceneDescriptors& bound,const ShaderPipelines& shaders,VkPipelineLayout layout,
+                              uint32_t first,uint32_t count,const VkDescriptorSet* sets,uint32_t offsetCount,const uint32_t* offsets){
+ const auto found=shaders.layouts.find(layout);
+ if(found==shaders.layouts.end()||!sets||(offsetCount&&!offsets)||first>=bound.sets.size()||
+    count>bound.sets.size()-first||first+count>found->second->sets.size())return false;
+ if(bound.layout!=layout){bound={};bound.layout=layout;}
+ uint32_t used=0;
+ for(uint32_t index=first;index<first+count;++index){
+  uint32_t countForSet=0;
+  for(const auto& slot:found->second->sets[index]->bindings){
+   if(slot.descriptorType!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC&&slot.descriptorType!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)continue;
+   if(slot.descriptorCount>offsetCount-used-countForSet)return false;
+   countForSet+=slot.descriptorCount;
+  }
+  auto& row=bound.offsets[index];
+  if(countForSet){row.assign(offsets+used,offsets+used+countForSet);}
+  else{row.clear();}
+  used+=countForSet;
+  bound.sets[index]=sets[index-first];
+ }
+ return used==offsetCount;
+}
 void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipelineLayout layout,uint32_t first,uint32_t n,const VkDescriptorSet* p,uint32_t offsets,const uint32_t* values){
  tintCmdBindDescriptorSets.load()(c,bp,layout,first,n,p,offsets,values);
  if(T().gpuEnabled()&&n&&p&&first<8&&(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||bp==VK_PIPELINE_BIND_POINT_COMPUTE)){
@@ -4049,6 +4186,12 @@ void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipe
  const bool customShaders=T().renderTextures||T().allSkins;
  if(n&&(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||(bp==VK_PIPELINE_BIND_POINT_COMPUTE&&(T().skinnedModel||customShaders))))tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& cmd=i->second.second;
   if(bp==VK_PIPELINE_BIND_POINT_GRAPHICS){
+   const bool watchScene=cmd.deferred&&cmd.deferred->observingDraws();
+   if(watchScene){
+    auto& saved=cmd.deferred->descriptors;
+    const auto& recipes=s.devices.at(i->second.first).shaders;
+    if(!rememberSceneDescriptors(saved,recipes,layout,first,n,p,offsets,values)){saved={};}
+   }
    if(customShaders){
     if(!first){
      const auto& layouts=s.devices.at(i->second.first).shaders.layouts;
@@ -4066,7 +4209,7 @@ void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipe
    }
    if(!first){cmd.layout=layout;cmd.set=p?p[0]:VkDescriptorSet{};}
    else if(cmd.layout!=layout){cmd.layout={};cmd.set={};}
-   if(T().renderTextures&&p&&first<cmd.sampledSets.size()){
+   if((T().renderTextures||watchScene)&&p&&first<cmd.sampledSets.size()){
     if(cmd.sampledLayout!=layout){cmd.sampledLayout=layout;cmd.sampledSets={};}
     for(uint32_t set=0;set<std::min(n,uint32_t(cmd.sampledSets.size()-first));set++){cmd.sampledSets[first+set]=p[set];}
    }
@@ -4607,6 +4750,71 @@ bool sceneSkyStencil(const customShader::Graphics& pipeline,const TintCmd& comma
  }
  return true;
 }
+std::optional<NativeSceneDraw> snapshotSceneDraw(const TintDevice& device,const TintCmd& command,
+                                                const std::shared_ptr<customShader::Graphics>& source,
+                                                const SceneShader& shader,const ms::vkcap::RenderDraw& draw){
+ const auto& recipe=*source;
+ if(!command.deferred||!recipe.layout||!recipe.layout->push.empty()||device.shaders.descriptorGuard||
+    command.deferred->descriptors.layout!=recipe.state.layout||
+    recipe.layout->sets.size()>command.deferred->descriptors.sets.size())return {};
+ NativeSceneDraw result;
+ for(size_t set=0;set<recipe.layout->sets.size();++set){
+  if(!command.deferred->descriptors.sets[set])return {};
+ }
+ for(unsigned role=0;role<shader.inputs.size();++role){
+  if(!shader.inputs[role])continue;
+  const auto* binding=sceneDescriptor(device,command,recipe.state.layout,*shader.inputs[role]);
+  if(!binding||!binding->sampler)return {};
+  result.samples[role]=*binding;
+  const auto aspects=role==SceneDepth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+  result.images[role]=sceneSample(device,command,recipe.state.layout,*shader.inputs[role],aspects);
+  if(!result.images[role])return {};
+ }
+ for(const auto& binding:recipe.bindings){
+  const auto slot=binding.binding;
+  if(slot>=command.vertex.size()||!command.vertex[slot])return {};
+  result.vertices[slot]=command.vertex[slot];result.offsets[slot]=command.vertexOffset[slot];
+ }
+ if(draw.indexed){
+  if(!command.index||command.indexType==VK_INDEX_TYPE_MAX_ENUM)return {};
+  result.index=command.index;result.indexOffset=command.indexOffset;result.indexType=command.indexType;
+  result.indexSize=command.indexSize;result.indexRange=command.indexRange;
+ }
+ for(const auto dynamic:recipe.dynamicStates)switch(dynamic){
+  case VK_DYNAMIC_STATE_VIEWPORT:
+   if(recipe.viewport.viewportCount!=1||!(command.recordedViewports.known&1)||command.recordedViewports.countSetter)return {};
+   result.viewport=command.recordedViewports.values.front();break;
+  case VK_DYNAMIC_STATE_SCISSOR:
+   if(recipe.viewport.scissorCount!=1||!command.deferred->scissor)return {};
+   result.scissor=command.deferred->scissor;break;
+  case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+   if(!recipe.depth.stencilTestEnable)break;
+   if(!command.stencilReference[0]||!command.stencilReference[1])return {};
+   result.stencil=std::array<uint32_t,2>{*command.stencilReference[0],*command.stencilReference[1]};break;
+  case VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR:
+   if(!command.fragmentRateKnown||device.shaders.alternateFragmentRate||
+      fragmentRateTrackingIncomplete.load(std::memory_order_acquire))return {};
+   result.rate=command.fragmentRate;break;
+  default:return {};
+ }
+ result.pipeline=command.pipeline;result.recipe=source;result.shader=shader;
+ result.targets=command.targets;
+ result.descriptors=command.deferred->descriptors;
+ result.draw={draw.indexed,draw.count,draw.instances,draw.first,draw.firstInstance,draw.baseVertex};
+ return result;
+}
+void saveSceneDraw(TintDevice& device,TintCmd& command,const std::shared_ptr<customShader::Graphics>& source,
+                   const SceneShader& shader,const ms::vkcap::RenderDraw& draw){
+ auto& scene=*command.deferred;
+ if(scene.replayStateMissing)return;
+ constexpr size_t lightLimit=96;
+ if(scene.lights.size()>=lightLimit){scene.replayStateMissing=true;return;}
+ auto snapshot=snapshotSceneDraw(device,command,source,shader,draw);
+ if(!snapshot){scene.replayStateMissing=true;return;}
+ if(shader.kind==SceneDraw::DepthCopy){scene.depthCopy=std::move(*snapshot);}
+ else if(shader.kind==SceneDraw::Sky){scene.skyState=std::move(*snapshot);}
+ else{scene.lights.push_back(std::move(*snapshot));}
+}
 bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::RenderDraw& draw){
  using Pass=DeferredRecording::Pass;
  auto& scene=*command.deferred;
@@ -4624,6 +4832,7 @@ bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::Ren
  const auto depth=sample(SceneDepth,VK_IMAGE_ASPECT_DEPTH_BIT);
  if(scene.pass==Pass::DepthCopy){
   if(scene.depthDraws++||shader.kind!=SceneDraw::DepthCopy||draw.indexed||draw.instances!=1||!(depth==scene.depth))return false;
+  saveSceneDraw(device,command,found->second,shader,draw);
   return true;
  }
  if(scene.sky){
@@ -4640,6 +4849,7 @@ bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::Ren
  }
  if(shader.kind==SceneDraw::Sky){
   scene.sky=scene.directional&&sceneSkyStencil(recipe,command);
+  if(scene.sky){saveSceneDraw(device,command,found->second,shader,draw);}
   return scene.sky;
  }
  if(!(depth==scene.copiedDepth))return false;
@@ -4649,12 +4859,14 @@ bool acceptDeferredDraw(TintDevice& device,TintCmd& command,const ms::vkcap::Ren
   if(inputs[SceneNormals]!=scene.colors[0]||
      !std::is_permutation(inputs.begin(),inputs.end(),scene.colors.begin())||
      (scene.directional&&inputs!=scene.lightInputs))return false;
-  scene.lightInputs=inputs;++scene.directional;return true;
+  scene.lightInputs=inputs;++scene.directional;
+  saveSceneDraw(device,command,found->second,shader,draw);return true;
  }
  if(shader.kind==SceneDraw::Local&&scene.directional&&
     sample(SceneNormals,VK_IMAGE_ASPECT_COLOR_BIT)==scene.lightInputs[SceneNormals]&&
     sample(SceneSpecular,VK_IMAGE_ASPECT_COLOR_BIT)==scene.lightInputs[SceneSpecular]){
-  ++scene.local;return true;
+  ++scene.local;
+  saveSceneDraw(device,command,found->second,shader,draw);return true;
  }
  return false;
 }
@@ -4667,13 +4879,30 @@ void observeDeferredDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dr
   if(bind.deferred&&!acceptDeferredDraw(state.devices.at(device),bind,draw)){bind.deferred.reset();}
  });
 }
+struct DeferredNativeCall {
+ VkCommandBuffer command;
+ bool pending=deferredDrawScopes.load(std::memory_order_relaxed)!=0;
+ void native(const ms::vkcap::RenderDraw& draw){
+  if(pending){observeDeferredDraw(command,draw);pending=false;}
+ }
+ ~DeferredNativeCall(){
+  if(!pending)return;
+  tintObserve([&](auto& state){
+   const auto at=state.commands.find(command);
+   if(at==state.commands.end())return;
+   auto& scene=at->second.second.deferred;
+   if(scene&&scene->observingDraws()){scene.reset();}
+  });
+ }
+};
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance){
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(T().inspectResources)T().observeResources(gpuHandle(c),false);
  const ms::vkcap::RenderDraw draw{false,n,i,first,instance,0};
- observeDeferredDraw(c,draw);
+ DeferredNativeCall scene{c};
  PublicPass observation(c,false);observation.draw(draw);
  if(T().renderTextures&&renderTextureDraw(c,draw))return;
+ scene.native(draw);
  gpuCmdDraw.load()(c,n,i,first,instance);
 }
 struct PresentFrame {
@@ -5760,6 +5989,7 @@ struct OutputFramebuffer {
  std::shared_ptr<const ResumedPass> pass;
  const char* error=nullptr;
 };
+enum class OutputChange { Compatible, IndependentAllowed, Detached };
 bool compatibleOutputViews(const attachments::Catalog& catalog,const attachments::Recording& recording,
                            const OutputBindings& original,const OutputBindings& requested,
                            attachments::Framebuffer& replacement,std::vector<uint32_t>& changed){
@@ -5853,27 +6083,31 @@ const char* independentOutputRecipe(const attachments::Catalog& catalog,const at
                       {0,VK_SUBPASS_EXTERNAL,stages,all,access,memory,0}};
  return nullptr;
 }
-OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const TintCmd& bind,const attachments::Framebuffer& frame,
+OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const attachments::Recording& recording,
+                                           const attachments::Framebuffer& frame,
                                            const OutputBindings& original,const OutputBindings& requested,
-                                           bool allowIndependent){
+                                           OutputChange mode,bool preserved){
  if(!gpuCreateFramebuffer.load()||!gpuDestroyFramebuffer.load())return {{},"设备缺少 Vulkan framebuffer 创建或回收接口"};
  const auto& catalog=device.targets;
  auto replacement=frame;
  std::vector<uint32_t> changed;
  std::optional<uint16_t> independentSlots;
- if(!compatibleOutputViews(catalog,bind.targets,original,requested,replacement,changed)){
-  if(!allowIndependent)return {{},"改绑后的附件布局需要独立 Vulkan 图形管线"};
+ if(mode==OutputChange::Detached||!compatibleOutputViews(catalog,recording,original,requested,replacement,changed)){
+  if(mode==OutputChange::Compatible)return {{},"改绑后的附件布局需要独立 Vulkan 图形管线"};
   replacement.views.clear();
   independentSlots=0;
   for(unsigned slot=0;slot<requested.size();++slot){
    const auto& ref=requested[slot];
    if(ref.kind==migoto::Ref::Null)continue;
+   if(mode==OutputChange::Detached&&(ref.kind!=migoto::Ref::Attachment||!ref.attachmentLease)){
+    return {{},"独立的原生重放通道不能使用游戏活动附件"};
+   }
    *independentSlots|=uint16_t(1u<<slot);
    replacement.views.emplace_back(attachmentView(ref.attachment),ref.attachment.generation);
   }
  }
- const ResumeKey key{bind.targets.pass,bind.targets.passGeneration};
- const OutputFramebufferKey frameKey{key,bind.targets.framebuffer,bind.targets.framebufferGeneration,std::move(replacement.views),independentSlots};
+ const ResumeKey key{recording.pass,recording.passGeneration};
+ const OutputFramebufferKey frameKey{key,recording.framebuffer,recording.framebufferGeneration,std::move(replacement.views),independentSlots};
  if(const auto found=device.outputFramebuffers.find(frameKey);found!=device.outputFramebuffers.end()){
   found->second->used=device.upload.clock;
   if(found->second->unavailable)return {{},"设备拒绝创建用于换绑的 Vulkan framebuffer"};
@@ -5891,12 +6125,11 @@ OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const TintCmd& bin
  }
  OutputFramebufferRequest job;
  if(independentSlots){
-  if(const auto* error=independentOutputRecipe(catalog,bind.targets,frame,requested,job.renderPass,job.independent.emplace())){
+  if(const auto* error=independentOutputRecipe(catalog,recording,frame,requested,job.renderPass,job.independent.emplace())){
    return {{},error};
   }
  }else{
-  const bool resumable=bind.preservedPass?catalog.resumePreserved(bind.targets,job.renderPass):
-                                        catalog.resume(bind.targets,&job.renderPass);
+  const bool resumable=preserved?catalog.resumePreserved(recording,job.renderPass):catalog.resume(recording,&job.renderPass);
   if(!resumable)return {{},"无法保留原 Vulkan 附件的内容"};
   for(auto i:changed){job.renderPass.definitions[i].initialLayout=job.renderPass.definitions[i].finalLayout=VK_IMAGE_LAYOUT_GENERAL;}
  }
@@ -5949,7 +6182,8 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
    if(const char* error=requestResumePass(device,bind))return error;
    active.reset();
   }else{
-   const auto next=requestOutputFramebuffer(device,bind,frame->second,original,requested,allowIndependent);
+   const auto mode=allowIndependent?OutputChange::IndependentAllowed:OutputChange::Compatible;
+   const auto next=requestOutputFramebuffer(device,recording,frame->second,original,requested,mode,bool(bind.preservedPass));
    if(next.error)return next.error;
    active=next.pass;
    independent|=bool(active->independent);
@@ -6547,6 +6781,108 @@ std::optional<VkImageView> nativeTemporaryView(const TintDevice& device,TintCmd&
  }
  command.attachmentPins.insert(ref.attachmentLease);
  return selected;
+}
+struct NativeScenePass {
+ AttachmentTransferScope scope;
+ std::vector<NativeSceneDraw> draws;
+};
+using SceneTextures=std::array<migoto::Ref,SceneInputCount>;
+std::optional<NativeSceneDraw> planNativeSceneDraw(VkDevice logical,TintDevice& device,TintCmd& command,
+                                                  const NativeSceneDraw& source,const AttachmentTransferScope& target,
+                                                  const SceneTextures& inputs,std::string& reason){
+ const auto found=device.shaders.originals.find(source.pipeline);
+ if(found==device.shaders.originals.end()||found->second!=source.recipe||
+    !source.recipe->alive.load(std::memory_order_acquire)){
+  reason="原生绘制管线已失效";return {};
+ }
+ const auto& pass=target.resume->independent;
+ const auto& outputs=source.recipe->attachments;
+ if(pass->layout.formats.color!=outputs.color||pass->layout.formats.depth!=outputs.depth||
+    pass->layout.formats.stencil!=outputs.stencil||pass->layout.samples!=source.recipe->samples.rasterizationSamples){
+  reason="原生光照离屏附件接口不兼容";return {};
+ }
+ if((source.draw.indexed&&!cmdDrawIndexed.load())||(!source.draw.indexed&&!gpuCmdDraw.load())||
+    (source.viewport&&!tintCmdSetViewport.load())||(source.scissor&&!gpuCmdSetScissor.load())||
+    (source.stencil&&!gpuCmdSetStencilReference.load())||(source.rate&&!source.rate->command)||
+    (source.index&&!source.indexRange&&!cmdBindIndexBuffer.load())){
+  reason="缺少重放原生绘制状态的 Vulkan 入口";return {};
+ }
+ std::array<TintViews,8> views{};
+ std::array<uint32_t,8> masks{};
+ for(unsigned role=0;role<source.shader.inputs.size();++role){
+  if(!source.shader.inputs[role])continue;
+  const auto [set,binding]=*source.shader.inputs[role];
+  const auto at=device.sets.find(source.descriptors.sets[set]);
+  if(at==device.sets.end()||at->second.written!=writtenMask(at->second)||
+     !(imageMask(at->second)&(1u<<binding))||!source.descriptors.offsets[set].empty()){
+   reason="原生采样描述符不完整或与动态 Buffer 混合";return {};
+  }
+  const auto& old=at->second.images[binding];
+  const auto& saved=source.samples[role];
+  const auto orig=device.targets.views.find(old.imageView);
+  const auto aspect=role==SceneDepth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+  if(std::tie(saved.imageView,saved.sampler,saved.imageLayout)!=std::tie(old.imageView,old.sampler,old.imageLayout)||
+     orig==device.targets.views.end()||sceneImage(device.targets,orig->first,orig->second.generation,aspect)!=source.images[role]){
+   reason="原生绘制的附件采样绑定已变化";return {};
+  }
+  const auto output=nativeTemporaryView(device,command,inputs[role],old,target.framebuffer);
+  if(!output||(views[set][binding]&&views[set][binding]!=*output)){
+   reason="离屏采样槽的格式、深度视图或读写范围不兼容";return {};
+  }
+  views[set][binding]=*output;masks[set]|=1u<<binding;
+ }
+ ShaderPipelines::Cached* pipeline=nullptr;
+ const auto replacement=queueShaderPipeline(device,source.pipeline,{},reason,pipeline,pass);
+ if(!replacement)return {};
+ auto result=source;
+ result.pipeline=replacement;
+ for(unsigned set=0;set<views.size();++set){
+  if(!masks[set])continue;
+  auto& current=device.sets.at(result.descriptors.sets[set]);
+  const auto descriptors=tintClone(logical,device,current,nullptr,0,views[set],{},&command,{},masks[set]);
+  if(!descriptors){reason="原生光照离屏描述符暂不可用";return {};}
+  result.descriptors.sets[set]=descriptors;
+ }
+ command.pinPipeline(replacement);
+ return result;
+}
+std::optional<NativeScenePass> planNativeScenePass(
+ VkDevice logical,TintDevice& device,TintCmd& command,const std::vector<NativeSceneDraw>& source,
+ const AttachmentTransferScope& target,const SceneTextures& inputs,std::string& reason){
+ if(source.empty()||!target.resume||!target.resume->independent||!target.resume->independent->layout.detached||
+    !target.framebuffer||target.framebuffer!=target.resume->framebuffer||
+    !tintCmdBindPipeline.load()||!tintCmdBindDescriptorSets.load()||!upCmdBindVertexBuffers.load()||
+    !device.targets.framebuffers.count(target.framebuffer)||transferScopeError(device,command)){
+  reason="原生光照缺少独立的离屏通道";return {};
+ }
+ NativeScenePass result{target,{}};
+ result.draws.reserve(source.size());
+ for(const auto& draw:source){
+  auto planned=planNativeSceneDraw(logical,device,command,draw,target,inputs,reason);
+  if(!planned)return {};
+  result.draws.push_back(std::move(*planned));
+ }
+ command.attachmentPins.insert(target.resume);
+ return result;
+}
+[[maybe_unused]] std::optional<NativeScenePass> planNativeScenePass(
+ VkDevice logical,TintDevice& device,TintCmd& command,const std::vector<NativeSceneDraw>& source,
+ const OutputBindings& outputs,const SceneTextures& inputs,std::string& reason){
+ if(source.empty()){reason="原生光照没有捕获可执行的绘制";return {};}
+ const auto& recording=source.front().targets;
+ const auto frame=device.targets.framebuffers.find(recording.framebuffer);
+ const auto pass=device.targets.passes.find(recording.pass);
+ if(frame==device.targets.framebuffers.end()||pass==device.targets.passes.end()||
+    frame->second.generation!=recording.framebufferGeneration||pass->second.generation!=recording.passGeneration||
+    std::any_of(source.begin(),source.end(),[&](const auto& draw){
+     return draw.targets.pass!=recording.pass||draw.targets.passGeneration!=recording.passGeneration||
+            draw.targets.framebuffer!=recording.framebuffer||draw.targets.framebufferGeneration!=recording.framebufferGeneration;
+    })){
+  reason="原生光照的附件录制已失效或跨越多个通道";return {};
+ }
+ const auto output=requestOutputFramebuffer(device,recording,frame->second,{},outputs,OutputChange::Detached,false);
+ if(!output.pass){reason=output.error;return {};}
+ return planNativeScenePass(logical,device,command,source,{output.pass->framebuffer,recording.area,output.pass},inputs,reason);
 }
 bool hasBoundedText(const ms::Bytes& bytes){
  // The stock layout shader reads through a terminator and can emit one record per glyph,
@@ -7958,6 +8294,40 @@ void recordRenderDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw)
  if(draw.indexed){cmdDrawIndexed.load()(command,draw.count,draw.instances,draw.first,draw.baseVertex,draw.firstInstance);}
  else{gpuCmdDraw.load()(command,draw.count,draw.instances,draw.first,draw.firstInstance);}
 }
+void bindNativeSceneDraw(VkCommandBuffer command,const NativeSceneDraw& state){
+ constexpr auto graphics=VK_PIPELINE_BIND_POINT_GRAPHICS;
+ tintCmdBindPipeline.load()(command,graphics,state.pipeline);
+ if(state.viewport){tintCmdSetViewport.load()(command,0,1,&*state.viewport);}
+ if(state.scissor){gpuCmdSetScissor.load()(command,0,1,&*state.scissor);}
+ if(state.rate){state.rate->command(command,&state.rate->size,state.rate->combiners.data());}
+ if(state.stencil){
+  const auto stencil=gpuCmdSetStencilReference.load();
+  if((*state.stencil)[0]==(*state.stencil)[1]){stencil(command,VK_STENCIL_FACE_FRONT_AND_BACK,(*state.stencil)[0]);}
+  else{
+   stencil(command,VK_STENCIL_FACE_FRONT_BIT,(*state.stencil)[0]);
+   stencil(command,VK_STENCIL_FACE_BACK_BIT,(*state.stencil)[1]);
+  }
+ }
+ const auto bind=tintCmdBindDescriptorSets.load();
+ for(uint32_t set=0;set<state.recipe->layout->sets.size();++set){
+  const auto& offsets=state.descriptors.offsets[set];
+  bind(command,graphics,state.descriptors.layout,set,1,&state.descriptors.sets[set],uint32_t(offsets.size()),offsets.data());
+ }
+ for(uint32_t slot=0;slot<state.vertices.size();++slot){
+  if(state.vertices[slot]){upCmdBindVertexBuffers.load()(command,slot,1,&state.vertices[slot],&state.offsets[slot]);}
+ }
+ if(state.index){restoreIndexBuffer(command,state.index,state.indexOffset,state.indexType,state.indexSize,state.indexRange);}
+}
+[[maybe_unused]] void recordNativeScenePass(VkCommandBuffer command,const NativeScenePass& pass){
+ // Native replay runs between render passes. Its output images already have
+ // the copy/clear contents requested by the caller, in GENERAL.
+ RecordedOutputBinding{pass.scope}.record(command);
+ for(const auto& draw:pass.draws){
+  bindNativeSceneDraw(command,draw);
+  recordRenderDraw(command,draw.draw);
+ }
+ gpuCmdEndRenderPass.load()(command);
+}
 void bindVertexOverrides(VkCommandBuffer command,const std::vector<TextureDraw::VertexBinding>& vertices,bool replace){
  auto bind=upCmdBindVertexBuffers.load();
  for(const auto& vertex:vertices){
@@ -8673,10 +9043,10 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  auto draw=cmdDrawIndexed.load();
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
- observeDeferredDraw(command,render);
+ DeferredNativeCall scene{command};
  PublicPass observation(command,false);observation.draw(render);
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
- if(texture&&texture->passthrough){draw(c,count,instances,first,baseVertex,firstInstance);return;}
+ if(texture&&texture->passthrough){scene.native(render);draw(c,count,instances,first,baseVertex,firstInstance);return;}
  if(texture&&(texture->skip||!texture->vertices.empty()||texture->index||texture->attachments.changesOutputs)){
   executeTextureDraw(command,render,*texture);return;
  }
@@ -8799,6 +9169,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   if(shared){if(active)T().sharedMisses.fetch_add(1,std::memory_order_relaxed);}else T().tintMisses[part].fetch_add(1,std::memory_order_relaxed);
  }
  if(texture&&!texture->bindings.empty()){recordTexturePass(command,render,*texture);return;}
+ if(!texture){scene.native(render);}
 #endif
  draw(c,count,instances,first,baseVertex,firstInstance);
 }
@@ -8825,6 +9196,9 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
 #ifdef GIBOX_VK_TINT
  if(T().renderTextures||T().allSkins){
   if(n=="vkEndCommandBuffer")return wrap(upEndCommandBuffer,real,&tintOnEndCommandBuffer);
+  if(n=="vkCmdSetFragmentShadingRateKHR")return sceneFragmentRateHook(real);
+  if(n=="vkCmdSetScissorWithCount")return wrap(gpuCmdSetScissorWithCount,real,&resourceOnCmdSetScissorWithCount);
+  if(n=="vkCmdSetScissorWithCountEXT")return wrap(gpuCmdSetScissorWithCountEXT,real,&resourceOnCmdSetScissorWithCountEXT);
 #define SHADER_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
   SHADER_PASS_HOOKS(SHADER_WRAP)
   ATTACHMENT_HOOKS(SHADER_WRAP)
@@ -10818,6 +11192,8 @@ bool install(std::string& detail){
   ATTACHMENT_HOOKS(RESOURCE_LOAD)
   SHADER_PASS_HOOKS(RESOURCE_LOAD)
   get(gpuCmdDraw,"vkCmdDraw");
+  get(gpuCmdSetScissorWithCount,"vkCmdSetScissorWithCount");
+  get(gpuCmdSetScissorWithCountEXT,"vkCmdSetScissorWithCountEXT");
   get(upCreateComputePipelines,"vkCreateComputePipelines");
   get(upCmdDispatch,"vkCmdDispatch");
   get(gpuCmdClearAttachments,"vkCmdClearAttachments");
