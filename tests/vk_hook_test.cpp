@@ -1432,6 +1432,13 @@ ResourceGame = ref ib
 ib = ResourceMod
 if $scope == 1
  run = CustomShaderOuter
+else if $scope == 6 || $scope == 7
+ run = CustomShaderOuter
+ if $scope == 6
+  drawindexed = 6, 0, 0
+ else
+  drawindexed = 6, 3, 0
+ endif
 else if $scope == 2
  run = CustomShaderStage
 else if $scope == 3
@@ -1557,6 +1564,18 @@ endif
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,551,14,3,101,200,201,26226,204,204,2000,23,101,200,201}));
  assert(state.gpuPipelines.count(fake<VkPipeline>(551)));
+ // A second pass reuses the converted range, with the original pipeline restored between passes.
+ assert(driver.set("$scope",6));
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ const auto customPass=std::find(call.begin(),call.end(),551u);
+ assert(customPass!=call.end());
+ const auto restored=std::find(customPass+1,call.end(),3u);
+ assert(restored!=call.end()&&std::count(customPass+1,restored,14u)==1);
+ const auto caller=std::find(restored+1,call.end(),26226u);
+ assert(caller!=call.end()&&std::count(restored+1,caller,14u)==1&&std::count(caller+1,call.end(),23u)==1);
+ assert(driver.set("$scope",7)); // Same count and bindings, different firstIndex.
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((call==std::vector<uintptr_t>{26226}));
  assert(driver.set("$scope",2));call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
  const auto warnings=T().takeTextureEvents();

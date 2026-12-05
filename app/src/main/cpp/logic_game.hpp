@@ -86,7 +86,8 @@ public:
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
                   std::map<size_t,ShaderDraw> shaderResources{};
-                  std::map<size_t,migoto::IssuedDraw> dispatches{};};
+                  std::map<size_t,migoto::IssuedDraw> dispatches{};
+                  std::vector<size_t> packedSignatureEnds{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -257,7 +258,8 @@ public:
    plan.outputs=std::move(result.outputs);
   }
   plan.callerEffect=std::move(result.shaderRegex);
-  plan.signature=signature(part,&result,&d.bindings);
+  plan.signature=signature(part,&result,&d.bindings,
+                           plan.packed>1&&!plan.shaderCalls.empty()?&plan.packedSignatureEnds:nullptr);
   if(!undo){local.commit();}
   return plan;}
  // The prebuilt choice (animation frame or outfit) the current selection matches; -1 when it matches none.
@@ -278,7 +280,8 @@ public:
  // each with its kind, range and the identity of every field; "original|" first when the game's draw is not skipped.
  // A drawindexed of 0 indices, or one with ib = null, draws nothing and is not recorded (the converter's rules,
  // ModelConverter drawCalls).
- std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
+ std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr,
+                       std::vector<size_t>* packedEnds=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
   for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
@@ -303,7 +306,9 @@ public:
      }
     }
     out+=f.name+"="+identity(ref)+";";}
-   out+="|";}
+   out+="|";
+   if(packedEnds){packedEnds->push_back(out.size());}
+  }
   return out;}
  // An outside choice (the App's outfit selection, until keys reach the core): the variable as the main INI names it.
  // False when the logic has no such variable. The next tick's draws see it.

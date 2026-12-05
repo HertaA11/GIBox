@@ -699,6 +699,33 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
   if(!same){entry->second.reset();}
  }
 }
+// Several shader passes may issue the same packed geometry with different render states.
+// Match the converted choice with one occurrence per range, then restore the INI draw order.
+bool repeatedShaderRows(const SkinLogicPass& route,const ms::LogicDriver::LiveDraw& draw,std::vector<size_t>& rows){
+ if(draw.packedSignatureEnds.size()!=draw.packed||draw.packed<2||draw.shaderStacks.size()!=draw.instances.size())return false;
+ std::string choice=draw.original?"original|":"";
+ size_t begin=choice.size(),packed=0;
+ std::map<std::string_view,size_t> ranges;
+ std::set<size_t> ordinary;
+ for(size_t i=0;i<draw.instances.size();++i){
+  if(!draw.instances[i].packedGeometry()||draw.dispatches.count(i))continue;
+  if(packed>=draw.packed)return false;
+  const auto end=draw.packedSignatureEnds[packed++];
+  if(end<=begin||end>draw.signature.size())return false;
+  const std::string_view range(draw.signature.data()+begin,end-begin);
+  begin=end;
+  const auto [entry,first]=ranges.emplace(range,ranges.size());
+  if(first){choice.append(range);}
+  const auto index=entry->second;
+  if(draw.shaderStacks[i].empty()&&!ordinary.insert(index).second)return false;
+  rows.push_back(index);
+ }
+ if(packed!=draw.packed||begin!=draw.signature.size()||ranges.size()==packed)return false;
+ const auto found=route.rows.find(choice);
+ if(found==route.rows.end()||!found->second||found->second->size()!=ranges.size())return false;
+ for(auto& index:rows){index=(*found->second)[index];}
+ return true;
+}
 struct SharedSkin {
  uint64_t resourceVersion=0;
  std::shared_ptr<ms::VulkanSkinPayload> mesh=std::make_shared<ms::VulkanSkinPayload>();
@@ -7669,6 +7696,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    ms::LogicDriver::LiveDraw selection;
    const std::vector<size_t>* liveRows=nullptr;
+   std::vector<size_t> repeatedRows;
    std::optional<migoto::DrawUndo> undo;
    SkinLogic* pendingLogic=nullptr;
    std::optional<RelatedSkinDraw> pendingRelated;
@@ -7706,11 +7734,16 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     static const std::vector<size_t> noPackedRows;
     if(!selection.packed&&selection.total){liveRows=&noPackedRows;}
     else{
-     const auto& choices=profile.logicPasses[shared.slot].rows;
-     const auto selected=choices.find(selection.signature);
-     if(selected==choices.end()||!selected->second||selected->second->size()!=selection.packed||
-        (selection.packed>1&&!profile.logic->ordered)){miss(SkinMiss::Logic);return;}
-     liveRows=&*selected->second;
+     const auto& route=profile.logicPasses[shared.slot];
+     const auto selected=route.rows.find(selection.signature);
+     if(selection.packed>1&&!profile.logic->ordered){miss(SkinMiss::Logic);return;}
+     if(selected==route.rows.end()){
+      if(!repeatedShaderRows(route,selection,repeatedRows)){miss(SkinMiss::Logic);return;}
+      liveRows=&repeatedRows;
+     }else{
+      if(!selected->second||selected->second->size()!=selection.packed){miss(SkinMiss::Logic);return;}
+      liveRows=&*selected->second;
+     }
     }
     const auto instanceEnd=uint64_t(firstInstance)+instanceCount;
     for(auto& instance:selection.instances){
