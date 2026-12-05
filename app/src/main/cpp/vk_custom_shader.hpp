@@ -228,6 +228,7 @@ struct Shader {
  State state;
  std::string reason;
  unsigned regexEffect=0;
+ bool guardedCoverage=false;
  bool boundedTextLayout=false;
 };
 using ShaderPtr=std::shared_ptr<const Shader>;
@@ -745,6 +746,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
   unsigned regexEffect=0;
+  bool guardedCoverage=false;
   auto raster=game.raster;
   auto assembly=game.assembly;
   auto depth=game.depth;
@@ -805,7 +807,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
-   if(shader->regexEffect){regexEffect=shader->regexEffect;}
+   if(shader->regexEffect){regexEffect=shader->regexEffect;guardedCoverage=shader->guardedCoverage;}
    const auto& s=shader->state;
    if(s.topology){
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
@@ -970,7 +972,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
    const auto& source=game.stages[1];
    patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr,
-                                                                  layer?unsigned(color.size()):UINT32_MAX);
+                                                                  layer?unsigned(color.size()):UINT32_MAX,guardedCoverage);
    require(!patched.code.empty(),"ShaderRegex 未找到可安全修改的材质或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;

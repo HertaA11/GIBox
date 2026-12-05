@@ -97,19 +97,27 @@ OpReturn
 OpFunctionEnd
 )spv";
  spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
- const auto patch=[&](const std::string& source,unsigned effect,unsigned expected,unsigned location=UINT32_MAX){
+ const auto patch=[&](const std::string& source,unsigned effect,unsigned expected,unsigned location=UINT32_MAX,
+                      bool guardedCoverage=false,bool hdr=false){
   std::vector<uint32_t> code;
   assert(validator.Assemble(source,&code)&&validator.Validate(code));
   unsigned channels=0;
-  const auto result=Patch(code,"main").build(effect,2,&channels,false,location);
+  const auto result=Patch(code,"main").build(effect,2,&channels,hdr,location,guardedCoverage);
   assert(channels==expected&&bool(result.size())==bool(expected));
-  if(layerEffect(effect)&&expected){
+  if(expected){
    const auto fragment=customShader::reflect(result,"main",VK_SHADER_STAGE_FRAGMENT_BIT);
-   assert(fragment.output.at({location,0})==VK_FORMAT_R32G32B32A32_SFLOAT);
+   if(layerEffect(effect)){assert(fragment.output.at({location,0})==VK_FORMAT_R32G32B32A32_SFLOAT);}
+   const auto flag=fragment.resources.find({2,compositionBinding});
+   assert((flag!=fragment.resources.end())==guardedCoverage);
+   if(guardedCoverage){assert(flag->second.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&flag->second.bytes==32);}
   }
  };
  patch(fragment,Bloom,cutoutChannel);
  patch(fragment,ScalarCutout,cutoutChannel);
+ patch(fragment,Bloom,cutoutChannel,UINT32_MAX,true);
+ patch(fragment,ScalarCutout,cutoutChannel,UINT32_MAX,true);
+ patch(fragment,Bloom,0,UINT32_MAX,true,true);
+ patch(fragment,BackLayer,0,3,true);
  patch(fragment,BackLayer,cutoutChannel,3);
  patch(fragment,FrontScalarLayer,cutoutChannel,3);
  patch(fragment,OutlineLayerDiscard,0,3); // A material draw must never become an outline discard.
@@ -118,6 +126,7 @@ OpFunctionEnd
  auto early=fragment;
  early.insert(early.find("OpName"),"OpExecutionMode %main EarlyFragmentTests\n");
  patch(early,Bloom,0);
+ patch(early,Bloom,0,UINT32_MAX,true);
  patch(early,BackLayer,0,3);
  auto incomplete=fragment;
  const std::string ao="_UseLightMapColorAO";
@@ -133,7 +142,8 @@ OpReturn
 %viaSample = OpLabel
 )spv");
  patch(bypass,Bloom,0);
- std::cout<<"Vulkan TexFx material cutout: PASS (independent of emission, unsafe exits rejected)\n";
+ patch(bypass,ScalarCutout,0,UINT32_MAX,true);
+ std::cout<<"Vulkan TexFx material cutout: PASS (independent of emission, guarded fractional coverage, unsafe exits rejected)\n";
 }
 #endif
 static void texFxOutlineLayerTrial(){

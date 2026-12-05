@@ -23,6 +23,7 @@ inline bool outlineFlipped(unsigned effect){return effect==OutlineFlipped||effec
 inline bool layerEffect(unsigned effect){return effect>=BackLayer&&effect<=OutlineLayerDiscard;}
 inline bool materialEffect(unsigned effect){return effect==Bloom||effect==ScalarCutout||(layerEffect(effect)&&!outlineEffect(effect));}
 inline constexpr unsigned maskBinding=69,outlineBinding=70,paramsBinding=120;
+inline constexpr unsigned compositionBinding=121;
 inline constexpr unsigned emissiveChannel=1u<<1,bloomChannel=1u<<2,hsvChannel=1u<<3,cutoutChannel=1u<<4;
 
 // Operands for GLSL.std.450. The import ID is read from the module.
@@ -464,16 +465,18 @@ struct Patch {
   return sites;
  }
 
- // Keep fractional material coverage until a later pass can composite it.
  // An outline follows TexFx's bit 3 independently of the material coverage.
  void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites,
-                  uint32_t coverageOutput=0,bool front=false){
+                  uint32_t coverageOutput,bool front,uint32_t compositionReady){
   const auto type=id(),procedure=id(),pixel=id(),params=id(),entry=id(),discard=id(),done=id();
   const auto fallback=id(),hidden=id();
-  emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4});
+  if(compositionReady){emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4,floatType});}
+  else{emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4});}
   emit(functions,SpvOpFunction,{voidType,procedure,SpvFunctionControlMaskNone,type});
   emit(functions,SpvOpFunctionParameter,{vec4,pixel});
   emit(functions,SpvOpFunctionParameter,{vec4,params});
+  const auto composed=compositionReady?id():0;
+  if(composed){emit(functions,SpvOpFunctionParameter,{floatType,composed});}
   emit(functions,SpvOpLabel,{entry});
   emit(functions,SpvOpCompositeExtract,{floatType,fallback,params,3});
   uint32_t effective=fallback;
@@ -499,6 +502,16 @@ struct Patch {
    emit(functions,SpvOpFOrdNotEqual,{boolType,nonzero,effective,zeroFloat});
    emit(functions,SpvOpFOrdEqual,{boolType,full,effective,oneFloat});
    emit(functions,SpvOpSelect,{boolType,hidden,opaqueOutline,nonzero,full});
+  }else if(composed){
+   const auto present=id(),belowOne=id(),positive=id(),fractional=id(),removed=id(),full=id();
+   // Only a recording with a matching layer and composite may remove fractional pixels.
+   emit(functions,SpvOpFOrdGreaterThan,{boolType,present,composed,zeroFloat});
+   emit(functions,SpvOpFOrdGreaterThan,{boolType,positive,effective,zeroFloat});
+   emit(functions,SpvOpFOrdLessThan,{boolType,belowOne,effective,oneFloat});
+   emit(functions,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
+   emit(functions,SpvOpLogicalAnd,{boolType,removed,present,fractional});
+   emit(functions,SpvOpFOrdEqual,{boolType,full,effective,oneFloat});
+   emit(functions,SpvOpLogicalOr,{boolType,hidden,full,removed});
   }else{
    emit(functions,SpvOpFOrdEqual,{boolType,hidden,effective,oneFloat});
   }
@@ -515,7 +528,10 @@ struct Patch {
   }
   emit(functions,SpvOpReturn,{});
   emit(functions,SpvOpFunctionEnd,{});
-  for(const auto site:sites){emit(after[site],SpvOpFunctionCall,{voidType,id(),procedure,mask?mask:tune,tune});}
+  for(const auto site:sites){
+   if(compositionReady){emit(after[site],SpvOpFunctionCall,{voidType,id(),procedure,mask?mask:tune,tune,compositionReady});}
+   else{emit(after[site],SpvOpFunctionCall,{voidType,id(),procedure,mask?mask:tune,tune});}
+  }
  }
 
  // Upstream only recolors mask alpha in [8/256, 64/256). Filtered samples
@@ -737,10 +753,11 @@ struct Patch {
  }
 
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false,
-                             unsigned coverageLocation=UINT32_MAX){
+                             unsigned coverageLocation=UINT32_MAX,bool guardedCoverage=false){
   const bool layer=layerEffect(effect);
   const bool discardOutline=effect==OutlineLayerDiscard;
   if(layer&&(coverageLocation>=8||hdr))return {};
+  if(guardedCoverage&&(layer||hdr||!materialEffect(effect)))return {};
   const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
   const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
   const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
@@ -756,7 +773,7 @@ struct Patch {
                       (outline.at&&effect>=OutlineScalar&&!discardOutline);
   const auto sites=coverage?cutoutSites():std::vector<size_t>{};
   const bool cutout=!sites.empty();
-  if(layer&&!discardOutline&&!cutout)return {};
+  if((guardedCoverage||(layer&&!discardOutline))&&!cutout)return {};
   uint32_t layerOutput=0;
   if(layer&&!discardOutline){
    for(const auto& [variable,info]:variables){
@@ -827,7 +844,19 @@ struct Patch {
     patchHsv(pixel,hsvTune);
    }
    if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune);}
-   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer);}
+   uint32_t compositionReady=0;
+   if(guardedCoverage){
+    const auto flags=id(),flagPtr=id(),flagVec=id();
+    // The separate block can be finalized before submission without modifying cached INI parameter data.
+    emit(annotations,SpvOpDecorate,{flags,SpvDecorationDescriptorSet,set});
+    emit(annotations,SpvOpDecorate,{flags,SpvDecorationBinding,compositionBinding});
+    emit(declarations,SpvOpVariable,{blockPointer,flags,SpvStorageClassUniform});
+    emit(sampling,SpvOpAccessChain,{vecPointer,flagPtr,flags,zero});
+    emit(sampling,SpvOpLoad,{vec4,flagVec,flagPtr});
+    compositionReady=id();
+    emit(sampling,SpvOpCompositeExtract,{floatType,compositionReady,flagVec,0});
+   }
+   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer,compositionReady);}
    uint32_t delta=0;
    if(lighting&&!deferred.empty()){
     // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
