@@ -694,6 +694,37 @@ public final class CompatibilityTest {
         ByteBuffer packedIndices=Fixtures.view(out,extra.get("indices")),positions=Fixtures.view(out,extra.get("positions"));
         for(int i=0;i<3;i++)ok(positions.getFloat(packedIndices.getInt(i*4)*12)==4-i*2,"signed base and layer index buffer "+i);
         ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native loader rebases layer geometry after the regular streams");
+
+        String mixed=source.replace("ps-t69 = null\ndrawindexed = 3,0,0\n","ps-t69 = null\n")
+            .replace("match_first_index = 3\n","match_first_index = 3\nmatch_index_count = 9\n");
+        ok(!mixed.equals(source),"construct a part that draws only through T");
+        for(boolean layerOnly:new boolean[]{false,true}){
+            String text=layerOnly?mixed.replace("drawindexed = 3,0,0\n",""):mixed;
+            GimiPatternsTest.put(src,"Citlali.ini",text);
+            File model=new File(base,layerOnly?"only-transparent-layer":"mixed-transparent-layer");
+            StringBuilder conversion=new StringBuilder();
+            ModelConverter.convert(src,null,model,10000107,options,DECODE,conversion);
+            Map<String,Object> modelPart=Fixtures.part(model,0),manifest=Fixtures.manifest(model);
+            List<Object> sourceRules=Json.arr(modelPart.get("sourceDraws"),"legacy/transparent routes",layerOnly?1:2,layerOnly?1:2);
+            Map<String,Object> sourceRule=Json.obj(sourceRules.get(sourceRules.size()-1),"transparent caller");
+            ok(Fixtures.number(sourceRule,"first")==3&&Fixtures.number(sourceRule,"count")==9&&
+               Boolean.TRUE.equals(sourceRule.get("texFxOnly")),"T has its own exact game draw range");
+            Map<String,Object> transparent=Json.obj(modelPart.get("transparency"),conversion.toString());
+            for(Object raw:Json.arr(transparent.get("draws"),"two transparent variants",2,2)){
+                Map<String,Object> row=Json.obj(raw,"layer");
+                ok(row.get("sourceSlot").equals(sourceRule.get("slot"))&&Boolean.valueOf(!layerOnly).equals(row.get("extra")),
+                   "layer uses its own matched slot and valid geometry storage");
+            }
+            Map<String,Object> bodyDraw=Json.obj(Json.arr(modelPart.get("draws"),"base draws",1,1).get(0),"base draw");
+            ok(Fixtures.number(bodyDraw,"count")== (layerOnly?0:3),
+               "independent layers never turn into ordinary draws");
+            ok(Boolean.TRUE.equals(modelPart.get("vulkanOnly"))==layerOnly&&ModelManifest.read(model).version==5,
+               "Vulkan-only groups are excluded from legacy model rendering");
+            ok(String.valueOf(manifest.get("logic")).contains("CitlaliBody=hidden")&&
+               String.valueOf(manifest.get("logic")).contains("index_count=9"),
+               "original INI execution can reach the additional pass with its exact match_index_count");
+            ok(new ProcessBuilder(nativeChecker,model.getAbsolutePath()).inheritIO().start().waitFor()==0,"native standalone layer model");
+        }
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();

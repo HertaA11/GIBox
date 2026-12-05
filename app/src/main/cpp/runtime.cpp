@@ -130,10 +130,10 @@ std::vector<ModelInfo> scanModels(const std::string& root,std::map<std::string,M
    auto summary=readSummary(path);ModelInfo m;m.name=name;m.path=path;m.stamp=stamp;m.generation="g:"+summary.generation;m.id=summary.id;m.sceneTargets=summary.sceneTargets;m.animated=summary.animated;m.names=summary.names;m.learned=readLearned(path);m.variants=summary.variants;m.replaceWhen=summary.replaceWhen;m.outfit=summary.outfit;
    if(!m.id&&m.learned.id)m.id=m.learned.id;
    // Targets the runtime learned (also after a game update moved a part) take precedence over the converter's.
-   for(auto& p:summary.parts){PartInfo pi;pi.name=p.name;pi.group=p.renderer;pi.minBones=p.indexedBones?p.bones:0;pi.hasTarget=p.hasTarget&&p.target.bones>=pi.minBones;pi.target=p.target;if(p.hasTarget&&p.target.bones&&lowerLod(p.target.mesh))pi.lodMesh=p.target.mesh;
+   for(auto& p:summary.parts){if(!staticModelPart(p))continue;PartInfo pi;pi.name=p.name;pi.group=p.renderer;pi.minBones=p.indexedBones?p.bones:0;pi.hasTarget=p.hasTarget&&p.target.bones>=pi.minBones;pi.target=p.target;if(p.hasTarget&&p.target.bones&&lowerLod(p.target.mesh))pi.lodMesh=p.target.mesh;
     // A target learned from a lower level of detail (before 0.6.5) is dropped and learned again from the full mesh.
     auto l=m.learned.targets.find(p.name);if(l!=m.learned.targets.end()&&sameRenderer(l->second,p)&&!lowerLod(l->second.mesh)&&l->second.bones>=pi.minBones){pi.target=l->second;pi.hasTarget=true;}m.parts.push_back(pi);}
-   next[path]=m;out.push_back(m);
+   if(!m.parts.empty()){next[path]=m;out.push_back(m);}
   }catch(const std::exception&){}
  }
  cache.swap(next);std::sort(out.begin(),out.end(),[](auto& a,auto& b){return a.name<b.name;});return out;
@@ -141,7 +141,7 @@ std::vector<ModelInfo> scanModels(const std::string& root,std::map<std::string,M
 // Everything a build needs, read and checked off the game thread (model.hpp).
 // Textures: only those the chosen variant values draw; the others stay in model.bin until a variant switch needs them.
 std::shared_ptr<ModelFile> loadModel(const ModelInfo& info,const std::map<std::string,int>& chosen,bool verify=true){
- auto m=loadModelFile(info.path,false,verify);require("g:"+m->generation==info.generation,"加载期间 model.json 已变化");
+ auto m=loadModelFile(info.path,false,verify,-1,{},false,false,true);require("g:"+m->generation==info.generation,"加载期间 model.json 已变化");
  m->name=info.name;m->id=info.id;require(m->parts.size()==info.parts.size(),"加载期间 model.json 已变化");
  // The worker reads the old sidecar alongside the verified model. Hooks never open a bonemap file.
  if(!info.animated)for(size_t i=0;i<m->parts.size();i++){auto& part=m->parts[i];if(!info.parts[i].hasTarget||!part.sourceBones.empty())continue;

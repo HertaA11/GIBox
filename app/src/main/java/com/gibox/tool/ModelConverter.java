@@ -52,6 +52,7 @@ public final class ModelConverter {
         /** The 3DMigoto backend's draws per assignment (coreDraws); resolve uses them instead of the converter's own. */
         Map<Map<String,Integer>,List<Draw>> coreDraws=null;
         final Map<String,Set<String>> transparencyMaterialFields=new HashMap<>();
+        final Map<String,Draw> transparencyPasses=new LinkedHashMap<>();
         final LinkedHashMap<String,Section> sections=new LinkedHashMap<>();
         final LinkedHashMap<String,Integer> vars=new LinkedHashMap<>();
         final LinkedHashMap<String,Double> numbers=new LinkedHashMap<>();
@@ -168,7 +169,9 @@ public final class ModelConverter {
         File file;int stride;String format;int colorSpace;
         Resource(File f,int s,String t){file=f;stride=s;format=t;}
     }
-    static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
+    static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;
+        Map<String,Object> layerFields;
+        Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
     private static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
@@ -718,7 +721,7 @@ public final class ModelConverter {
     /** One renderer: union of every combination's vertices and index ranges, plus per-combination submeshes. */
     static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
-        Group transparency;
+        Group transparency;boolean vulkanOnly;
         Map<String,Object> sourceSkin;boolean ambiguousSkin;
         final ExtraBoneFallback extraBones=new ExtraBoneFallback();Group(Bones b,String n){bones=b;name=n;} }
     static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
@@ -953,24 +956,30 @@ public final class ModelConverter {
         return g.sectionSlots.computeIfAbsent(lower(draw.part)+"|"+draw.hash,k->readSourceDraw(ini,g,draw));
     }
     private static int readSourceDraw(Ini ini,Group g,Draw draw){
-        Section s=ini.sections.get("textureoverride"+lower(draw.part));if(s==null)return -1;
+        Map<String,Object> rule=sourceRule(ini,draw.part,draw.hash);
+        if(rule==null)return -1;
+        String key=rule.getOrDefault("gpu",draw.hash)+"|"+rule.get("first")+"|"+rule.get("count");
+        Integer existing=g.sourceSlots.get(key);if(existing!=null)return existing;
+        int slot=g.sourceDraws.size();if(slot>=64)return -1;
+        rule.put("slot",slot);g.sourceSlots.put(key,slot);g.sourceDraws.add(rule);return slot;
+    }
+    private static Map<String,Object> sourceRule(Ini ini,String part,String hash){
+        Section s=ini.sections.get("textureoverride"+lower(part));if(s==null)return null;
         Long first=null,count=null;String gpu=null;
         try{for(String line:s.lines){String[] a=kv(line);if(a==null)continue;
             if(a[0].equals("match_first_index"))first=Long.parseLong(a[1].trim());
             if(a[0].equals("match_index_count"))count=Long.parseLong(a[1].trim());
             if(a[0].equals("match_vulkan"))gpu=lower(a[1].trim());
-            if(a[0].startsWith("match_")&&!a[0].equals("match_first_index")&&!a[0].equals("match_index_count")&&!a[0].equals("match_priority")&&!a[0].equals("match_vulkan")&&!a[0].equals("match_vulkan_skin"))return -1;}}
-        catch(NumberFormatException e){return -1;}
-        if((first!=null&&(first<0||first>0xffffffffL))||(count!=null&&(count<=0||count>0xffffffffL)))return -1;
+            if(a[0].startsWith("match_")&&!a[0].equals("match_first_index")&&!a[0].equals("match_index_count")&&!a[0].equals("match_priority")&&!a[0].equals("match_vulkan")&&!a[0].equals("match_vulkan_skin"))return null;}}
+        catch(NumberFormatException e){return null;}
+        if((first!=null&&(first<0||first>0xffffffffL))||(count!=null&&(count<=0||count>0xffffffffL)))return null;
         if(gpu!=null){
             check(!gpu.isEmpty()&&gpu.length()<=512&&first!=null&&count!=null,"match_vulkan 必须同时提供 match_first_index 和 match_index_count");
-        }else if(!draw.hash.matches("[0-9a-f]{8}"))return -1;
-        String key=(gpu==null?draw.hash:gpu)+"|"+first+"|"+count;Integer existing=g.sourceSlots.get(key);if(existing!=null)return existing;
-        int slot=g.sourceDraws.size();if(slot>=64)return -1;
-        Map<String,Object> rule=gpu==null?Json.of("ib",draw.hash,"slot",slot):Json.of("gpu",gpu,"slot",slot);
-        if(gpu!=null&&draw.hash.matches("[0-9a-f]{8}"))rule.put("logicIb",draw.hash);
+        }else if(!hash.matches("[0-9a-f]{8}"))return null;
+        Map<String,Object> rule=gpu==null?Json.of("ib",hash):Json.of("gpu",gpu);
+        if(gpu!=null&&hash.matches("[0-9a-f]{8}"))rule.put("logicIb",hash);
         if(first!=null)rule.put("first",first);if(count!=null)rule.put("count",count);
-        g.sourceSlots.put(key,slot);g.sourceDraws.add(rule);return slot;
+        return rule;
     }
     private static void recordSourceSkin(Ini ini,Group group,Draw draw,List<Evaluated> providers,Map<String,Resource> resources,Resource position,Resource blend){
         if(group.ambiguousSkin)return;
@@ -1120,6 +1129,7 @@ public final class ModelConverter {
                 boolean indexed=g.bones.synthetic||g.vertices.requiredBones>g.bones.count;
                 int bones=indexed?g.vertices.requiredBones:g.bones.count;
                 Map<String,Object> part=Json.of("name",g.name,"renderer",g.bones.name,"bones",bones);
+                if(g.vulkanOnly)part.put("vulkanOnly",true);
                 part.putAll(emitGeometry(g,blob));
                 if(g.transparency!=null){
                     Map<String,Object> layers=new LinkedHashMap<>();
@@ -1487,11 +1497,42 @@ public final class ModelConverter {
             List<Object> results=Json.arr(reply.get("results"),"results",batch.size(),batch.size());
             for(Object r:results)out.add(coreDrawsOf(L,Json.obj(r,"3dm 后端结果"),!texFx.isEmpty(),diagnostics));}
         return out;}
+    private static Map<String,Object> probeLayerFields(LogicLayout layout,String part,Map<String,Object> bindings,String prefix){
+        String[] found=new String[3];
+        for(Map.Entry<String,Object> binding:bindings.entrySet()){
+            String slot=binding.getKey();
+            if(!slot.matches("vb[0-9]+"))continue;
+            String name=coreName(binding.getValue(),prefix);
+            if(unbound(name))continue;
+            Resource resource=layout.probeResources.get(lower(name));
+            if(resource==null)continue;
+            int kind=streamKind(resource);
+            if(kind<0||kind>=found.length)continue;
+            check(found[kind]==null,part+" 的 "+streamName(kind)+" 顶点流有多个运行时绑定");
+            found[kind]=slot;
+        }
+        Map<String,Object> fields=new LinkedHashMap<>();
+        for(int k=0;k<LOGIC_FIELDS.length;k++){
+            String field=LOGIC_FIELDS[k],from=part,slot=field;
+            if(k>=1&&k<=3){
+                int stream=k-1;
+                slot=found[stream];
+                if(slot==null){
+                    slot=layout.providerSlots[stream];
+                    if(stream<2)from="skin";
+                }
+                check(slot!=null,part+" 的 "+streamName(stream)+" 顶点流来源不明");
+            }
+            fields.put(field,Arrays.asList(from,slot));
+        }
+        return fields;
+    }
     private static List<Draw> coreDrawsOf(LogicLayout L,Map<String,Object> reply,boolean transparency,Set<String> diagnostics)throws Exception{
         Map<String,Map<String,Object>> byName=new LinkedHashMap<>();for(Object x:Json.arr(reply.get("passes"),"passes",1,256)){Map<String,Object> p=Json.obj(x,"pass");byName.put((String)p.get("name"),p);}
         String prefix="resource\\"+lower(L.mainNs)+"\\";List<Draw> out=new ArrayList<>();
         for(Object raw:L.passes){Map<String,Object> pass=Json.obj(raw,"pass");String part=(String)pass.get("name");if(part.equals("skin"))continue;Map<String,Object> got=byName.get(part);check(got!=null,"缺少绘制结果："+part);
-            Map<String,Object> fields=Json.obj(L.fields.get(part),"fields");
+            boolean probe=transparency&&L.probes.contains(part);
+            Map<String,Object> fixedFields=probe?null:Json.obj(L.fields.get(part),"fields");
             String list=transparency?"transparency":"draws";
             for(Object dx:Json.arr(got.get(list),list,0,64))try{
                 Map<String,Object> d=Json.obj(dx,"draw");Map<String,Object> b=Json.obj(d.get("bindings"),"bindings");
@@ -1510,6 +1551,7 @@ public final class ModelConverter {
                 }
                 String ib=coreName(b.get("ib"),prefix);if("null".equals(ib)||(transparency&&ib==null))continue;
                 check(ib!=null,part+" 的绘制没有用 MOD 的索引缓冲");
+                Map<String,Object> fields=probe?probeLayerFields(L,part,b,prefix):fixedFields;
                 Map<String,String> bindings=new LinkedHashMap<>();bindings.put("ib",ib);
                 for(int k=0;k<3;k++){String t=coreName(b.get("ps-t"+k),prefix);if(t!=null)bindings.put("ps-t"+k,t);}
                 for(String field:MATERIAL_FIELDS)if(b.containsKey(field))bindings.put(field,coreName(b.get(field),prefix));
@@ -1518,7 +1560,8 @@ public final class ModelConverter {
                     if(from.equals(part))ref=b.get(slot);else{Map<String,Object> other=byName.get(from);check(other!=null,"缺少绘制结果："+from);List<Object> od=Json.arr(other.get("draws"),"draws",0,64);
                         ref=Json.obj(od.isEmpty()?other.get("bindings"):Json.obj(od.get(0),"draw").get("bindings"),"bindings").get(slot);}
                     String n=coreName(ref,prefix);check(n!=null&&!n.equals("null"),part+" 的 "+streamName(k)+" 顶点流不是 MOD 的资源（"+ref+"）");bindings.put(streamKey(k),n);}
-                Draw x=new Draw(part,bindings,count,start);x.base=base;x.hash=String.valueOf(Json.obj(pass.get("bindings"),"bindings").get("ib"));x.issuer=part;out.add(x);
+                Draw x=new Draw(part,bindings,count,start);x.base=base;x.hash=String.valueOf(Json.obj(pass.get("bindings"),"bindings").get("ib"));
+                x.issuer=part;if(probe)x.layerFields=fields;out.add(x);
             }catch(IllegalArgumentException ex){
                 if(!transparency)throw ex;
                 if(diagnostics.size()<16)diagnostics.add(part+"："+ex.getMessage());
@@ -1582,7 +1625,8 @@ public final class ModelConverter {
     }
 
     private static void packTransparency(Ini ini,File src,Build b,List<Map<String,Integer>> kept,Variation variation,
-                                         Map<String,String> mapping,CoreDraws core,StringBuilder log)throws Exception{
+                                         List<Bones> bones,Map<String,String> mapping,String fallback,
+                                         CoreDraws core,StringBuilder log)throws Exception{
         if(!b.indexedVulkan||core==null||ini.shaderLibraryRoot==null)return;
         boolean referenced=false;
         for(File file:logicSet(ini,src)){
@@ -1597,52 +1641,90 @@ public final class ModelConverter {
         List<List<Draw>> replay;
         LogicLayout layout;
         Set<String> diagnostics=new LinkedHashSet<>();
+        Map<String,Resource> rs=resources(ini,src,variation.runs.get(0));
         try{
             List<Object> files=installedTexFx(ini.shaderLibraryRoot);
             check(!files.isEmpty(),"找不到公共 TexFx 组件");
             StringBuilder why=new StringBuilder();layout=layout(ini,src,kept,mapping,why);
-            check(layout!=null&&!layout.firstDraw.isEmpty(),"缺少可匹配的模型绘制 "+why);
+            check(layout!=null,"缺少可匹配的模型绘制 "+why);
+            probeTransparency(ini,layout,rs,mapping,diagnostics);
+            if(layout.firstDraw.isEmpty()&&layout.probes.isEmpty())return;
             replay=coreDrawsOf(layout,transparencyAssignments(variation,log),core,files,diagnostics);
         }catch(Exception ex){
             log.append("TexFx 独立透明资源未打包：").append(ex.getMessage()).append('\n');return;
         }
 
-        Map<String,Group> sources=new HashMap<>();
-        Set<String> ambiguous=new HashSet<>();
+        Map<String,Group> sources=new HashMap<>(),byIb=new HashMap<>(),groups=new LinkedHashMap<>(b.groups);
+        Set<String> ambiguous=new HashSet<>(),ambiguousIb=new HashSet<>();
         for(Group owner:b.groups.values())for(Map.Entry<String,Integer> entry:owner.sectionSlots.entrySet()){
             if(entry.getValue()<0)continue;
             if(sources.putIfAbsent(entry.getKey(),owner)!=null)ambiguous.add(entry.getKey());
+            String hash=entry.getKey().substring(entry.getKey().lastIndexOf('|')+1);
+            Group previous=byIb.putIfAbsent(hash,owner);
+            if(previous!=null&&previous!=owner)ambiguousIb.add(hash);
         }
         Map<String,Set<String>> fields=new HashMap<>();
+        Map<String,Map<String,Object>> streamFields=new HashMap<>();
+        Set<String> unstableStreams=new HashSet<>();
         for(List<Draw> draws:replay)for(Draw layer:draws){
             Set<String> added=fields.computeIfAbsent(layer.part,k->new TreeSet<>());
             for(String field:MATERIAL_FIELDS)if(layer.bindings.containsKey(field))added.add(field);
+            if(layer.layerFields!=null){
+                Map<String,Object> prior=streamFields.putIfAbsent(layer.part,layer.layerFields);
+                if(prior!=null&&!prior.equals(layer.layerFields))unstableStreams.add(layer.part);
+            }
         }
-        Map<Group,Map<String,Draw>> byPart=new LinkedHashMap<>();
+        for(String part:unstableStreams)diagnostics.add(part+"：不同款式使用不同的顶点流绑定，无法共用透明绘制入口");
+        Map<Group,Map<List<String>,Draw>> byPart=new LinkedHashMap<>();
         for(List<Draw> draws:replay)for(Draw layer:draws){
             String source=lower(layer.part)+"|"+layer.hash;
-            Group owner=ambiguous.contains(source)?null:sources.get(source);
+            if(ambiguous.contains(source)||unstableStreams.contains(layer.part))continue;
+            Group owner=sources.get(source);
+            if(owner==null&&layer.layerFields!=null){
+                Bones target=null;
+                try{target=target(layer.part,bones,mapping);}
+                catch(IllegalArgumentException ex){
+                    if(mapping.containsKey(lower(layer.part))){diagnostics.add(layer.part+"："+ex.getMessage());continue;}
+                }
+                if(ambiguousIb.contains(layer.hash)){diagnostics.add(layer.part+"：原始 IB 对应多个渲染器");continue;}
+                Group shared=byIb.get(layer.hash);
+                if(target==null&&shared!=null)target=shared.bones;
+                if(target==null&&fallback!=null)for(Bones candidate:bones)if(candidate.name.equalsIgnoreCase(fallback)){target=candidate;break;}
+                if(target==null||(shared!=null&&shared.bones!=target)){
+                    diagnostics.add(layer.part+"：无法确认透明绘制的渲染器");continue;
+                }
+                Bones resolved=target;
+                owner=groups.computeIfAbsent(lower(target.name),k->new Group(resolved,"Part"+groups.size()));
+                byIb.putIfAbsent(layer.hash,owner);sources.put(source,owner);
+            }
             if(owner==null)continue;
             Set<String> names=new LinkedHashSet<>(Arrays.asList(LOGIC_FIELDS));
-            Set<String> material=new TreeSet<>(Json.obj(layout.fields.get(layer.part),"透明绘制字段").keySet());
+            Set<String> material=new TreeSet<>(layer.layerFields!=null?layer.layerFields.keySet():
+                Json.obj(layout.fields.get(layer.part),"透明绘制字段").keySet());
             material.removeAll(names);material.addAll(fields.get(layer.part));names.addAll(material);
             StringBuilder why=new StringBuilder();
             String key=logicSignature(Collections.singletonList(layer),true,layout.byName,layout.table,layout.mainNs,names,why);
             if(key==null){if(diagnostics.size()<16)diagnostics.add(why.toString());continue;}
-            byPart.computeIfAbsent(owner,g->new LinkedHashMap<>()).putIfAbsent(key,layer);
+            byPart.computeIfAbsent(owner,g->new LinkedHashMap<>()).putIfAbsent(Arrays.asList(source,key),layer);
         }
         int rows=0;
-        Map<String,Resource> rs=resources(ini,src,variation.runs.get(0));
         // Resource definitions are resolved by the command interpreter; both ordinary and layer buffers
         // are packed with the same index rebasing and vertex format conversions.
-        for(Map.Entry<Group,Map<String,Draw>> item:byPart.entrySet()){
+        for(Map.Entry<Group,Map<List<String>,Draw>> item:byPart.entrySet()){
             Group owner=item.getKey(),extra=new Group(owner.bones,owner.name);
+            extra.sourceSlots.putAll(owner.sourceSlots);extra.sectionSlots.putAll(owner.sectionSlots);extra.sourceDraws.addAll(owner.sourceDraws);
             Build materialRegistry=new Build();materialRegistry.materials.putAll(b.materials);
             List<Object> packed=new ArrayList<>();
+            boolean onlyLayers=owner.vertices.size()==0;
             try{
                 check(item.getValue().size()<=1024,"透明绘制范围超过部件预算");
-                for(Map.Entry<String,Draw> entry:item.getValue().entrySet()){
+                for(Map.Entry<List<String>,Draw> entry:item.getValue().entrySet()){
                     Draw layer=entry.getValue();boolean rigid=rigid(owner.bones);
+                    int sourceSlot=sourceDraw(ini,extra,layer);check(sourceSlot>=0,"缺少可匹配的透明绘制入口："+layer.part);
+                    if(layer.layerFields!=null){
+                        check(sourceSlot>=owner.sourceDraws.size(),"透明绘制入口与普通绘制重合："+layer.part);
+                        Json.obj(extra.sourceDraws.get(sourceSlot),"透明绘制入口").put("texFxOnly",true);
+                    }
                     Resource pos=stream(rs,layer.bindings,0),blend=rigid?new Resource(pos.file,32,""):stream(rs,layer.bindings,1);
                     Resource tex=stream(rs,layer.bindings,2),ib=resource(rs,layer.bindings.get("ib"));
                     check(ib!=null,"缺少透明绘制索引流");
@@ -1652,15 +1734,25 @@ public final class ModelConverter {
                     boolean ownGeometry=range==null;
                     if(ownGeometry)range=packRange(extra,b,layer,pos,blend,tex,ib,rigid?owner.bones.count:512,flip);
                     MaterialDef mat=packedMaterial(materialRegistry,tx,flip);
-                    packed.add(Json.of("key",entry.getKey(),"start",range[0],"count",range[1],"material",mat.name,
-                        "extra",ownGeometry,"sourceSlot",owner.sectionSlots.get(lower(layer.part)+"|"+layer.hash)));
+                    packed.add(Json.of("key",entry.getKey().get(1),"start",range[0],"count",range[1],"material",mat.name,
+                        "extra",ownGeometry&&!onlyLayers,"sourceSlot",sourceSlot));
                 }
                 check((long)owner.vertices.size()+extra.vertices.size()<=500000&&
                     (long)owner.indices.size()+extra.indices.size()<=15000000&&materialRegistry.materials.size()<=256,
                     "透明几何或材质超过模型预算");
                 fixUnweighted(extra);
+                owner.sourceSlots.putAll(extra.sourceSlots);owner.sectionSlots.putAll(extra.sectionSlots);
+                owner.sourceDraws.clear();owner.sourceDraws.addAll(extra.sourceDraws);
+                if(onlyLayers){
+                    owner.vertices=extra.vertices;owner.indices=extra.indices;
+                    extra=new Group(owner.bones,owner.name);owner.vulkanOnly=true;
+                    b.groups.put(lower(owner.bones.name),owner);
+                }
                 owner.transparency=extra;extra.draws=packed;b.materials.putAll(materialRegistry.materials);rows+=packed.size();
-                for(Draw layer:item.getValue().values())ini.transparencyMaterialFields.put(layer.part,fields.get(layer.part));
+                for(Draw layer:item.getValue().values()){
+                    ini.transparencyMaterialFields.put(layer.part,fields.get(layer.part));
+                    if(layer.layerFields!=null)ini.transparencyPasses.putIfAbsent(layer.part,layer);
+                }
             }catch(IllegalArgumentException|IOException ex){log.append("TexFx ").append(owner.bones.name).append(" 透明资源未打包：").append(ex.getMessage()).append('\n');}
         }
         for(String message:diagnostics)log.append("TexFx 透明资源：").append(message).append('\n');
@@ -1672,8 +1764,41 @@ public final class ModelConverter {
      *  draws per assignment. Null, with the reason in why, when that cannot be stated. */
     static final class LogicLayout {final List<File> files=new ArrayList<>();final List<String> namespaces=new ArrayList<>(),texts=new ArrayList<>();String mainNs;Map<String,String> table;
         final Map<String,Map<String,String>> materialCalls=new LinkedHashMap<>();
-        final Map<String,LogicSection> byName=new HashMap<>();final List<Object> passes=new ArrayList<>();final Map<String,Object> fields=new LinkedHashMap<>();
+        final Map<String,LogicSection> byName=new LinkedHashMap<>();final List<Object> passes=new ArrayList<>();final Map<String,Object> fields=new LinkedHashMap<>();
+        final String[] providerHashes=new String[3],providerSlots=new String[3];
+        final Set<String> probes=new HashSet<>();Map<String,Resource> probeResources;
         final Map<String,Draw> firstDraw=new LinkedHashMap<>();final List<List<Draw>> drawn=new ArrayList<>();}
+    private static void addLogicPass(LogicLayout layout,String part,String ib,Long first,Long count){
+        Map<String,Object> bindings=new LinkedHashMap<>();bindings.put("ib",ib);
+        if(layout.providerHashes[2]!=null)bindings.put(layout.providerSlots[2],layout.providerHashes[2]);
+        Map<String,Object> call=Json.of("instance_count",1L,"first_instance",0L);
+        if(first!=null)call.put("first_index",first);
+        if(count!=null)call.put("index_count",count);
+        layout.passes.add(Json.of("name",part,"bindings",bindings,"checks",Arrays.asList("vb0","vb1","vb2","ib"),"call",call));
+    }
+    private static void probeTransparency(Ini ini,LogicLayout layout,Map<String,Resource> resources,Map<String,String> mapping,
+                                          Set<String> diagnostics){
+        Map<String,Integer> rules=new HashMap<>();
+        Set<String> split=new HashSet<>(),used=new HashSet<>();
+        for(LogicSection section:layout.byName.values()){
+            rules.merge(section.hash+"|"+section.first,1,Integer::sum);
+            if(section.first!=null)split.add(section.hash);
+            if(layout.firstDraw.containsKey(section.name))used.add(section.hash+"|"+section.first);
+        }
+        layout.probeResources=resources;
+        for(LogicSection section:layout.byName.values()){
+            String key=section.hash+"|"+section.first;
+            if(!section.hash.matches("[0-9a-f]{8}")||used.contains(key)||rules.get(key)!=1||
+               (section.first==null&&split.contains(section.hash))||"skip".equalsIgnoreCase(mapping.get(lower(section.name))))continue;
+            Map<String,Object> rule;
+            try{rule=sourceRule(ini,section.name,section.hash);}
+            catch(IllegalArgumentException ex){diagnostics.add(section.name+"："+ex.getMessage());continue;}
+            if(rule==null)continue;
+            if(layout.passes.size()>=256){diagnostics.add("独立透明绘制的候选入口超过回放预算");break;}
+            addLogicPass(layout,section.name,section.hash,section.first,(Long)rule.get("count"));
+            layout.probes.add(section.name);
+        }
+    }
     static LogicLayout layout(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,StringBuilder why)throws Exception{
         LogicLayout L=new LogicLayout();List<File> files=logicSet(ini,src);
         if(files.isEmpty()||files.size()>64){why.append("INI 文件数 ").append(files.size());return null;}
@@ -1688,7 +1813,7 @@ public final class ModelConverter {
         Map<String,Integer> vars0=assignments.get(0);Map<String,Resource> rs0=resources(ini,src,vars0);
         for(Resource resource:rs0.values())if(streamKind(resource)==3){why.append("合并静态顶点流使用内置转换器");return null;}
         // The vertex-buffer sections that serve every part (no draw, no IB): their hash and the slot they bind.
-        String[] hash=new String[3],slot=new String[3];
+        String[] hash=L.providerHashes,slot=L.providerSlots;
         for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")){Evaluated e=new Evaluated(ini,s,vars0,rs0);
             if(e.declaresDraw||e.bindings.containsKey("ib")||e.hash.isEmpty())continue;
             for(int k=0;k<3;k++){String v=e.bindings.get(streamKey(k));if(v==null)continue;String at=null;
@@ -1700,6 +1825,7 @@ public final class ModelConverter {
         // The draws converted: the 3DMigoto backend's once it ran (the logic data then records what the core in the game
         // will select), else the converter's own.
         for(Map<String,Integer> vars:assignments){List<Draw> ds=new ArrayList<>();List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping))if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part)))){ds.add(d);L.firstDraw.putIfAbsent(d.part,d);}L.drawn.add(ds);}
+        ini.transparencyPasses.forEach(L.firstDraw::putIfAbsent);
         Set<String> keys=new HashSet<>();
         if(hash[0]!=null||hash[1]!=null){Map<String,Object> b=new LinkedHashMap<>();List<Object> checks=new ArrayList<>();
             for(int k=0;k<2;k++)if(hash[k]!=null){if(b.containsKey(slot[k])){why.append("Position 和 Blend 在同一槽位");return null;}b.put(slot[k],hash[k]);checks.add(slot[k]);}
@@ -1711,17 +1837,16 @@ public final class ModelConverter {
         }
         for(Draw d:L.firstDraw.values()){LogicSection own=L.byName.get(d.part);Long first=own==null?null:own.first;
             if(!keys.add(d.hash+"|"+first)){why.append(d.part).append(" 和另一个部件的 hash / match_first_index 相同，无法分开");return null;}
-            Map<String,Object> b=new LinkedHashMap<>();b.put("ib",d.hash);if(hash[2]!=null)b.put(slot[2],hash[2]);
-            Map<String,Object> call=Json.of("instance_count",1L,"first_instance",0L);
-            if(first!=null)call.put("first_index",first);
-            L.passes.add(Json.of("name",d.part,"bindings",b,"checks",Arrays.asList("vb0","vb1","vb2","ib"),"call",call));
+            Long count=d.layerFields==null?null:(Long)sourceRule(ini,d.part,d.hash).get("count");
+            addLogicPass(L,d.part,d.hash,first,count);
             Map<String,Object> r=new LinkedHashMap<>();
-            for(String f:LOGIC_FIELDS){String from=d.part,at=f;
+            if(d.layerFields!=null)r.putAll(d.layerFields);
+            else for(String f:LOGIC_FIELDS){String from=d.part,at=f;
                 if(!f.equals("ib")&&!f.startsWith("ps-t")){int k=f.equals("position")?0:f.equals("blend")?1:2;String v=d.bindings.get(streamKey(k));at=null;
                     for(Map.Entry<String,String> x:d.bindings.entrySet())if(x.getKey().matches("vb[0-9]+")&&v!=null&&v.equals(x.getValue()))at=x.getKey();   // its own binding
                     if(at==null){if(hash[k]==null){why.append(d.part).append(" 的 ").append(streamName(k)).append(" 来源不明");return null;}at=slot[k];if(k<2)from="skin";}}
                 r.put(f,Arrays.asList(from,at));}
-            Set<String> material=captured.get(d.part);
+            Set<String> material=captured.computeIfAbsent(d.part,k->new TreeSet<>());
             material.addAll(ini.transparencyMaterialFields.getOrDefault(d.part,Collections.emptySet()));
             for(String field:material)
                 r.put(field,Arrays.asList(d.part,field));
@@ -1933,6 +2058,7 @@ public final class ModelConverter {
             if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
             memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&driven==null;
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
+            packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
             if(b.groups.isEmpty()&&textureOnly(ini))check(false,"所选 INI "+ini.file.getName()+" 是纯贴图 MOD：只把贴图换到游戏自己的模型上，没有自己的网格（IB 和顶点缓冲）。GIBox 还不支持纯贴图 MOD；脸部贴图（FaceHeadDiffuse）目前只在带网格的 MOD 里随网格一起替换"+textureDiag(src,ini,id,dest,o,log));
             check(!b.groups.isEmpty(),"所选 INI "+ini.file.getName()+" 没有可转换的模型绘制："+(o.variants?"已开启款式枚举；请检查是否为纯贴图配置、部件全部跳过或依赖未支持的外部绘制命令":"当前只转换默认款式；可在手动转换中开启‘转换全部款式’，并检查部件映射及外部绘制命令"));
             if(o.gpuScene)for(Group g:b.groups.values()){
@@ -1943,16 +2069,16 @@ public final class ModelConverter {
                 log.append(g.name).append("：保留 MOD 原始骨骼索引，Vulkan 将按实时矩阵范围检查\n");
             Set<String> shown=new LinkedHashSet<>();
             Object replaceWhen=null;
-            try{for(Group g:b.groups.values())g.draws=drawTable(g,var,sigOf,kept.size(),shown);
+            boolean independentLayers=!ini.transparencyPasses.isEmpty();
+            try{for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=drawTable(g,var,sigOf,kept.size(),shown);
                 Group gate=new Group(null,"replacement");
                 for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
-                replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
+                if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
             catch(Entangled e){log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
                 check(sig[0].startsWith("replace\n"),"初始款式关闭替换，且其关联款式无法分组；不能把关闭状态转换成空模型");
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}
             for(Group g:b.groups.values()){int trimmed=g.vertices.trimmed;if(trimmed>0)log.append(g.bones.name).append("：已清理 ").append(trimmed).append(" 个顶点中占比不超过 ").append(WEIGHT_EPSILON).append(" 的微小权重，并重新归一化\n");int fixed=fixUnweighted(g);if(fixed>0)log.append(g.bones.name).append("：").append(fixed).append(" 个顶点没有权重（MOD 本身的问题，PC 上这些点会被拉到原点），已沿用最近顶点的权重\n");}
-            packTransparency(ini,src,b,kept,var,map,o.transparencyCore!=null?o.transparencyCore:o.core,log);
             for(Group g:b.groups.values())log.append(g.bones.name).append(": ").append(g.vertices.size()).append(" 顶点，").append(g.indices.size()).append(" 索引").append(g.bones.synthetic?(SceneModels.loginDoor(g.bones.target)?"（使用登录场景天空门的原骨骼索引）":"（骨骼取自游戏内角色）"):g.bones.target==null?"（骨骼库没有网格特征，首次在场景中出现时识别）":"").append('\n');
             for(String x:ini.external){
                 String call=lower(x);
@@ -1976,7 +2102,7 @@ public final class ModelConverter {
             Map<String,Resource> effectAssets=shaderAssets(ini,src,log);
             Map<String,Object> data=emit(tmp,b,kept.size(),decoder,effectAssets,log);if(swaps!=null)data.put("textures",swaps);
             String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
-            Map<String,Object> manifest=Json.of("format","gibox-model","version",2,"name",dest.getName(),"generation",generation,
+            Map<String,Object> manifest=Json.of("format","gibox-model","version",independentLayers?5:2,"name",dest.getName(),"generation",generation,
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
             if(!shown.isEmpty()){
                 List<Object> vars=new ArrayList<>();Map<String,Object> defaults=new LinkedHashMap<>();long product=1;
@@ -1992,10 +2118,11 @@ public final class ModelConverter {
                 .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
                     field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));
             if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+                else if(independentLayers)throw new IllegalArgumentException("TexFx 透明部件缺少可对应原始 INI 的绘制入口，见转换日志");
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
-            if(replaceWhen!=null){manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质；此模型需要支持格式 3 的 GIBox\n");}
+            if(replaceWhen!=null){if(!independentLayers)manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.

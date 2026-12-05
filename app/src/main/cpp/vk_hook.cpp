@@ -11209,6 +11209,8 @@ SkinLogicPass findSkinLogicPass(const LogicSpec& logic,const SourceDraw& draw){
   if(ib==pass.bindings.end()||ib->second!=*hash)continue;
   const auto first=pass.call.find("first_index");
   if(first==pass.call.end()?draw.first>=0:double(first->second)!=double(draw.first))continue;
+  const auto count=pass.call.find("index_count");
+  if(count!=pass.call.end()&&double(count->second)!=double(draw.count))continue;
   if(selected)return {};
   selected=&pass;
  }
@@ -11355,11 +11357,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
   std::set<unsigned> slots;unsigned count=0;
   for(const auto& r:source){
    require(r.slot<model::maxSlot&&slots.insert(r.slot).second,"原始 INI 的绘制槽有歧义");
-   count=std::max(count,r.slot+1);const vkcap::IniSkinRule draw{profile,r.slot,r.first,r.count};
-   if(!r.gpu.empty()){
-    auto match=vkcap::resourceMatches(r.gpu);require(bool(match)&&r.first>=0&&r.count>0,"match_vulkan 规则无效，须同时提供绘制起点和索引数量");
-    gpuRules.push_back({draw,std::move(*match)});
-   }else{auto h=vkcap::drawHash(r.ib);require(bool(h),"原始 INI 的索引哈希无效");rules[*h].push_back(draw);}
+   count=std::max(count,r.slot+1);
   }
   SharedSkin skin;skin.resourceVersion=nextResourceVersion.fetch_add(1,std::memory_order_relaxed);skin.variants=summary.variants;skin.replaceWhen=summary.replaceWhen;
   if(logic){
@@ -11376,6 +11374,18 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     return skin.logicPasses[rule.slot].pass!=nullptr;
    })),"实时 INI 款式缺少完整的 Vulkan 绘制入口，请重新转换");
   const auto* layers=skin.effectLibraries?part.transparency.get():nullptr;
+  bool registered=false,missingLayers=false;
+  for(const auto& r:source){
+   if(r.texFxOnly&&(!layers||!skin.logicPasses[r.slot].pass)){missingLayers=true;continue;}
+   const vkcap::IniSkinRule draw{profile,r.slot,r.first,r.count};
+   if(!r.gpu.empty()){
+    auto match=vkcap::resourceMatches(r.gpu);require(bool(match)&&r.first>=0&&r.count>0,"match_vulkan 规则无效，须同时提供绘制起点和索引数量");
+    gpuRules.push_back({draw,std::move(*match)});
+   }else{auto h=vkcap::drawHash(r.ib);require(bool(h),"原始 INI 的索引哈希无效");rules[*h].push_back(draw);}
+   registered=true;
+  }
+  if(missingLayers){catalog.notes.push_back("Vulkan "+name+" 独立 TexFx 绘制缺少实时 INI 或公共组件，保留对应原绘制");}
+  if(!registered)continue;
   const bool useLayerGeometry=layers&&layers->geo.n&&withLayers<=budget;
   skin.iniDraws.resize(count);*skin.mesh=packVulkanSkin(part,{},count,{},true,useLayerGeometry);
   skin.rigid=summary.parts[i].hasTarget&&!summary.parts[i].target.bones;
@@ -11689,6 +11699,9 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
   if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos)continue;
   const auto dir=shared+"/models/"+name;if(!exists(dir+"/model.json"))continue;
   try{Candidate x{name,dir,readSummary(dir),{}};if(x.summary.animated)throw std::runtime_error("自定义逐帧网格暂未接入");
+   auto& parts=x.summary.parts;
+   parts.erase(std::remove_if(parts.begin(),parts.end(),[](const auto& part){return !staticModelPart(part);}),parts.end());
+   if(parts.empty()){notes.push_back(name+"：独立 TexFx 绘制需要原始 INI Vulkan 路径，保留游戏原模");continue;}
    for(const auto& part:x.summary.parts){
     const auto& t=part.target;require(part.hasTarget&&t.bones&&t.submeshes<=model::maxSlot,"没有带骨骼的完整网格指纹");
     std::set<std::string> owners;
@@ -11715,7 +11728,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
  auto& rigs=*rigTable;
  std::vector<vkcap::SkinRoute> optionalRoutes;
  for(auto& c:candidates)try{
-  auto m=loadModelFile(c.dir,false,true,-1,c.summary.generation,true);
+  auto m=loadModelFile(c.dir,false,true,-1,c.summary.generation,true,false,true);
   std::vector<SharedSkin> pending;std::vector<SkinImage> pendingImages;
   const auto file=std::make_shared<SkinImageFile>(SkinImageFile{c.dir,m->generation,m->blobSize});
   std::map<std::pair<uint64_t,bool>,unsigned> imageIds;

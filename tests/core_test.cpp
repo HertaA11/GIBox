@@ -29,6 +29,12 @@ int main(int argc,char**argv){
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
  if(argc==2){std::string p=argv[1];auto m=loadModelFile(p,true,true,-1,{},false,true);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
+  if(std::any_of(s.parts.begin(),s.parts.end(),[](const auto& part){return !staticModelPart(part);})){
+   auto unity=loadModelFile(p,false,false,-1,m->generation,false,false,true);
+   size_t i=0;
+   for(const auto& part:s.parts){if(staticModelPart(part)){assert(unity->parts.at(i++).spec.name==part.name);}}
+   assert(unity->parts.size()==i);
+  }
   for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());
    if(part.transparency){
     const auto& extra=*part.transparency;
@@ -79,7 +85,7 @@ int main(int argc,char**argv){
  // ---- the checks: every one names what is wrong
  auto bad=root+"/bad";
  refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"gibox-model","other-model");};},"不是 GIBox 模型");
- refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":5");};},"不支持的版本");
+ refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":6");};},"不支持的版本");
  refused(bad,[](Spec& s){s.character(9999);},"角色 ID 超出范围");
  refused(bad,[](Spec& s){s.character(0);},"须指定角色 ID 或角色名称");
  refused(bad,[](Spec& s){s.character(0,{"Citlali"});},"角色名称无效");
