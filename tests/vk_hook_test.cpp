@@ -102,7 +102,9 @@ OpFunctionEnd
   std::vector<uint32_t> code;
   assert(validator.Assemble(source,&code)&&validator.Validate(code));
   unsigned channels=0;
-  const auto result=Patch(code,"main").build(effect,2,&channels,hdr,location,guardedCoverage);
+  const auto range=guardedCoverage&&layerEffect(effect)?std::pair<float,float>{1.f/255.f,254.f/255.f}:
+                                                        std::pair<float,float>{0.f,1.f};
+  const auto result=Patch(code,"main").build(effect,2,&channels,hdr,location,guardedCoverage,range);
   assert(channels==expected&&bool(result.size())==bool(expected));
   if(expected){
    const auto fragment=customShader::reflect(result,"main",VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -117,7 +119,8 @@ OpFunctionEnd
  patch(fragment,Bloom,cutoutChannel,UINT32_MAX,true);
  patch(fragment,ScalarCutout,cutoutChannel,UINT32_MAX,true);
  patch(fragment,Bloom,0,UINT32_MAX,true,true);
- patch(fragment,BackLayer,0,3,true);
+ patch(fragment,BackLayer,cutoutChannel,3,true);
+ patch(fragment,FrontScalarLayer,cutoutChannel,3,true);
  patch(fragment,BackLayer,cutoutChannel,3);
  patch(fragment,FrontScalarLayer,cutoutChannel,3);
  patch(fragment,OutlineLayerDiscard,0,3); // A material draw must never become an outline discard.
@@ -128,6 +131,7 @@ OpFunctionEnd
  patch(early,Bloom,0);
  patch(early,Bloom,0,UINT32_MAX,true);
  patch(early,BackLayer,0,3);
+ patch(early,FrontLayer,0,3,true);
  auto incomplete=fragment;
  const std::string ao="_UseLightMapColorAO";
  incomplete.replace(incomplete.find(ao),ao.size(),"_MaterialAO");
@@ -176,6 +180,77 @@ static void texFxOutlineLayerTrial(){
  const auto front=plan(-20,target);
  assert(front.pipeline==cached.variant.handle&&!front.descriptor.replacement&&command.gpuPipelines.count(front.pipeline));
  assert(device.shaders.pending.size()==1&&device.shaders.parameters.empty()&&command.gpuSets.empty());
+}
+static void texFxCompositionRecordingTrial(){
+ using namespace customShader::regex;
+ const auto logical=fake<VkDevice>(982);
+ const auto command=fake<VkCommandBuffer>(983),other=fake<VkCommandBuffer>(984);
+ const auto pool=fake<VkCommandPool>(985);
+ auto& state=tintState();
+ auto& device=state.devices[logical];
+ device.upload.queued=true;
+ device.families[pool]=device.upload.usedFamily;
+ device.unprotectedPools.insert(pool);
+ auto& bind=state.commands.try_emplace(command,logical,TintCmd{pool}).first->second.second;
+ auto& otherBind=state.commands.try_emplace(other,logical,TintCmd{pool,VK_COMMAND_BUFFER_LEVEL_SECONDARY}).first->second.second;
+ bind.targets.inlineCommands=otherBind.targets.inlineCommands=true;
+ bind.pipeline=fake<VkPipeline>(986);
+ assert(!reserveCompositionUniform(device,otherBind)&&!device.compositionRequested);
+ assert(!reserveCompositionUniform(device,bind)&&device.compositionRequested);
+ std::array<float,8> mapped{};
+ mapped[0]=1.f;
+ auto& flag=*device.compositionUniforms.emplace_back(std::make_shared<CompositionUniform>());
+ flag.mapped=mapped.data();flag.gpu.buffer=fake<VkBuffer>(987);
+ const auto held=reserveCompositionUniform(device,bind);
+ assert(held.buffer==flag.gpu.buffer&&mapped[0]==0.f&&pendingCompositionRecordings.load()==1);
+ assert(!reserveCompositionUniform(device,bind)); // A second job needs independent storage.
+ auto source=std::make_shared<customShader::Graphics>();
+ source->attachments.color={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SRGB,VK_FORMAT_R8G8B8A8_SRGB};
+ source->attachments.depth=VK_FORMAT_D24_UNORM_S8_UINT;
+ source->samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ device.shaders.originals.emplace(bind.pipeline,source);
+ auto target=std::make_shared<customShader::RenderTarget>();
+ target->layout={source->attachments,VK_SAMPLE_COUNT_1_BIT,true};
+ target->layout.formats.color.push_back(VK_FORMAT_R8G8B8A8_UNORM);
+ migoto::ShaderRegexInputs input;
+ input.params[3]=.25f;
+ const auto image=[](unsigned,const std::string&)->std::optional<unsigned>{assert(false);return {};};
+ assert(!planShaderRegex(logical,device,bind,input,"guard",image,false,{},{},held).pipeline);
+ assert(device.shaders.pending.size()==1&&device.shaders.pending.back().shaders.back()->regexEffect==ScalarCutout&&
+        device.shaders.pending.back().shaders.back()->guardedCoverage);
+ input.params[4]=-20.f;
+ assert(!planShaderRegex(logical,device,bind,input,"guard",image,false,{},target,held).pipeline);
+ assert(device.shaders.pending.size()==2&&device.shaders.pending.back().shaders.back()->regexEffect==FrontScalarLayer&&
+        device.shaders.pending.back().shaders.back()->guardedCoverage);
+ const auto end=upEndCommandBuffer.load();
+ static ::VkResult endResult=VK_SUCCESS;
+ upEndCommandBuffer=+[](VkCommandBuffer){return endResult;};
+ finishComposition(otherBind,held);
+ assert(tintOnEndCommandBuffer(command)==VK_SUCCESS&&mapped[0]==0.f&&pendingCompositionRecordings.load()==0);
+ otherBind.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+ assert(!reserveCompositionUniform(device,otherBind)); // Executable recordings can still be submitted.
+ tintBegin(command);
+ const auto reused=reserveCompositionUniform(device,otherBind);
+ assert(reused.buffer==held.buffer&&reused.serial!=held.serial&&!findCompositionUniform(otherBind,held));
+ finishComposition(otherBind,reused);
+ assert(mapped[0]==0.f&&tintOnEndCommandBuffer(other)==VK_SUCCESS&&mapped[0]==1.f);
+ assert(!reserveCompositionUniform(device,otherBind)&&pendingCompositionRecordings.load()==0);
+ tintBegin(other);
+ otherBind.targets.inlineCommands=true;
+ const auto failed=reserveCompositionUniform(device,otherBind);
+ assert(failed.buffer==held.buffer&&mapped[0]==0.f);
+ finishComposition(otherBind,failed);
+ endResult=VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ assert(tintOnEndCommandBuffer(other)==endResult&&mapped[0]==0.f&&pendingCompositionRecordings.load()==0);
+ endResult=VK_SUCCESS;
+ tintBegin(other);
+ otherBind.targets.inlineCommands=true;
+ assert(reserveCompositionUniform(device,otherBind).buffer==held.buffer&&pendingCompositionRecordings.load()==1);
+ tintBegin(other);
+ assert(pendingCompositionRecordings.load()==0&&mapped[0]==0.f);
+ upEndCommandBuffer=end;
+ state.commands.erase(command);state.commands.erase(other);state.devices.erase(logical);
+ std::cout<<"Vulkan TexFx coverage: PASS (paired material and layer variants, command ownership, reset and failed End)\n";
 }
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
@@ -2953,6 +3028,7 @@ int main(){
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();
+ texFxCompositionRecordingTrial();
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();

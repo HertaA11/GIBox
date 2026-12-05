@@ -963,16 +963,22 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
    require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
            "ShaderRegex 附件或片元阶段不兼容");
+   std::pair<float,float> coverageRange{0.f,1.f};
    if(layer&&regexEffect!=regex::OutlineLayerDiscard){
     const auto& coverage=blends.back();
     require(!blend.logicOpEnable&&!coverage.blendEnable&&coverage.colorWriteMask==15&&!samples.alphaToCoverageEnable&&
             depth.depthTestEnable&&depth.depthWriteEnable&&
             (depth.depthCompareOp==VK_COMPARE_OP_GREATER||depth.depthCompareOp==VK_COMPARE_OP_GREATER_OR_EQUAL),
             "TexFx 透明层需要直写覆盖率及可验证的反向深度写入");
+    if(guardedCoverage){
+     const auto format=target->layout.formats.color.back();
+     coverageRange=format==VK_FORMAT_R8G8B8A8_UNORM?std::pair<float,float>{1.f/255.f,254.f/255.f}:
+                                                     std::pair<float,float>{0x1p-14f,1.f-0x1p-11f};
+    }
    }
    const auto& source=game.stages[1];
    patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr,
-                                                                  layer?unsigned(color.size()):UINT32_MAX,guardedCoverage);
+                                                                  layer?unsigned(color.size()):UINT32_MAX,guardedCoverage,coverageRange);
    require(!patched.code.empty(),"ShaderRegex 未找到可安全修改的材质或描边数据流");
    patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;

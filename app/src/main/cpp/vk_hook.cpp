@@ -324,6 +324,7 @@ struct CommandPins {
 uint64_t commandPinsRevision=1; // guarded by TintState::mutex
 uint64_t geometryRevision=1;
 struct ResumedPass;
+struct CompositionRecording;
 std::atomic<bool> trackShaderViewports{false};
 struct RecordedViewports {
  std::vector<VkViewport> values;
@@ -340,7 +341,9 @@ struct RecordedViewports {
  }
 };
 struct TintCmd {
- VkCommandPool pool{};VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
+ VkCommandPool pool{};
+ VkCommandBufferLevel level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+ VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
  VkPipelineLayout sampledLayout{};std::array<VkDescriptorSet,8> sampledSets{};
  uint32_t graphicsSetsUsed=0;
  std::shared_ptr<const customShader::PipelineLayout> boundSetZeroLayout{};
@@ -367,6 +370,7 @@ struct TintCmd {
  uint32_t openQueries=0;
  bool queryStateUnknown=false;
  RecordedViewports recordedViewports{};
+ std::unique_ptr<CompositionRecording> composition{};
  void pin(VkDescriptorSet value){if(gpuSets.insert(value).second){++commandPinsRevision;}}
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
@@ -632,6 +636,37 @@ struct SkinBuffer {
  uint64_t generation=0;
  VkBufferView texelView{};
  const char* texelError=nullptr;
+};
+struct CompositionUniform {
+ static constexpr VkDeviceSize size=8*sizeof(float);
+ SkinBuffer gpu;
+ void* mapped=nullptr;
+ bool composed=false;
+ uint64_t used=0,serial=0;
+ void write(float ready)const{std::memcpy(mapped,&ready,sizeof ready);}
+};
+struct CompositionToken {
+ VkBuffer buffer{};
+ uint64_t serial=0;
+ explicit operator bool()const{return bool(buffer);}
+};
+std::atomic<unsigned> pendingCompositionRecordings{0};
+uint64_t compositionSerial=0; // guarded by TintState::mutex
+struct CompositionRecording {
+ std::vector<std::shared_ptr<CompositionUniform>> uniforms;
+ bool sealed=false;
+ CompositionRecording(){pendingCompositionRecordings.fetch_add(1,std::memory_order_relaxed);}
+ ~CompositionRecording(){seal(false);}
+ void seal(bool executable){
+  if(sealed)return;
+  // Queue submission makes the completed host-coherent writes visible. Keep
+  // both the contents and the lease until the game resets or frees this recording.
+  if(executable)for(const auto& flag:uniforms){if(flag->composed){flag->write(1.f);}}
+  sealed=true;
+  pendingCompositionRecordings.fetch_sub(1,std::memory_order_relaxed);
+ }
+ CompositionRecording(const CompositionRecording&)=delete;
+ CompositionRecording& operator=(const CompositionRecording&)=delete;
 };
 struct TemporaryBufferKey {
  uint64_t scope;
@@ -921,6 +956,8 @@ struct TintDevice {
  uint64_t cachedPinsRevision=0;
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
+ std::vector<std::shared_ptr<CompositionUniform>> compositionUniforms;
+ bool compositionRequested=false;
  std::set<IniGeometryAsset> pendingTexelViews;
  std::map<TemporaryBufferKey,TemporaryBuffer> temporaryBuffers;
  std::set<TemporaryBufferKey> temporaryBufferRequests;
@@ -1365,7 +1402,8 @@ void releaseSkinBuffer(VkDevice d,SkinBuffer& b){if(b.texelView)upDestroyBufferV
  if(b.allocation){++geometryRevision;}
  b={};}
 bool makeSkinBuffer(VkDevice d,const TextureUpload& u,SkinBuffer& b,VkDeviceSize size,VkBufferUsageFlags flags,
-                    const void* data=nullptr,VkDeviceSize available=VK_WHOLE_SIZE,VkDeviceSize* required=nullptr){
+                    const void* data=nullptr,VkDeviceSize available=VK_WHOLE_SIZE,VkDeviceSize* required=nullptr,
+                    void** mapped=nullptr){
  const ::VkBufferCreateInfo p{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,size,flags,VK_SHARING_MODE_EXCLUSIVE,0,nullptr};
  if(upCreateBuffer.load()(d,&p,nullptr,&b.buffer)!=VK_SUCCESS){b.buffer={};return false;}
  VkMemoryRequirements req{};upGetBufferMemoryRequirements.load()(d,b.buffer,&req);
@@ -1373,9 +1411,17 @@ bool makeSkinBuffer(VkDevice d,const TextureUpload& u,SkinBuffer& b,VkDeviceSize
  if(req.size>available||
   !uploadMemory(d,u,req,data?VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT:VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,b.memory)||
   upBindBufferMemory.load()(d,b.buffer,b.memory,0)!=VK_SUCCESS){releaseSkinBuffer(d,b);return false;}
- if(data){void* dest=nullptr;if(upMapMemory.load()(d,b.memory,0,size,0,&dest)!=VK_SUCCESS){releaseSkinBuffer(d,b);return false;}
-  std::memcpy(dest,data,size_t(size));upUnmapMemory.load()(d,b.memory);}
+ if(data){
+  void* dest=nullptr;
+  if(upMapMemory.load()(d,b.memory,0,size,0,&dest)!=VK_SUCCESS){releaseSkinBuffer(d,b);return false;}
+  std::memcpy(dest,data,size_t(size));
+  if(mapped){*mapped=dest;}else{upUnmapMemory.load()(d,b.memory);}
+ }
  b.size=size;b.allocation=req.size;b.generation=++geometryRevision;return true;
+}
+void releaseCompositionUniform(VkDevice device,CompositionUniform& flag){
+ if(flag.mapped){upUnmapMemory.load()(device,flag.gpu.memory);flag.mapped=nullptr;}
+ releaseSkinBuffer(device,flag.gpu);
 }
 bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSkinPayload& p,std::array<SkinBuffer,SkinStreamCount>& dst,bool rigid=false){
  auto make=[&](SkinStream binding,const ms::Bytes& bytes,VkBufferUsageFlags flags){return !bytes.empty()&&makeSkinBuffer(d,upload,dst[binding],bytes.size(),flags,bytes.data());};
@@ -1437,6 +1483,7 @@ uint64_t skinBytes(const TintDevice& device){
   for(const auto& entry:device.preparedSkins)for(const auto& buffer:entry.second.input){bytes+=buffer.allocation;}
   for(const auto& [asset,buffer]:device.iniBuffers){bytes+=buffer.allocation;}
   for(const auto& [key,buffer]:device.temporaryBuffers){bytes+=buffer.gpu.allocation;}
+  for(const auto& flag:device.compositionUniforms){bytes+=flag->gpu.allocation;}
   device.geometryBytes=bytes;device.measuredGeometryRevision=geometryRevision;
  }
  return device.geometryBytes;
@@ -2061,6 +2108,55 @@ VkFormat iniTypedFormat(std::string_view format);
 bool graphicsRecordingQueue(const TintDevice& device,const TintCmd& command){
  const auto pool=device.families.find(command.pool);
  return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
+}
+[[maybe_unused]] CompositionToken reserveCompositionUniform(TintDevice& device,TintCmd& command){
+ if(command.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||!command.targets.inlineCommands||
+    !device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)||
+    (command.composition&&command.composition->sealed))return {};
+ const auto ready=std::find_if(device.compositionUniforms.begin(),device.compositionUniforms.end(),
+                              [](const auto& flag){return flag.use_count()==1;});
+ if(ready==device.compositionUniforms.end()){device.compositionRequested=true;return {};}
+ if(!command.composition){command.composition=std::make_unique<CompositionRecording>();}
+ auto& flag=**ready;
+ command.composition->uniforms.push_back(*ready);
+ flag.write(0.f);
+ flag.composed=false;
+ flag.used=device.upload.clock;
+ flag.serial=++compositionSerial;
+ return {flag.gpu.buffer,flag.serial};
+}
+CompositionUniform* findCompositionUniform(const TintCmd& command,CompositionToken token){
+ if(!token||!command.composition||command.composition->sealed)return nullptr;
+ for(const auto& flag:command.composition->uniforms){
+  if(flag->gpu.buffer==token.buffer&&flag->serial==token.serial){return flag.get();}
+ }
+ return nullptr;
+}
+[[maybe_unused]] void finishComposition(TintCmd& command,CompositionToken token){
+ if(auto* flag=findCompositionUniform(command,token)){flag->composed=true;}
+}
+void serviceCompositionUniform(VkDevice device,TintDevice& dev){
+ if(!dev.compositionRequested)return;
+ dev.compositionRequested=false;
+ if(std::any_of(dev.compositionUniforms.begin(),dev.compositionUniforms.end(),[](const auto& flag){return flag.use_count()==1;}))return;
+ const auto used=skinBytes(dev)+dev.temporaryImageBytes+dev.upload.imageBytes;
+ if(used>=gpuBudget)return;
+ const std::array<float,8> zero{};
+ auto& flag=*dev.compositionUniforms.emplace_back(std::make_shared<CompositionUniform>());
+ if(!makeSkinBuffer(device,dev.upload,flag.gpu,CompositionUniform::size,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    zero.data(),gpuBudget-used,nullptr,&flag.mapped)){
+  dev.compositionUniforms.pop_back();return;
+ }
+ flag.used=dev.upload.clock;
+}
+void collectCompositionUniforms(VkDevice device,TintDevice& dev){
+ for(auto at=dev.compositionUniforms.begin();at!=dev.compositionUniforms.end();){
+  auto& flag=*at;
+  if(flag.use_count()!=1||dev.upload.clock-flag->used<120){++at;continue;}
+  invalidateBufferClones(dev,flag->gpu.buffer);
+  releaseCompositionUniform(device,*flag);
+  at=dev.compositionUniforms.erase(at);
+ }
 }
 migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,migoto::AttachmentRef source,
@@ -2772,6 +2868,7 @@ void serviceUploads(VkQueue queue){
       seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.warmIniBuffers.empty()&&
       it->second.pendingTexelViews.empty()&&
       it->second.shaders.parameterImageRequests.empty()&&
+      !it->second.compositionRequested&&
       it->second.temporaryRequests.empty()&&it->second.temporaryBufferRequests.empty()&&it->second.resumeRequests.empty()&&
       it->second.outputFramebufferRequests.empty()&&
       u.requested.empty()&&u.warm.empty()&&
@@ -2799,10 +2896,12 @@ void serviceUploads(VkQueue queue){
    if(maintenance){
     collectTemporaryImages(d,dev,false);collectTemporaryBuffers(d,dev,pins,false);collectResumedPasses(d,dev);
     collectParameterImages(d,dev);
+    collectCompositionUniforms(d,dev);
    }
    serviceResumedPasses(d,dev);
    serviceTemporaryBuffers(d,queue,family,dev,pins);
    serviceParameterImage(d,queue,family,dev);
+   serviceCompositionUniform(d,dev);
    serviceTemporaryImages(d,queue,family,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
@@ -3609,7 +3708,7 @@ void tintForgetPool(VkDevice d,VkDescriptorPool pool){if(T().gpuEnabled())T().de
 void tintOnDestroyDescriptorPool(VkDevice d,VkDescriptorPool pool,const VkAllocationCallbacks* a){tintForgetPool(d,pool);tintDestroyDescriptorPool.load()(d,pool,a);}
 ::VkResult tintOnAllocateCommandBuffers(VkDevice d,const VkCommandBufferAllocateInfo* p,VkCommandBuffer* out){
  auto r=tintAllocateCommandBuffers.load()(d,p,out);
- if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){for(uint32_t i=0;i<p->commandBufferCount;i++)s.commands[out[i]]={d,TintCmd{p->commandPool}};});
+ if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){for(uint32_t i=0;i<p->commandBufferCount;i++)s.commands[out[i]]={d,TintCmd{p->commandPool,p->level}};});
  return r;
 }
 void tintOnFreeCommandBuffers(VkDevice d,VkCommandPool p,uint32_t n,const VkCommandBuffer* buffers){
@@ -3623,7 +3722,7 @@ void tintOnFreeCommandBuffers(VkDevice d,VkCommandPool p,uint32_t n,const VkComm
  auto r=tintResetCommandPool.load()(d,p,f);
  if(r==VK_SUCCESS)tintObserve([&](auto& s){for(auto& kv:s.commands)if(kv.second.first==d&&kv.second.second.pool==p){
   if(T().gpuBuffersEnabled())T().beginCommands(gpuHandle(kv.first));
-  kv.second.second.forgetPins();kv.second.second=TintCmd{p};}});
+  kv.second.second.forgetPins();kv.second.second=TintCmd{p,kv.second.second.level};}});
  return r;
 }
 void tintOnDestroyCommandPool(VkDevice d,VkCommandPool p,const VkAllocationCallbacks* a){
@@ -3659,6 +3758,7 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
   releaseSkin(d,dev.skin);
   for(auto& entry:dev.preparedSkins)for(auto& buffer:entry.second.input){releaseSkinBuffer(d,buffer);}
   for(auto& entry:dev.iniBuffers){releaseSkinBuffer(d,entry.second);}
+  for(const auto& flag:dev.compositionUniforms){releaseCompositionUniform(d,*flag);}
   for(auto& entry:dev.temporaryBuffers){releaseSkinBuffer(d,entry.second.gpu);}
   for(const auto& entry:dev.outputFramebuffers){destroyOutputFramebuffer(d,dev,*entry.second);}
   for(const auto& entry:dev.resumedPasses){destroyResumedPass(d,*entry.second);}
@@ -3671,8 +3771,16 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
  });tintDestroyDevice.load()(d,a);
 }
 void tintBegin(VkCommandBuffer c){tintObserve([&](auto& s){auto i=s.commands.find(c);if(i!=s.commands.end()){
- auto& state=i->second.second;state.forgetPins();state=TintCmd{state.pool};
+ auto& state=i->second.second;state.forgetPins();state=TintCmd{state.pool,state.level};
  }});}
+::VkResult tintOnEndCommandBuffer(VkCommandBuffer command){
+ const auto result=upEndCommandBuffer.load()(command);
+ if(pendingCompositionRecordings.load(std::memory_order_relaxed))tintObserve([&](auto& s){
+  const auto found=s.commands.find(command);
+  if(found!=s.commands.end())if(auto& recording=found->second.second.composition){recording->seal(result==VK_SUCCESS);}
+ });
+ return result;
+}
 ::VkResult tintOnResetCommandBuffer(VkCommandBuffer c,VkCommandBufferResetFlags flags){
  const auto result=tintResetCommandBuffer.load()(c,flags);
  if(result==VK_SUCCESS){T().beginCommands(gpuHandle(c));tintBegin(c);}
@@ -4917,26 +5025,33 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
  }
  return *source.texFxOutline;
 }
-const customShader::ShaderPtr& regexShader(unsigned effect){
- static const auto definitions=[]{
+const customShader::ShaderPtr& regexShader(unsigned effect,bool guarded=false){
+ const auto definitions=[](bool withGuard){
   std::array<customShader::ShaderPtr,customShader::regex::OutlineLayerDiscard> out{};
   for(unsigned i=0;i<out.size();i++){
+   if(withGuard&&!customShader::regex::materialEffect(i+1))continue;
    auto shader=std::make_shared<customShader::Shader>();
    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
    shader->regexEffect=i+1;
+   shader->guardedCoverage=withGuard;
    out[i]=std::move(shader);
   }
   return out;
- }();
- return definitions.at(effect-1);
+ };
+ static const auto standard=definitions(false);
+ if(!guarded)return standard.at(effect-1);
+ static const auto guardedDefinitions=definitions(true);
+ return guardedDefinitions.at(effect-1);
 }
 template<class Image>
 RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
                          const std::string& mod,Image image,bool flippedUv=false,
                          const std::vector<customShader::ShaderPtr>& states={},
-                         const std::shared_ptr<const customShader::RenderTarget>& target={}){
+                         const std::shared_ptr<const customShader::RenderTarget>& target={},CompositionToken composition={}){
  using namespace customShader::regex;
  if(!input)return {};
+ const auto* guard=composition?findCompositionUniform(bind,composition):nullptr;
+ if(composition&&!guard)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
  const bool layer=input.transparentLayer();
  const bool hdr=recipe!=dev.shaders.originals.end()&&customShader::regexHdr(recipe->second->attachments.color);
@@ -4967,6 +5082,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
  const bool hasMask=input.textures[0].kind==migoto::Ref::Mod;
  const bool hasOutline=input.textures[1].kind==migoto::Ref::Mod;
  const bool scalar=input.params[3]!=0;
+ const bool scalarCoverage=input.params[3]==1.f||(guard&&scalar);
  const unsigned activeChannels=(hasMask&&input.params[1]!=0?emissiveChannel:0)|
                                (hasMask&&input.params[2]!=0?bloomChannel:0)|
                                (hasMask&&hsv?hsvChannel:0)|(hasMask||scalar||layer?cutoutChannel:0);
@@ -4983,12 +5099,13 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
                                         hasMask?unsigned(Bloom):unsigned(ScalarCutout)}){
   if(!effect)continue;
   const bool isOutline=outlineEffect(effect);
-  if(!layer&&(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&input.params[3]!=1))continue;
+  if(guard&&isOutline)continue;
+  if(!layer&&(isOutline?!hasMask&&!hasOutline&&!scalar:!hasMask&&!scalarCoverage))continue;
   if(hdr&&(isOutline||!(activeChannels&(emissiveChannel|hsvChannel|cutoutChannel))))continue;
   ShaderPipelines::Cached* shader=nullptr;
   std::string reason;
   auto combined=states;
-  combined.push_back(regexShader(effect));
+  combined.push_back(regexShader(effect,guard!=nullptr));
   const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader,target);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
@@ -5026,6 +5143,10 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
     if(!view){pending=asset?"效果贴图正在上传":"转换包没有对应的效果贴图";break;}
     if(!sampler){pending="原版纹理采样器不可用";break;}
     values[i]={view,sampler,{},0,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,{}};
+    continue;
+   }
+   if(binding==compositionBinding&&guard){
+    values[i]={{},{},guard->gpu.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
     continue;
    }
    if(binding!=paramsBinding){pending="无法绑定 ShaderRegex 参数";break;}
@@ -8335,6 +8456,7 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
  }
 #ifdef GIBOX_VK_TINT
  if(T().renderTextures||T().allSkins){
+  if(n=="vkEndCommandBuffer")return wrap(upEndCommandBuffer,real,&tintOnEndCommandBuffer);
 #define SHADER_WRAP(F) if(n=="vk" #F)return wrap(gpu##F,real,&resourceOn##F);
   SHADER_PASS_HOOKS(SHADER_WRAP)
   ATTACHMENT_HOOKS(SHADER_WRAP)

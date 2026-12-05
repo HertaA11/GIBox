@@ -154,6 +154,14 @@ struct Patch {
   out.insert(out.end(),args);
  }
  uint32_t id(){return bounds++;}
+ uint32_t floatLiteral(float value){
+  uint32_t bits;
+  std::memcpy(&bits,&value,sizeof bits);
+  for(const auto& [key,word]:constants){if(word[1]==floatType&&word[3]==bits){return key;}}
+  const auto literal=id();
+  emit(declarations,SpvOpConstant,{floatType,literal,bits});
+  return literal;
+ }
 
  size_t enabledBranch(size_t field)const{
   if(field+10>=instructions.size())return 0;
@@ -467,7 +475,7 @@ struct Patch {
 
  // An outline follows TexFx's bit 3 independently of the material coverage.
  void patchCutout(uint32_t mask,uint32_t tune,bool outline,const std::vector<size_t>& sites,
-                  uint32_t coverageOutput,bool front,uint32_t compositionReady){
+                  uint32_t coverageOutput,bool front,uint32_t compositionReady,std::pair<float,float> coverageRange){
   const auto type=id(),procedure=id(),pixel=id(),params=id(),entry=id(),discard=id(),done=id();
   const auto fallback=id(),hidden=id();
   if(compositionReady){emit(declarations,SpvOpTypeFunction,{type,voidType,vec4,vec4,floatType});}
@@ -487,7 +495,21 @@ struct Patch {
    emit(functions,SpvOpFOrdEqual,{boolType,missing,red,zeroFloat});
    emit(functions,SpvOpSelect,{floatType,effective,missing,fallback,red});
   }
-  if(coverageOutput){
+  uint32_t fractionalComposed=0;
+  if(composed){
+   const auto present=id(),belowOne=id(),positive=id(),fractional=id();
+   fractionalComposed=id();
+   emit(functions,SpvOpFOrdGreaterThan,{boolType,present,composed,zeroFloat});
+   emit(functions,SpvOpFOrdGreaterThan,{boolType,positive,effective,zeroFloat});
+   emit(functions,SpvOpFOrdLessThan,{boolType,belowOne,effective,oneFloat});
+   emit(functions,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
+   emit(functions,SpvOpLogicalAnd,{boolType,fractionalComposed,present,fractional});
+  }
+  if(coverageOutput&&fractionalComposed){
+   // The compositor discards empty coverage. Leave it empty until the matching
+   // material draw and all required composite work can be enabled together.
+   emit(functions,SpvOpLogicalNot,{boolType,hidden,fractionalComposed});
+  }else if(coverageOutput){
    const auto zeroCoverage=id(),fullCoverage=id();
    emit(functions,SpvOpFOrdEqual,{boolType,zeroCoverage,effective,zeroFloat});
    emit(functions,SpvOpFOrdEqual,{boolType,fullCoverage,effective,oneFloat});
@@ -502,16 +524,10 @@ struct Patch {
    emit(functions,SpvOpFOrdNotEqual,{boolType,nonzero,effective,zeroFloat});
    emit(functions,SpvOpFOrdEqual,{boolType,full,effective,oneFloat});
    emit(functions,SpvOpSelect,{boolType,hidden,opaqueOutline,nonzero,full});
-  }else if(composed){
-   const auto present=id(),belowOne=id(),positive=id(),fractional=id(),removed=id(),full=id();
-   // Only a recording with a matching layer and composite may remove fractional pixels.
-   emit(functions,SpvOpFOrdGreaterThan,{boolType,present,composed,zeroFloat});
-   emit(functions,SpvOpFOrdGreaterThan,{boolType,positive,effective,zeroFloat});
-   emit(functions,SpvOpFOrdLessThan,{boolType,belowOne,effective,oneFloat});
-   emit(functions,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
-   emit(functions,SpvOpLogicalAnd,{boolType,removed,present,fractional});
+  }else if(fractionalComposed){
+   const auto full=id();
    emit(functions,SpvOpFOrdEqual,{boolType,full,effective,oneFloat});
-   emit(functions,SpvOpLogicalOr,{boolType,hidden,full,removed});
+   emit(functions,SpvOpLogicalOr,{boolType,hidden,full,fractionalComposed});
   }else{
    emit(functions,SpvOpFOrdEqual,{boolType,hidden,effective,oneFloat});
   }
@@ -521,9 +537,16 @@ struct Patch {
   emit(functions,SpvOpKill,{});
   emit(functions,SpvOpLabel,{done});
   if(coverageOutput){
+   auto stored=effective;
+   if(coverageRange.first>0.f&&coverageRange.second<1.f){
+    // Attachment conversion must not round fractional coverage to TexFx's 0/1 discard sentinels.
+    stored=id();
+    emit(functions,SpvOpExtInst,{floatType,stored,glsl,clampOp,effective,
+                                floatLiteral(coverageRange.first),floatLiteral(coverageRange.second)});
+   }
    // TexFx's compositor distinguishes front and back in G and R, respectively.
    const auto coverage=id();
-   emit(functions,SpvOpCompositeConstruct,{vec4,coverage,front?zeroFloat:effective,front?effective:zeroFloat,zeroFloat,effective});
+   emit(functions,SpvOpCompositeConstruct,{vec4,coverage,front?zeroFloat:stored,front?stored:zeroFloat,zeroFloat,stored});
    emit(functions,SpvOpStore,{coverageOutput,coverage});
   }
   emit(functions,SpvOpReturn,{});
@@ -753,11 +776,12 @@ struct Patch {
  }
 
  std::vector<uint32_t> build(unsigned effect,unsigned set,unsigned* channels=nullptr,bool hdr=false,
-                             unsigned coverageLocation=UINT32_MAX,bool guardedCoverage=false){
+                             unsigned coverageLocation=UINT32_MAX,bool guardedCoverage=false,
+                             std::pair<float,float> coverageRange={0.f,1.f}){
   const bool layer=layerEffect(effect);
   const bool discardOutline=effect==OutlineLayerDiscard;
   if(layer&&(coverageLocation>=8||hdr))return {};
-  if(guardedCoverage&&(layer||hdr||!materialEffect(effect)))return {};
+  if(guardedCoverage&&(hdr||!materialEffect(effect)))return {};
   const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
   const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
   const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
@@ -856,7 +880,8 @@ struct Patch {
     compositionReady=id();
     emit(sampling,SpvOpCompositeExtract,{floatType,compositionReady,flagVec,0});
    }
-   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer,compositionReady);}
+   if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer,
+                          compositionReady,coverageRange);}
    uint32_t delta=0;
    if(lighting&&!deferred.empty()){
     // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
