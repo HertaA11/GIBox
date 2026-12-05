@@ -377,7 +377,8 @@ struct RenderTargetLayout {
  VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
  bool detached=false;
  std::array<uint32_t,2> standaloneExtent{};
- auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples,detached,standaloneExtent);}
+ VkImageAspectFlags readOnlyAspects=0;
+ auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples,detached,standaloneExtent,readOnlyAspects);}
  bool operator<(const RenderTargetLayout& other)const{return key()<other.key();}
 };
 struct RenderTarget {
@@ -816,8 +817,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(s.depthTouched){
     depthOverride=true;
     require((target||game.depthPresent)&&!extendedDynamic(),"深度或模板覆盖与游戏管线不兼容");
-    require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                      VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板覆盖需要已知固定的 mask 和 reference");
+    if(!s.depthMerge||s.stencilRead)
+     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK}),"模板读取掩码覆盖与动态状态冲突");
+    if(!s.depthMerge||s.stencilWrite)
+     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}),"模板写入掩码覆盖与动态状态冲突");
+    if(!s.depthMerge||s.stencilRef)
+     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
     if(!s.depthMerge){
      depth.depthTestEnable=VK_TRUE;depth.depthWriteEnable=VK_TRUE;depth.depthCompareOp=VK_COMPARE_OP_LESS;
      depth.stencilTestEnable=VK_FALSE;depth.depthBoundsTestEnable=VK_FALSE;
@@ -911,6 +916,16 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
   }
   if(target){
+   const auto readOnly=target->layout.readOnlyAspects;
+   require(!(readOnly&VK_IMAGE_ASPECT_DEPTH_BIT)||!depth.depthWriteEnable,
+           "离屏管线将写入只读深度附件");
+   if((readOnly&VK_IMAGE_ASPECT_STENCIL_BIT)&&depth.stencilTestEnable){
+    const auto preservesStencil=[&](const VkStencilOpState& face){
+     return (!face.writeMask&&!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}))||
+            (face.failOp==VK_STENCIL_OP_KEEP&&face.passOp==VK_STENCIL_OP_KEEP&&face.depthFailOp==VK_STENCIL_OP_KEEP);
+    };
+    require(preservesStencil(depth.front)&&preservesStencil(depth.back),"离屏管线将写入只读模板附件");
+   }
    if(!hasDepth){
     require(!depthOverride||(!depth.depthTestEnable&&!depth.depthWriteEnable&&!depth.depthBoundsTestEnable),"离屏深度操作缺少深度附件");
     depth.depthTestEnable=depth.depthWriteEnable=depth.depthBoundsTestEnable=VK_FALSE;

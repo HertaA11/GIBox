@@ -5199,7 +5199,13 @@ const char* independentOutputRecipe(const attachments::Catalog& catalog,const at
    const auto borrowed=catalog.bound(recording,handle,ref.attachment.generation);
    if(!borrowed)return "独立离屏只能借用当前游戏 framebuffer 的附件";
    layout=borrowed->second.layout;
-   if(layout!=(isColor?color:depth)&&layout!=VK_IMAGE_LAYOUT_GENERAL){
+   if(!isColor&&layout==VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL){
+    target.readOnlyAspects=aspects;
+   }else if(!isColor&&layout==VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL){
+    target.readOnlyAspects=aspects&VK_IMAGE_ASPECT_DEPTH_BIT;
+   }else if(!isColor&&layout==VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL){
+    target.readOnlyAspects=aspects&VK_IMAGE_ASPECT_STENCIL_BIT;
+   }else if(layout!=(isColor?color:depth)&&layout!=VK_IMAGE_LAYOUT_GENERAL){
     return "游戏附件在原子通道中的布局不可用于独立绘制";
    }
    description.initialLayout=description.finalLayout=original.attachments.at(borrowed->second.attachmentIndex).finalLayout;
@@ -5222,8 +5228,14 @@ const char* independentOutputRecipe(const attachments::Catalog& catalog,const at
  constexpr auto memory=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
  constexpr auto attachment=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
- recipe.dependencies={{VK_SUBPASS_EXTERNAL,0,all,framebuffer,memory,attachment,0},
-                      {0,VK_SUBPASS_EXTERNAL,framebuffer,all,attachment,memory,0}};
+ VkPipelineStageFlags stages=framebuffer;
+ VkAccessFlags access=attachment;
+ if(target.readOnlyAspects){
+  stages|=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+  access|=VK_ACCESS_SHADER_READ_BIT;
+ }
+ recipe.dependencies={{VK_SUBPASS_EXTERNAL,0,all,stages,memory,access,0},
+                      {0,VK_SUBPASS_EXTERNAL,stages,all,access,memory,0}};
  return nullptr;
 }
 OutputFramebuffer requestOutputFramebuffer(TintDevice& device,const TintCmd& bind,const attachments::Framebuffer& frame,

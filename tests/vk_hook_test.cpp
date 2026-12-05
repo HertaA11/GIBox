@@ -547,6 +547,20 @@ static void attachmentTargetTrial(){
  assert(offscreen.definitions.size()==1&&offscreen.colorCount==4&&offscreen.color[0].attachment==VK_ATTACHMENT_UNUSED&&
         offscreen.color[3].attachment==0&&offscreen.depth.attachment==VK_ATTACHMENT_UNUSED);
  assert(offscreenLayout.formats.color[3]==formats[0]&&offscreenLayout.formats.depth==VK_FORMAT_UNDEFINED);
+ auto lightingOutputs=outputs;
+ const auto depthView=dev.targets.target(bind.targets,{});
+ lightingOutputs[8]=migoto::Ref::attached({gpuHandle(depthView->view),depthView->viewGeneration});
+ auto& trackedDepth=dev.targets.passes.at(pass).subpasses.front().depth;
+ for(const auto layout:{VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL}){
+  trackedDepth.layout=layout;
+  attachments::ResumePass lighting;
+  customShader::RenderTargetLayout lightingTarget;
+  assert(!independentOutputRecipe(dev.targets,bind.targets,frame,lightingOutputs,lighting,lightingTarget));
+  assert(lighting.depth.layout==layout&&(lightingTarget.readOnlyAspects&VK_IMAGE_ASPECT_DEPTH_BIT));
+  assert(bool(lightingTarget.readOnlyAspects&VK_IMAGE_ASPECT_STENCIL_BIT)==(layout==VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+  assert(lighting.dependencies.front().dstAccessMask&VK_ACCESS_SHADER_READ_BIT);
+ }
+ trackedDepth.layout=depth.layout;
  customShader::Interface fragment;
  fragment.output[{3,0}]=VK_FORMAT_R32G32B32A32_SFLOAT;
  std::vector<VkPipelineColorBlendAttachmentState> writes(4);
@@ -596,6 +610,39 @@ static void attachmentTargetTrial(){
  builder.destroyPipeline=+[](VkDevice,VkPipeline,const VkAllocationCallbacks*){};
  const auto pipeline=customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);
  assert(pipeline.handle==fake<VkPipeline>(9676)&&pipeline.reason.empty());
+ auto stencilTarget=targetLayout;
+ stencilTarget.layout.formats.depth=stencilTarget.layout.formats.stencil=VK_FORMAT_D24_UNORM_S8_UINT;
+ builder.properties=+[](VkPhysicalDevice,VkPhysicalDeviceProperties* properties){
+  properties->limits.maxColorAttachments=properties->limits.maxFragmentOutputAttachments=8;
+  properties->limits.framebufferDepthSampleCounts=properties->limits.framebufferStencilSampleCounts=VK_SAMPLE_COUNT_1_BIT;
+ };
+ builder.format=+[](VkPhysicalDevice,VkFormat,VkFormatProperties* properties){
+  properties->optimalTilingFeatures=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+ };
+ builder.createPipeline=+[](VkDevice,VkPipelineCache,uint32_t,const VkGraphicsPipelineCreateInfo* info,
+                            const VkAllocationCallbacks*,VkPipeline* out){
+  assert(info->pDepthStencilState->stencilTestEnable);
+  assert(info->pDynamicState->dynamicStateCount==1&&info->pDynamicState->pDynamicStates[0]==VK_DYNAMIC_STATE_STENCIL_REFERENCE);
+  *out=fake<VkPipeline>(9676);return VK_SUCCESS;
+ };
+ sourcePipeline.dynamicStates={VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+ sourcePipeline.dynamic.dynamicStateCount=1;
+ sourcePipeline.depthPresent=true;
+ sourcePipeline.depth.stencilTestEnable=VK_TRUE;
+ shader->state.depthMerge=shader->state.depthTouched=true;
+ shader->state.depthWrite=true;
+ auto mergedDepth=[&]{return customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&stencilTarget);};
+ assert(mergedDepth().handle);
+ shader->state.stencilRef=0;
+ assert(!mergedDepth().handle);
+ shader->state.stencilRef.reset();
+ stencilTarget.layout.readOnlyAspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+ assert(!mergedDepth().handle);
+ shader->state.depthWrite=false;
+ assert(mergedDepth().handle);
+ sourcePipeline.depth.front.writeMask=255;
+ sourcePipeline.depth.front.passOp=VK_STENCIL_OP_REPLACE;
+ assert(!mergedDepth().handle);
  const auto extraImage=fake<VkImage>(9668);
  const auto extraView=fake<VkImageView>(9669);
  auto extra=infos[0];extra.samples=VK_SAMPLE_COUNT_4_BIT;extra.mipLevels=1;
