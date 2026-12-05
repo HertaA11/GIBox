@@ -47,6 +47,8 @@ Buffer 的 `copy_desc` 按源视图的大小创建独立资源，`copy` 将源�
 
 打包的 Vulkan 蒙皮模型支持显式 `drawindexedinstanced` 和 `drawindexedinstanced = auto`。转换时按索引和 `baseVertex` 生成紧凑网格。游戏内按每条 INI 命令决定实例数与起始实例，`auto` 从实际调用取实例参数。显式实例范围必须落在已匹配的游戏绘制范围内。保留原版几何和材质绑定时，`draw = from_caller` 可在同一规则中重放游戏调用并使用当时的 CustomShader 状态。旧包若没有保存这些命令对应的实时 INI 记录，需要重新转换该 MOD。
 
+原始 INI 和蒙皮转换包可以在不读取顶点属性的 CustomShader 中执行显式 `draw` 和 `drawinstanced`。例如，全屏合成可以只使用着色器的顶点 ID。图形后端按命令顺序提交这些绘制。蒙皮包只为索引绘制保存打包网格。旧包若已保留实时 INI 和对应的 SPIR-V，可以直接使用。依赖流输出计数的 `drawauto` 仍会保留游戏绘制。
+
 原始 INI 的离屏绘制可以选择不同的颜色槽位、格式和深度附件。后端按实际附件布局准备独立图形管线，校验采样数、混合能力及片元输出类型。相同的离屏布局可以复用管线。入口需要可恢复的单子通道 RenderPass，各附件的采样数须一致，图像视图须覆盖当前 framebuffer。
 
 `bb`、`SwapChain` 和 `RealSwapChain` 可引用当前子通道唯一的活动交换链颜色附件。在单交换链和可跟踪的本地二进制信号量提交中，`[Present]` 的 pre 列表也能引用即将提交的图像，按 INI 顺序清理或复制。复制要求源图像具备 `TRANSFER_SRC`。交换链销毁会使旧引用失效。

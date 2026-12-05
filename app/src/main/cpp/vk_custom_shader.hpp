@@ -1000,6 +1000,10 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    state.pNext=&rendering;
   }
   auto input=game.vertex;input.pVertexBindingDescriptions=game.bindings.data();input.pVertexAttributeDescriptions=game.attributes.data();
+  if(vertex&&vertex->bindings.input.empty()){
+   input.vertexBindingDescriptionCount=0;input.pVertexBindingDescriptions=nullptr;
+   input.vertexAttributeDescriptionCount=0;input.pVertexAttributeDescriptions=nullptr;
+  }
   auto viewport=game.viewport;viewport.pViewports=game.viewports.empty()?nullptr:game.viewports.data();
   std::vector<VkViewport> corrected;
   if(vertex&&vertex->positiveViewport){

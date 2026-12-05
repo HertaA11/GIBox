@@ -1136,6 +1136,12 @@ if $scope == 1
  run = CustomShaderOuter
 else if $scope == 2
  run = CustomShaderStage
+else if $scope == 3
+ run = CustomShaderProcedural
+ drawindexed = 6, 0, 0
+else if $scope == 4
+ handling = skip
+ run = CustomShaderProcedural
 else
  drawindexed = 6, 0, 0
 endif
@@ -1157,8 +1163,14 @@ if $graphics_resources
  x0 = $graphics_resources / 4
 endif
 drawindexed = 6, 0, 0
+[CustomShaderProcedural]
+vs = Procedural.hlsl
+$mode = 1
+draw = 3, 2
+drawinstanced = 6, 5, 7, 9
+post draw = 9, 1
 [CommandListAfter]
-if !$graphics_resources
+if !$graphics_resources && $scope != 4
  ib = ResourceMod
  if $mode == 1
   drawindexed = 3, 15, 0
@@ -1348,6 +1360,35 @@ endif
  }
  assert(allocatedGraphics==2&&state.attachmentPins.count(color.attachmentLease)&&state.attachmentPins.count(depth.attachmentLease));
  assert(state.gpuSets.count(fake<VkDescriptorSet>(607))&&state.gpuSets.count(fake<VkDescriptorSet>(608)));
+ // A vertex-ID shader needs neither the packed indices selected by the INI nor the caller's instance range.
+ auto procedural=std::make_shared<customShader::Stage>();
+ procedural->code={0x07230203};
+ compiledModelStages.emplace(std::make_pair("customshaderprocedural","vs"),procedural);
+ profile.modelStates=std::make_shared<const ModelShaderStates>(ms::vkhook::modelShaderStates(driver.core().ini,&compiledModelStages));
+ static std::vector<std::array<uint32_t,4>> nonIndexed;
+ const auto previousDraw=gpuCmdDraw.load();
+ gpuCmdDraw=+[](VkCommandBuffer,uint32_t count,uint32_t instances,uint32_t first,uint32_t firstInstance){
+  nonIndexed.push_back({count,instances,first,firstInstance});
+  call.push_back(616);
+ };
+ assert(driver.set("$scope",3)&&driver.set("$graphics_resources",0)&&driver.set("$mode",0));
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(nonIndexed.empty()&&(call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ const auto& proceduralRequest=dev.shaders.pending.back();
+ assert(proceduralRequest.shaders.front()->vertex==procedural);
+ auto& proceduralPipeline=dev.shaders.cached.at(proceduralRequest.key);
+ proceduralPipeline.done=true;proceduralPipeline.variant.handle=fake<VkPipeline>(615);
+ const std::vector<std::array<uint32_t,4>> expectedProcedural{{3,1,2,0},{6,5,7,9},{9,1,1,0}};
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(nonIndexed==expectedProcedural);
+ assert((call==std::vector<uintptr_t>{615,616,3,615,616,3,615,616,3,204,204,2000,14,101,200,201,26226,204,204,2000,26,101,200,201}));
+ assert(driver.value("$mode")==1&&driver.set("$mode",0)&&driver.set("$scope",4));
+ nonIndexed.clear();call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(nonIndexed==expectedProcedural&&(call==std::vector<uintptr_t>{615,616,3,615,616,3,615,616,3}));
+ procedural->bindings.input.emplace(customShader::Interface::Slot{0,0},VK_FORMAT_R32G32B32_SFLOAT);
+ assert(driver.set("$mode",0));nonIndexed.clear();call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(nonIndexed.empty()&&(call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ gpuCmdDraw=previousDraw;
  T().takeTextureEvents();
  std::cout<<"Vulkan draw replacement: PASS (scoped textures, skinned vertex and index rebind, queue ownership, restoration and master switch)\n";
 }

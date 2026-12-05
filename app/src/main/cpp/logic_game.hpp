@@ -77,6 +77,8 @@ public:
  struct IndexedInstances {
   uint32_t count=1,first=0;
   bool fromCaller=false,callerGeometry=false;
+  std::optional<migoto::DrawArguments> procedural{};
+  bool packedGeometry()const{return !callerGeometry&&!procedural;}
  };
  struct ShaderDraw {migoto::IssuedDraw issued;std::vector<std::string> deferredSlots;};
  struct LiveDraw {std::string signature;size_t pre=0,total=0,packed=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
@@ -136,9 +138,10 @@ public:
    return fallback;
   }
   auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
-  auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{}){
+  auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{},bool ignoreGeometry=false){
    auto same=[&](const Bindings& a,const Bindings& b){
     return std::all_of(a.begin(),a.end(),[&](const auto& item){
+     if(ignoreGeometry&&(item.first=="ib"||(migoto::startsWith(item.first,"vb")&&migoto::slotName(item.first))))return true;
      if(effectSlot(item.first)||std::find(ignored.begin(),ignored.end(),item.first)!=ignored.end())return true;
      const auto at=b.find(item.first);
      return at!=b.end()&&at->second==item.second;
@@ -173,7 +176,8 @@ public:
     deferred.push_back(slot);
     return true;
    };
-   if(draw.fromCaller){
+   const bool procedural=draw.scopedNonIndexed();
+   if(draw.fromCaller||procedural){
     // The packed converter captures only declared MOD index ranges. With game geometry bound, the original
     // command already contains the precise first index, index count, base vertex and instance range.
     if(customResources){
@@ -182,12 +186,19 @@ public:
       if(!effectSlot(slot)&&(original==d.bindings.end()||original->second!=ref)){defer(slot);}
      }
     }
-    if(!sameBindings(draw.bindings,deferred)){
+    if(!sameBindings(draw.bindings,deferred,procedural)){
      LiveDraw fallback;
      fallback.unsupported.push_back(draw.where+"："+draw.line+" 需要原版索引、顶点及材质绑定");
      return fallback;
     }
-    instance.fromCaller=instance.callerGeometry=true;
+    if(procedural){
+     instance.procedural=draw.explicitArguments();
+     if(!instance.procedural){
+      LiveDraw fallback;
+      fallback.unsupported.push_back(draw.where+"："+draw.line+" 非索引绘制的顶点或实例参数无效");
+      return fallback;
+     }
+    }else{instance.fromCaller=instance.callerGeometry=true;}
    }else{
     ++plan.packed;
     if((!instanced&&draw.kind!="drawindexed")||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod)return {};
@@ -216,7 +227,7 @@ public:
    plan.instances.push_back(instance);
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
-   if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(std::move(result.draws[i].shaderStack));}
+   if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(draw.shaderStack);}
    if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
   }
   if(!precedingDraws.empty()){
@@ -258,7 +269,7 @@ public:
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.fromCaller&&!emptyIndexed(d)){drawn.push_back(&d);}}
+  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){

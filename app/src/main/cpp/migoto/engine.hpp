@@ -166,6 +166,9 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::map<unsigned,Ref> outputs{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
+ bool scopedNonIndexed()const{
+  return !shaderStack.empty()&&!automatic&&!fromCaller&&(kind=="draw"||kind=="drawinstanced");
+ }
  std::optional<DrawArguments> explicitArguments()const{
   if(automatic||fromCaller)return {};
   const bool indexed=kind=="drawindexed"||kind=="drawindexedinstanced";
