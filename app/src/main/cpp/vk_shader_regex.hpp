@@ -396,6 +396,54 @@ struct Patch {
   replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
  }
 
+ bool materialCutoutSample()const{
+  const auto& textureSample=instructions[sample];
+  if(sample+1>=instructions.size()||
+     (textureSample.length!=5&&!(textureSample.length==7&&textureSample[5]==SpvImageOperandsBiasMask)))return false;
+  const auto sampledType=valueType(mainTex,SpvStorageClassUniformConstant);
+  uint32_t imageType=0;
+  for(size_t i=types;i<function;i++){
+   const auto& x=instructions[i];
+   if(x.is(SpvOpTypeSampledImage,3)&&x[1]==sampledType){imageType=x[2];break;}
+  }
+  bool colorImage=false;
+  for(size_t i=types;i<function;i++){
+   const auto& x=instructions[i];
+   if(x.is(SpvOpTypeImage,9)&&x[1]==imageType){
+    colorImage=x[2]==floatType&&x[3]==SpvDim2D&&!x[4]&&!x[5]&&!x[6]&&x[7]==1;
+    break;
+   }
+  }
+  const auto& saved=instructions[sample+1];
+  if(!colorImage||!saved.is(SpvOpStore,3)||saved[2]!=textureSample[2]||
+     valueType(saved[1],SpvStorageClassPrivate)!=vec4)return false;
+
+  // The character material tests the sampled alpha against its native cutoff. The
+  // lightmap AO field distinguishes this material family from the outline pass.
+  bool alphaUse=false,alphaTest=false,lightmapAO=false;
+  for(size_t i=function+1;i<instructions.size();i++){
+   const auto& x=instructions[i];
+   if(x.is(SpvOpFunctionEnd,1))break;
+   if(member(x,"_OutlineColor",4))return false;
+   if(member(x,"_MainTexAlphaUse",1)){alphaUse=true;}
+   if(member(x,"_UseLightMapColorAO",1)){lightmapAO=true;}
+   if(i<sample+4||i+3>=instructions.size()||!member(x,"_MainTexAlphaCutoff",1))continue;
+   const auto& alphaPointer=instructions[i-2];
+   const auto& alpha=instructions[i-1];
+   const auto& cutoff=instructions[i+1];
+   const auto& op=instructions[i+2];
+   const auto& add=instructions[i+3];
+   if(!alphaPointer.is(SpvOpAccessChain,5)||alphaPointer[3]!=saved[1]||!constant(alphaPointer[4],3)||
+      !alpha.is(SpvOpLoad,4)||alpha[1]!=floatType||alpha[3]!=alphaPointer[2]||
+      !cutoff.is(SpvOpLoad,4)||cutoff[1]!=floatType||cutoff[3]!=x[2])continue;
+   if((op.is(SpvOpFSub,5)&&op[3]==alpha[2]&&op[4]==cutoff[2])||
+      (op.is(SpvOpFNegate,4)&&op[3]==cutoff[2]&&add.is(SpvOpFAdd,5)&&add[3]==alpha[2]&&add[4]==op[2])){
+    alphaTest=true;
+   }
+  }
+  return alphaUse&&alphaTest&&lightmapAO;
+ }
+
  std::vector<size_t> cutoutSites()const{
   if(earlyTests||!voidType||!boolType||!zeroFloat||!oneFloat)return {};
   std::vector<size_t> sites;
@@ -665,13 +713,14 @@ struct Patch {
                  valueType(instructions[sample+1][1],SpvStorageClassPrivate)==vec4;
   const auto outline=outlineEffect(effect)?outlineSite():OutlineSite{};
   const bool material=!deferred.empty()||emission.selected;
-  const bool mask=(material&&effect==Bloom)||(outline.at&&
-   (effect==OutlineMask||effect==OutlineMaskFlipped||effect==OutlineCutout));
-  const bool scalar=(material&&effect==ScalarCutout)||(outline.at&&effect>=OutlineScalar);
-  const auto sites=mask||scalar?cutoutSites():std::vector<size_t>{};
+  const bool outlineMask=outline.at&&(effect==OutlineMask||effect==OutlineMaskFlipped||effect==OutlineCutout);
+  const bool coverage=(materialEffect(effect)&&(material||materialCutoutSample()))||outlineMask||
+                      (outline.at&&effect>=OutlineScalar);
+  const auto sites=coverage?cutoutSites():std::vector<size_t>{};
   const bool cutout=!sites.empty();
   const bool palette=outline.at&&effect!=OutlineCutout&&effect!=OutlineScalarCutout;
-  const bool lighting=material&&mask;
+  const bool lighting=material&&effect==Bloom;
+  const bool mask=lighting||(cutout&&(effect==Bloom||outlineMask));
   if(!lighting&&!palette&&!cutout)return {};
   const auto imageType=valueType(mainTex,SpvStorageClassUniformConstant);
   auto& sampling=after[sample];

@@ -15,6 +15,117 @@ extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){std::
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
+#ifdef GIBOX_VK_SPIRV_VALIDATION
+static void materialCutoutTrial(){
+ using namespace customShader::regex;
+ const std::string fragment=R"spv(
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %uv %output
+OpExecutionMode %main OriginUpperLeft
+OpName %texture "_MainTex"
+OpMemberName %material 0 "_MainTexAlphaUse"
+OpMemberName %material 1 "_MainTexAlphaCutoff"
+OpMemberName %material 2 "_UseLightMapColorAO"
+OpDecorate %uv Location 0
+OpDecorate %output Location 0
+OpDecorate %texture DescriptorSet 0
+OpDecorate %texture Binding 0
+OpDecorate %uniform DescriptorSet 1
+OpDecorate %uniform Binding 0
+OpDecorate %material Block
+OpMemberDecorate %material 0 Offset 0
+OpMemberDecorate %material 1 Offset 4
+OpMemberDecorate %material 2 Offset 8
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%v2 = OpTypeVector %float 2
+%v3 = OpTypeVector %float 3
+%v4 = OpTypeVector %float 4
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%c0 = OpConstant %int 0
+%c1 = OpConstant %int 1
+%c2 = OpConstant %int 2
+%c3 = OpConstant %int 3
+%black = OpConstantComposite %v4 %zero %zero %zero %one
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%material = OpTypeStruct %float %float %float
+%inputPtr = OpTypePointer Input %v2
+%outputPtr = OpTypePointer Output %v4
+%texturePtr = OpTypePointer UniformConstant %sampled
+%materialPtr = OpTypePointer Uniform %material
+%uniformFloat = OpTypePointer Uniform %float
+%pixelPtr = OpTypePointer Private %v4
+%channelPtr = OpTypePointer Private %float
+%uv = OpVariable %inputPtr Input
+%output = OpVariable %outputPtr Output
+%texture = OpVariable %texturePtr UniformConstant
+%uniform = OpVariable %materialPtr Uniform
+%pixel = OpVariable %pixelPtr Private
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%usePtr = OpAccessChain %uniformFloat %uniform %c0
+%use = OpLoad %float %usePtr
+%enabled = OpFOrdNotEqual %bool %use %zero
+%tex = OpLoad %sampled %texture
+%coord = OpLoad %v2 %uv
+%sample = OpImageSampleImplicitLod %v4 %tex %coord
+OpStore %pixel %sample
+%alphaPtr = OpAccessChain %channelPtr %pixel %c3
+%alpha = OpLoad %float %alphaPtr
+%cutPtr = OpAccessChain %uniformFloat %uniform %c1
+%cut = OpLoad %float %cutPtr
+%coverage = OpFSub %float %alpha %cut
+%low = OpFOrdLessThan %bool %coverage %zero
+%hidden = OpLogicalAnd %bool %enabled %low
+OpSelectionMerge %visible None
+OpBranchConditional %hidden %discard %visible
+%discard = OpLabel
+OpKill
+%visible = OpLabel
+%aoPtr = OpAccessChain %uniformFloat %uniform %c2
+%ao = OpLoad %float %aoPtr
+%color = OpVectorTimesScalar %v4 %sample %ao
+OpStore %output %color
+OpReturn
+OpFunctionEnd
+)spv";
+ spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+ const auto patch=[&](const std::string& source,unsigned effect,unsigned expected){
+  std::vector<uint32_t> code;
+  assert(validator.Assemble(source,&code)&&validator.Validate(code));
+  unsigned channels=0;
+  const auto result=Patch(code,"main").build(effect,2,&channels);
+  assert(channels==expected&&bool(result.size())==bool(expected));
+ };
+ patch(fragment,Bloom,cutoutChannel);
+ patch(fragment,ScalarCutout,cutoutChannel);
+ auto early=fragment;
+ early.insert(early.find("OpName"),"OpExecutionMode %main EarlyFragmentTests\n");
+ patch(early,Bloom,0);
+ auto incomplete=fragment;
+ const std::string ao="_UseLightMapColorAO";
+ incomplete.replace(incomplete.find(ao),ao.size(),"_MaterialAO");
+ patch(incomplete,Bloom,0);
+ auto bypass=fragment;
+ bypass.insert(bypass.find("%tex = OpLoad"),R"spv(
+OpSelectionMerge %viaSample None
+OpBranchConditional %enabled %viaSample %noSample
+%noSample = OpLabel
+OpStore %output %black
+OpReturn
+%viaSample = OpLabel
+)spv");
+ patch(bypass,Bloom,0);
+ std::cout<<"Vulkan TexFx material cutout: PASS (independent of emission, unsafe exits rejected)\n";
+}
+#endif
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
@@ -2469,6 +2580,9 @@ int main(){
  code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(reinterpret_cast<uintptr_t>(code+128),&hook,island+16,c,why)&&why.find("不是 [bti] + b 形式的入口，开头为 a9bf7bfd 910003fd")==0&&code[128]==0xA9BF7BFDu);
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
 #ifdef GIBOX_VK_TINT
+#ifdef GIBOX_VK_SPIRV_VALIDATION
+ materialCutoutTrial();
+#endif
  shaderCaptureTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
