@@ -1996,17 +1996,28 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
  dev.targets.pass(pass.handle,passInfo);
  dev.targets.framebuffer(pass.framebuffer,info);
 }
+VkFormat iniTypedFormat(std::string_view format);
 bool graphicsRecordingQueue(const TintDevice& device,const TintCmd& command){
  const auto pool=device.families.find(command.pool);
  return device.upload.queued&&pool!=device.families.end()&&pool->second==device.upload.usedFamily;
 }
 migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
-                                                  const std::string& name,migoto::AttachmentRef source,bool storage=false){
+                                                  const std::string& name,migoto::AttachmentRef source,
+                                                  std::string_view format,bool storage=false){
  if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands||!graphicsRecordingQueue(dev,command)){
   return {{},"copy_desc 缺少可验证的非受保护 Vulkan 绘制上下文"};
  }
  auto spec=dev.targets.temporarySpec(reinterpret_cast<VkImageView>(uintptr_t(source.view)),source.generation);
  if(!spec)return {{},"copy_desc 的源附件已失效或格式不可用"};
+ if(!format.empty()){
+  constexpr std::string_view prefix="dxgi_format_";
+  if(format.substr(0,prefix.size())==prefix){format.remove_prefix(prefix.size());}
+  const auto replacement=iniTypedFormat(format);
+  if(replacement==VK_FORMAT_UNDEFINED||spec->range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT){
+   return {{},"当前 Vulkan 仅支持已知颜色附件格式的描述覆盖"};
+  }
+  spec->format=replacement;
+ }
  if(storage&&spec->range.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&spec->samples==VK_SAMPLE_COUNT_1_BIT){
   const auto ci=spec->create();
   VkImageFormatProperties props{};
@@ -3997,8 +4008,9 @@ void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCm
    const auto current=catalog.backBuffer(recording);
    return current?migoto::Ref::attached({gpuHandle(current->view),current->viewGeneration}):migoto::Ref{};
   };
-  draw.allocateAttachment=[&device,&command,computeImages](uint64_t scope,const std::string& name,migoto::AttachmentRef source){
-   return requestTemporaryImage(device,command,scope,name,source,computeImages);
+  draw.allocateAttachment=[&device,&command,computeImages](uint64_t scope,const std::string& name,migoto::AttachmentRef source,
+                                                          std::string_view format){
+   return requestTemporaryImage(device,command,scope,name,source,format,computeImages);
   };
   draw.checkAttachmentCopy=[&device,&command](const migoto::Ref& source){return checkAttachmentCopy(device,command,source);};
  }
@@ -5650,7 +5662,7 @@ unsigned vertexFormatBytes(VkFormat format){
  for(const auto& [first,last,size]:widths){if(format>=first&&format<=last)return size;}
  return 0;
 }
-VkFormat iniBufferFormat(std::string_view format){
+VkFormat iniTypedFormat(std::string_view format){
  static const std::map<std::string_view,VkFormat> formats{
   {"r8_unorm",VK_FORMAT_R8_UNORM},{"r8_uint",VK_FORMAT_R8_UINT},{"r8_snorm",VK_FORMAT_R8_SNORM},{"r8_sint",VK_FORMAT_R8_SINT},
   {"61",VK_FORMAT_R8_UNORM},{"62",VK_FORMAT_R8_UINT},{"63",VK_FORMAT_R8_SNORM},{"64",VK_FORMAT_R8_SINT},
@@ -5660,6 +5672,8 @@ VkFormat iniBufferFormat(std::string_view format){
   {"r32_float",VK_FORMAT_R32_SFLOAT},{"r32g32_float",VK_FORMAT_R32G32_SFLOAT},
   {"r32g32b32_float",VK_FORMAT_R32G32B32_SFLOAT},{"r32g32b32a32_float",VK_FORMAT_R32G32B32A32_SFLOAT},
   {"r8g8b8a8_unorm",VK_FORMAT_R8G8B8A8_UNORM},{"r8g8b8a8_uint",VK_FORMAT_R8G8B8A8_UINT},
+  {"r8g8b8a8_unorm_srgb",VK_FORMAT_R8G8B8A8_SRGB},{"b8g8r8a8_unorm",VK_FORMAT_B8G8R8A8_UNORM},
+  {"b8g8r8a8_unorm_srgb",VK_FORMAT_B8G8R8A8_SRGB},{"r11g11b10_float",VK_FORMAT_B10G11R11_UFLOAT_PACK32},
   {"r8g8b8a8_snorm",VK_FORMAT_R8G8B8A8_SNORM},{"r8g8b8a8_sint",VK_FORMAT_R8G8B8A8_SINT},
   {"r16g16_unorm",VK_FORMAT_R16G16_UNORM},{"r16g16_snorm",VK_FORMAT_R16G16_SNORM},
   {"r16g16b16a16_unorm",VK_FORMAT_R16G16B16A16_UNORM},{"r16g16b16a16_snorm",VK_FORMAT_R16G16B16A16_SNORM},
@@ -6344,8 +6358,8 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     }
     return {};
    };
-   input.allocateAttachment=[&](uint64_t scope,const std::string& name,migoto::AttachmentRef ref){
-    if(const auto* image=surface())return requestTemporaryImage(dev,image->state,scope,name,ref);
+   input.allocateAttachment=[&](uint64_t scope,const std::string& name,migoto::AttachmentRef ref,std::string_view format){
+    if(const auto* image=surface())return requestTemporaryImage(dev,image->state,scope,name,ref,format);
     return migoto::AttachmentAllocation{{},"交换链渲染资源尚未就绪"};
    };
    input.checkAttachmentCopy=[&](const migoto::Ref& ref){
@@ -8593,7 +8607,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
     if(type==resource->values.end()||migoto::lower(type->second)=="buffer"){
      auto format=migoto::lower(texdiag::str(item,"format"));
      if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
-     asset->typedFormat=iniBufferFormat(format);
+     asset->typedFormat=iniTypedFormat(format);
      asset->stride=vertexFormatBytes(asset->typedFormat);
      asset->texels=asset->stride&&size%asset->stride==0;
     }
@@ -8960,7 +8974,7 @@ struct TextureImport {
       if(format=="r16_uint"||format=="57"){geometry->indexWidth=2;}
       if(format=="r32_uint"||format=="42"){geometry->indexWidth=4;}
       if(!format.empty()&&format!="unknown"&&format!="0"){
-       geometry->typedFormat=iniBufferFormat(format);
+       geometry->typedFormat=iniTypedFormat(format);
        require(geometry->typedFormat!=VK_FORMAT_UNDEFINED,"资源格式尚无已验证的 Vulkan 对应");
       }
       const auto stride=value("stride");

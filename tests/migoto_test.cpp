@@ -706,8 +706,8 @@ post ResourceTemporary = copy o0
  bool ready=false;
  unsigned requests=0;
  const auto lease=std::make_shared<int>(0);
- draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view){
-  CHECK(scope!=0&&key=="resourcetemporary"&&view==source);
+ draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view,std::string_view format){
+  CHECK(scope!=0&&key=="resourcetemporary"&&view==source&&format.empty());
   ++requests;
   if(!ready)return AttachmentAllocation{{},"等待分配"};
   auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
@@ -742,10 +742,14 @@ static void attachmentBindings(){
 [ResourceCaller]
 [ResourceSaved]
 [ResourceTemporary]
+type = Texture2D
+format = DXGI_FORMAT_R8G8B8A8_UNORM
 [TextureOverrideOutputs]
 hash = 11223344
 pre ResourceSaved = ref o0
-pre ResourceTemporary = copy_desc o0
+if ResourceTemporary === null
+ pre ResourceTemporary = copy_desc o0
+endif
 pre run = BuiltInCommandListUnbindAllRenderTargets
 pre o0 = ref ResourceTemporary
 pre o0 = ref o1 unless_null
@@ -771,8 +775,10 @@ post clear = o0 0.25
   return {};
  };
  draw.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{128,64});};
- draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view){
-  CHECK(view==source);
+ unsigned allocations=0;
+ draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view,std::string_view format){
+  CHECK(view==source&&format=="dxgi_format_r8g8b8a8_unorm");
+  ++allocations;
   auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
   return AttachmentAllocation{ref};
  };
@@ -796,10 +802,11 @@ post clear = o0 0.25
  spec.files.push_back({"","",ini});
  spec.resources={{"resourcemesh","mesh"}};
  spec.parts["Body"]={{"ib","Body","ib"}};
- ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::VulkanModel);
  const auto live=packed.drawLive("Body",draw);
  for(const auto& reason:live.unsupported){std::cerr<<reason<<'\n';}
  CHECK(live.unsupported.empty()&&live.total==1&&live.pre==1&&live.clears.size()==3&&live.outputs.size()==11);
+ CHECK(allocations==2);
  if(live.outputs.size()==11&&live.clears.size()==3){
   CHECK(live.outputs[9].source.attachment==temporary&&live.outputs[9].beforeDraw==0&&live.clears[0].beforeDraw==0);
   CHECK(live.outputs[10].source.attachment==source&&live.outputs[10].afterCaller&&live.outputs[10].beforeDraw==1);

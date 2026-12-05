@@ -30,6 +30,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -78,7 +79,15 @@ struct ResourceDef {
  std::string name,shortName,ns,path;
  std::map<std::string,std::string> values;
  std::optional<BufferDeclaration> buffer{};
+ std::string attachmentFormat{};
 };
+inline std::string attachmentFormat(const ResourceDef& definition){
+ const auto& fields=definition.values;
+ const auto format=fields.find("format"),type=fields.find("type");
+ if(format==fields.end()||fields.size()!=(type==fields.end()?1u:2u)||
+    (type!=fields.end()&&lower(trim(type->second))!="texture2d"))return {};
+ return lower(trim(format->second));
+}
 inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& definition){
  const auto& fields=definition.values;
  const auto type=fields.find("type");
@@ -143,7 +152,7 @@ struct DrawInfo {
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
- std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef)> allocateAttachment{};
+ std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef,std::string_view)> allocateAttachment{};
  std::function<const char*(const Ref&)> checkAttachmentCopy{};
  bool attachmentClears=false;
 };
@@ -744,9 +753,11 @@ inline Ref resolveResource(RunState& s,const std::string& source){
  auto& refs=s.e.resourceBindings(source);
  const auto bound=refs.find(source);
  if(bound!=refs.end())return bound->second;
- if(&refs!=&s.e.customResources&&s.e.publicScope->resources.at(source).values.empty())return Ref{Ref::Null,0,{}};
  if(s.e.preparedCopies.count(source)||s.e.materialResources.count(source))return Ref{Ref::Null,0,{}};
  const auto* definition=s.e.resourceDefinition(source);
+ if(definition&&(!definition->attachmentFormat.empty()||(&refs!=&s.e.customResources&&definition->values.empty()))){
+  return Ref{Ref::Null,0,{}};
+ }
  if(definition&&definition->buffer&&s.draw&&s.draw->declaredBuffer){
   const auto& buffer=*definition->buffer;
   if(buffer.error){resourceUnsupported(s,source,buffer.error);return {};}
@@ -919,12 +930,13 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   }
   if(!bufferOperation&&live&&((description&&r.kind!=Ref::Null)||attachmentCopy)){
    const auto* definition=s.e.resourceDefinition(to);
-   if(!dstResource||r.kind!=Ref::Attachment||!definition||!definition->values.empty()||!s.draw||!s.draw->allocateAttachment){
-    resourceUnsupported(s,where,"附件操作需要已跟踪的图像和未指定描述覆盖的资源段");
+   if(!dstResource||r.kind!=Ref::Attachment||!definition||
+      (!definition->values.empty()&&definition->attachmentFormat.empty())||!s.draw||!s.draw->allocateAttachment){
+    resourceUnsupported(s,where,"附件操作需要已跟踪的图像及兼容的 Texture2D 资源描述");
     return;
    }
    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
-   auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment);
+   auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment,definition->attachmentFormat);
    if(allocation.error){resourceUnsupported(s,where+" "+line,allocation.error);return;}
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
@@ -1426,7 +1438,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
    r.shortName=s.ns.empty()?s.name:std::string(p)+s.name.substr(std::string(p).size()+s.ns.size()+2);
    for(auto& l:s.lines)if(l.hasEquals&&!r.values.count(lower(l.key)))r.values[lower(l.key)]=l.val;
-   if(vulkanShaders){r.buffer=bufferDeclaration(r);hasRuntimeResources|=bool(r.buffer);}
+   if(vulkanShaders){r.buffer=bufferDeclaration(r);r.attachmentFormat=attachmentFormat(r);hasRuntimeResources|=bool(r.buffer);}
    resources[kv.first]=std::move(r);}
   else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
    const auto name=lower(s.name);

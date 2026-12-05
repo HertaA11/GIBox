@@ -443,6 +443,36 @@ static void temporaryDepthSampleTrial(){
  assert((destroyed==std::vector<VkImageView>{depthView,gpu.view}));
  tintDestroyImageView=oldView;tintDestroyImage=oldImage;
 }
+static void temporaryAttachmentFormatTrial(){
+ TintDevice device;
+ TintCmd command;
+ command.pool=fake<VkCommandPool>(9811);
+ command.targets.inlineCommands=true;
+ device.unprotectedPools.insert(command.pool);
+ device.families[command.pool]=2;
+ device.upload.queued=true;device.upload.usedFamily=2;
+ const auto image=fake<VkImage>(9812);
+ const auto view=fake<VkImageView>(9813);
+ VkImageCreateInfo create{};
+ create.imageType=VK_IMAGE_TYPE_2D;create.extent={16,8,1};create.format=VK_FORMAT_R8G8B8A8_SRGB;
+ create.samples=VK_SAMPLE_COUNT_1_BIT;create.mipLevels=create.arrayLayers=1;
+ create.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+ device.targets.image(image,create);
+ const VkImageViewCreateInfo shape{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image,VK_IMAGE_VIEW_TYPE_2D,
+                                      create.format,{},{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+ device.targets.view(view,shape);
+ const migoto::AttachmentRef source{gpuHandle(view),device.targets.views.at(view).generation};
+ auto request=[&](std::string_view format){return requestTemporaryImage(device,command,1,"resourcecoverage",source,format);};
+ assert(request("r8_typeless").error&&device.temporaryRequests.empty());
+ assert(request("dxgi_format_r8g8b8a8_unorm").error&&request("r8g8b8a8_unorm").error);
+ assert(device.temporaryRequests.size()==1);
+ const auto linear=std::get<2>(*device.temporaryRequests.begin());
+ assert(linear.format==VK_FORMAT_R8G8B8A8_UNORM&&linear.size.width==16&&linear.size.height==8);
+ assert((linear.usage&(VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))==
+                      (VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+ assert(request("").error&&device.temporaryRequests.size()==2);
+ assert(device.targets.describe(view,source.generation)->format==VK_FORMAT_R8G8B8A8_SRGB);
+}
 static void attachmentTargetTrial(){
  const auto device=fake<VkDevice>(9650);
  const auto command=fake<VkCommandBuffer>(9651);
@@ -2666,6 +2696,7 @@ int main(){
  attachmentFallbackTrial();
  attachmentTargetTrial();
  temporaryDepthSampleTrial();
+ temporaryAttachmentFormatTrial();
  shaderViewportTrial();
  packedInstanceTrial();
  packedComputeTrial();
