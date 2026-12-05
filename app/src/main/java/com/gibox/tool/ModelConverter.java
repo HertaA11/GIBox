@@ -1417,6 +1417,7 @@ public final class ModelConverter {
         for(Object raw:L.passes){Map<String,Object> pass=Json.obj(raw,"pass");String part=(String)pass.get("name");if(part.equals("skin"))continue;Map<String,Object> got=byName.get(part);check(got!=null,"缺少绘制结果："+part);
             Map<String,Object> fields=Json.obj(L.fields.get(part),"fields");
             for(Object dx:Json.arr(got.get("draws"),"draws",0,64)){Map<String,Object> d=Json.obj(dx,"draw");Map<String,Object> b=Json.obj(d.get("bindings"),"bindings");
+                if(Boolean.TRUE.equals(d.get("fromCaller")))continue;
                 boolean instanced="drawindexedinstanced".equals(d.get("kind"));
                 check(instanced||"drawindexed".equals(d.get("kind")),part+" 的绘制是 "+d.get("kind")+"，转换器需要索引几何");
                 boolean auto=Boolean.TRUE.equals(d.get("auto"));List<Object> args=Json.arr(d.get("args"),"args",0,8);
@@ -1758,11 +1759,12 @@ public final class ModelConverter {
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
                 log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换；打开实验开关“逻辑核心驱动”时，进游戏由逻辑核心按真实时间和 App 里的按键选择款式；关闭时按款式表手动切换。原因：").append(driven).append('\n');}
-            boolean instanced=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
-                .anyMatch(field->field!=null&&field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced"));
-            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||instanced){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
+                .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
+                    field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));
+            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
-                else if(instanced)throw new IllegalArgumentException("模型实例化绘制缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
+                else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
             if(replaceWhen!=null){manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质；此模型需要支持格式 3 的 GIBox\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

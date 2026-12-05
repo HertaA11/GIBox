@@ -76,9 +76,9 @@ public:
  enum class Source {Replay,Live,VulkanModel};
  struct IndexedInstances {
   uint32_t count=1,first=0;
-  bool fromCaller=false;
+  bool fromCaller=false,callerGeometry=false;
  };
- struct LiveDraw {std::string signature;size_t pre=0,total=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
+ struct LiveDraw {std::string signature;size_t pre=0,total=0,packed=0;bool original=true;std::vector<migoto::ShaderRegexInputs> effects;
                   std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};};
@@ -134,7 +134,7 @@ public:
    return fallback;
   }
   auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
-  auto sameBindings=[&]{
+  auto sameBindings=[&](const Bindings& compared){
    auto same=[&](const Bindings& a,const Bindings& b){
     return std::all_of(a.begin(),a.end(),[&](const auto& item){
      if(effectSlot(item.first))return true;
@@ -142,14 +142,14 @@ public:
      return at!=b.end()&&at->second==item.second;
     });
    };
-   return same(result.bindings,d.bindings)&&same(d.bindings,result.bindings);
+   return same(compared,d.bindings)&&same(d.bindings,compared);
   };
   if(!result.customShaders.empty()){
    LiveDraw fallback;
    for(const auto& name:result.customShaders){fallback.unsupported.push_back("run = "+name+"：无法执行该 CustomShader 段");}
    return fallback;
   }
-  if(!result.skip&&!sameBindings())return {};
+  if(!result.skip&&!sameBindings(result.bindings))return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
   std::set<std::string> slots;
   for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
@@ -162,24 +162,36 @@ public:
    if(emptyIndexed(draw))continue;
    const auto ib=draw.bindings.find("ib");
    const bool instanced=draw.kind=="drawindexedinstanced";
-   if((!instanced&&draw.kind!="drawindexed")||draw.fromCaller||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod)return {};
    IndexedInstances instance;
-   if(draw.automatic){instance.fromCaller=instanced;}
-   else{
-    const auto args=draw.explicitArguments();
-    if(!args||args->count>INT32_MAX||args->first>INT32_MAX)return {};
-    instance.count=args->instances;instance.first=args->firstInstance;
+   if(draw.fromCaller){
+    // The packed converter captures only declared MOD index ranges. With game geometry bound, the original
+    // command already contains the precise first index, index count, base vertex and instance range.
+    if(!sameBindings(draw.bindings)){
+     LiveDraw fallback;
+     fallback.unsupported.push_back(draw.where+"："+draw.line+" 需要原版索引、顶点及材质绑定");
+     return fallback;
+    }
+    instance.fromCaller=instance.callerGeometry=true;
+   }else{
+    ++plan.packed;
+    if((!instanced&&draw.kind!="drawindexed")||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod)return {};
+    if(draw.automatic){instance.fromCaller=instanced;}
+    else{
+     const auto args=draw.explicitArguments();
+     if(!args||args->count>INT32_MAX||args->first>INT32_MAX)return {};
+     instance.count=args->instances;instance.first=args->firstInstance;
+    }
+    for(const auto& binding:draw.bindings){
+     if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
+     const auto original=d.bindings.find(binding.first);
+     if(original!=d.bindings.end()&&binding.second==original->second)continue;
+     if(effectSlot(binding.first))continue;
+     if(result.skip&&!slots.count(binding.first)&&
+        (unusedPixelBinding(binding.first,binding.second)||capturedPixelBinding(binding,draw.bindings,slots)))continue;
+     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
+    }
    }
    plan.instances.push_back(instance);
-   for(const auto& binding:draw.bindings){
-    if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
-    const auto original=d.bindings.find(binding.first);
-    if(original!=d.bindings.end()&&binding.second==original->second)continue;
-    if(effectSlot(binding.first))continue;
-    if(result.skip&&!slots.count(binding.first)&&
-       (unusedPixelBinding(binding.first,binding.second)||capturedPixelBinding(binding,draw.bindings,slots)))continue;
-    if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
-   }
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
    if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(std::move(result.draws[i].shaderStack));}
@@ -224,7 +236,7 @@ public:
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!emptyIndexed(d)){drawn.push_back(&d);}}
+  for(auto& d:r.draws){if(!d.fromCaller&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){
@@ -234,7 +246,7 @@ public:
    out+="kind="+std::string(indexed?"drawindexed":d.kind)+";";
    if(indexed&&d.automatic)out+="count=auto;start=0;base=0;";
    else if(indexed&&d.args.size()==(instanced?5u:3u))out+="count="+number(d.args[0])+";start="+number(d.args[instanced?2:1])+";base="+number(d.args[instanced?3:2])+";";
-   else{out+="args=";for(size_t i=0;i<d.args.size();i++)out+=(i?",":"")+number(d.args[i]);out+=d.automatic?";auto":d.fromCaller?";from_caller":"";out+=";";}
+   else{out+="args=";for(size_t i=0;i<d.args.size();i++)out+=(i?",":"")+number(d.args[i]);out+=d.automatic?";auto":"";out+=";";}
    for(auto& f:it->second){const std::map<std::string,migoto::Ref>* b=&d.bindings;
     if(f.pass!=part){auto other=current.find(f.pass);b=nullptr;if(other!=current.end())b=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;}
     migoto::Ref ref;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=x->second;}

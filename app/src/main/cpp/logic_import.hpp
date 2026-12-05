@@ -71,7 +71,7 @@ inline std::string drawsJson(const std::string& request){
    const auto& c=p.at("checks");if(c.type==Json::Array)for(auto& x:c.array){require(x.type==Json::String,"绘制请求：check 无效");d.checks.push_back(x.string);}
    const auto& call=p.at("call");if(call.type==Json::Object)for(auto& kv:call.object){require(kv.second.type==Json::Number,"绘制请求：call 无效");d.call[kv.first]=float(kv.second.number);}
    auto r=e.draw(d);out+=std::string(i?",":"")+"{\"name\":"+quote(p.at("name").string)+",\"skip\":"+(r.skip?"true":"false")+",\"bindings\":"+slots(r.bindings)+",\"draws\":[";
-   for(size_t k=0;k<r.draws.size();k++){auto& x=r.draws[k];out+=std::string(k?",":"")+"{\"kind\":"+quote(x.kind)+",\"auto\":"+(x.automatic?"true":"false")+",\"args\":[";
+   for(size_t k=0;k<r.draws.size();k++){auto& x=r.draws[k];out+=std::string(k?",":"")+"{\"kind\":"+quote(x.kind)+",\"auto\":"+(x.automatic?"true":"false")+(x.fromCaller?",\"fromCaller\":true":"")+",\"args\":[";
     for(size_t a=0;a<x.args.size();a++){char n[32];std::snprintf(n,sizeof n,"%.9g",double(x.args[a]));out+=std::string(a?",":"")+n;}out+="],\"bindings\":"+slots(x.bindings)+"}";}
    out+="]}";}
   out+="],\"notes\":[";size_t n=0;for(auto& d:e.diag.list){if(d.level==migoto::Diagnostic::Notice)continue;if(n>=24)break;out+=(n++?",":"")+quote(d.where+": "+d.message);}

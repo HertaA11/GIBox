@@ -7317,7 +7317,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
                             undo.emplace(),pendingLogic,pendingRelated,plan.attachments);
     plan.preDraws=selection.pre;
-    if(selection.signature=="original"){
+    if(selection.signature=="original"&&!selection.total){
      if(selection.callerEffect){
       plan.callerShader=shaderFor(selection.callerEffect,false);
       if(!plan.callerShader.pipeline&&!plan.attachments.empty())return;
@@ -7325,11 +7325,15 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      if(plan.callerShader.pipeline||!plan.attachments.empty()){plan.bindings=0;publish();}
      commitLogic();return;
     }
-    const auto& choices=profile.logicPasses[shared.slot].rows;
-    const auto selected=choices.find(selection.signature);
-    if(selected==choices.end()||!selected->second||selected->second->size()!=selection.total||
-       (selection.total>1&&!profile.logic->ordered)){miss(SkinMiss::Logic);return;}
-    liveRows=&*selected->second;
+    static const std::vector<size_t> noPackedRows;
+    if(!selection.packed&&selection.total){liveRows=&noPackedRows;}
+    else{
+     const auto& choices=profile.logicPasses[shared.slot].rows;
+     const auto selected=choices.find(selection.signature);
+     if(selected==choices.end()||!selected->second||selected->second->size()!=selection.packed||
+        (selection.packed>1&&!profile.logic->ordered)){miss(SkinMiss::Logic);return;}
+     liveRows=&*selected->second;
+    }
     const auto instanceEnd=uint64_t(firstInstance)+instanceCount;
     for(auto& instance:selection.instances){
      if(instance.fromCaller){instance.count=instanceCount;instance.first=firstInstance;}
@@ -7398,8 +7402,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      }
     }else if(!ms::drawn(profile.replaceWhen,*assignment))return;
     bool waitingImages=false,usesTextures=false;
-    for(size_t rowIndex=0;rowIndex<(liveRows?liveRows->size():rows.size());rowIndex++){
-     const auto& row=rows[liveRows?(*liveRows)[rowIndex]:rowIndex];
+    const SharedSkinDraw callerGeometry{};
+    for(size_t drawIndex=0,packedIndex=0;drawIndex<(liveRows?selection.total:rows.size());drawIndex++){
+     const auto instance=liveRows?selection.instances[drawIndex]:ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
+     const auto& row=instance.callerGeometry?callerGeometry:rows[liveRows?(*liveRows)[packedIndex++]:drawIndex];
      if(!liveRows&&(!row.range.count||!ms::drawn(row.when,*assignment)))continue;
      VkDescriptorSet set{};TintViews overrides{};unsigned textures=0;
      bool waitingRow=false;
@@ -7426,14 +7432,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      RegexDraw shader;
      std::vector<customShader::ShaderPtr> states;
      if(!selection.shaderStacks.empty()){
-      for(const auto& name:selection.shaderStacks[rowIndex]){
+      for(const auto& name:selection.shaderStacks[drawIndex]){
        const auto shader=profile.modelShader(name);
        if(changesGraphicsPipeline(*shader)){states.push_back(shader);}
       }
      }
-     const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(rowIndex);
-     if(rowIndex<selection.effects.size()&&selection.effects[rowIndex]){
-      shader=shaderFor(selection.effects[rowIndex],row.flippedUv,states,target);
+     const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(drawIndex);
+     if(drawIndex<selection.effects.size()&&selection.effects[drawIndex]){
+      shader=shaderFor(selection.effects[drawIndex],row.flippedUv,states,target);
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
      }
@@ -7449,7 +7455,6 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       }
       state.pinPipeline(shader.pipeline);
      }
-     const auto instance=liveRows?selection.instances.at(rowIndex):ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
      plan.draws.push_back({row.range,set?set:originalMaterial,shader,instance});
     }
     if(waitingImages){miss(SkinMiss::Resources);return;}
@@ -7605,13 +7610,15 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       if(plan.originalAfter==i){original();}
       if(i>=plan.preDraws){recordAttachmentOperations(command,plan.attachments.after,afterClear,i-plan.preDraws);}
       const auto& pass=plan.draws[i];
-      bindGeometry(true);bindMaterial(pass.material);
-      drawWithShader(pass.shader,pass.range.count,pass.range.start,0,pass.instances.count,pass.instances.first);
+      bindGeometry(!pass.instances.callerGeometry);bindMaterial(pass.material);
+      if(pass.instances.callerGeometry){drawWithShader(pass.shader,count,first,baseVertex,instances,firstInstance);}
+      else{drawWithShader(pass.shader,pass.range.count,pass.range.start,0,pass.instances.count,pass.instances.first);}
       if(pass.shader.report){
        T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+
                             (pass.shader.hdr?" HDR 自发光":" G-buffer 效果")+"已记录绘制命令，原版槽 "+
-                            std::to_string(shared.slot)+"，MOD 索引起点 "+std::to_string(pass.range.start)+
-                            "，索引数 "+std::to_string(pass.range.count)+
+                            std::to_string(shared.slot)+(pass.instances.callerGeometry?"，原版索引起点 ":"，MOD 索引起点 ")+
+                            std::to_string(pass.instances.callerGeometry?first:pass.range.start)+
+                            "，索引数 "+std::to_string(pass.instances.callerGeometry?count:pass.range.count)+
                             "，启用 G="+std::to_string(bool(pass.shader.channels&customShader::regex::emissiveChannel))+
                             " B="+std::to_string(bool(pass.shader.channels&customShader::regex::bloomChannel))+
                             " HSV="+std::to_string(bool(pass.shader.channels&customShader::regex::hsvChannel))+

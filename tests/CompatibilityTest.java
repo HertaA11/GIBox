@@ -612,7 +612,7 @@ public final class CompatibilityTest {
     }
     private static void instancedGeometry(File base)throws Exception{
         String source=GimiPatternsTest.ini("","","","").replace("drawindexed = auto\n","");
-        source=source.replace("ib = ResourceCitlaliHeadIB\n","ib = ResourceCitlaliHeadIB\ndrawindexedinstanced = 3, 2, 0, 3, 7\n");
+        source=source.replace("ib = ResourceCitlaliHeadIB\n","draw = from_caller\nib = ResourceCitlaliHeadIB\ndrawindexedinstanced = 3, 2, 0, 3, 7\n");
         source=source.replace("ib = ResourceCitlaliBodyIB\n","ib = ResourceCitlaliBodyIB\ndrawindexedinstanced = 3, 1, 0, -3, 9\n");
         File mod=GimiPatternsTest.mod(base,"instanced-source",source);
         for(boolean useCore:new boolean[]{false,true}){
@@ -620,7 +620,9 @@ public final class CompatibilityTest {
             ModelConverter.Options options=new ModelConverter.Options().fallback("Body");
             if(useCore)options.core(req->runNative("--draws",req,base));
             File out=new File(base,"instanced-"+useCore);
-            ModelConverter.convert(mod,null,out,10000107,options,DECODE,new StringBuilder());
+            StringBuilder log=new StringBuilder();
+            ModelConverter.convert(mod,null,out,10000107,options,DECODE,log);
+            if(useCore)ok(log.toString().contains("3dm 后端：由逻辑核心"),"retain the replay without converting it to packed index geometry: "+log);
             ByteBuffer position=Fixtures.data(out,0,"positions");
             for(int i=0;i<6;i++)ok(position.getFloat(i*12)==(i+3)%6,"each index is rebased before compacting vertices: "+i);
             Map<String,Object> manifest=Fixtures.manifest(out);

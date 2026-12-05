@@ -146,6 +146,13 @@ post drawindexed = 3, 0, 1
  assert(raw&&raw->instances==draw.instances[1].count&&raw->firstInstance==draw.instances[1].first&&raw->baseVertex==-3&&raw->first==4);
  explicitDraw.args[4]=4294967296.f;
  assert(!replayDraw(explicitDraw,{},true));
+ observed.shaderLists.clear();
+ auto& text=spec.files.front().text;
+ const auto first=text.find("drawindexedinstanced");
+ text.insert(first,"draw = from_caller\n");
+ ms::LogicDriver unsafe(spec,{},ms::LogicDriver::Source::VulkanModel);
+ const auto rejected=unsafe.drawLive("Part",observed);
+ assert(rejected.original&&rejected.total==0&&rejected.unsupported.size()==1);
 }
 static void shaderViewportTrial(){
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
@@ -1000,6 +1007,7 @@ static void tintTrial(){
 [TextureOverrideMesh]
 hash = 12345678
 handling = skip
+draw = from_caller
 ib = ResourceIB
 drawindexedinstanced = 6, 2, 0, 0, FIRST_INSTANCE + 1
 drawindexedinstanced = auto
@@ -1015,9 +1023,10 @@ drawindexedinstanced = auto
   match.rows.emplace(signature,std::vector<size_t>{0,1});
   const ms::vkcap::SkinHit hit{1,0,0,9,ibHash};
   const auto active=tintDraw(c,0,hit,5,nullptr,3);
-  assert(active.replacement==original&&active.draws.size()==2);
-  assert(active.draws[0].range.start==8&&active.draws[0].instances.count==2&&active.draws[0].instances.first==6);
-  assert(active.draws[1].range.start==14&&active.draws[1].instances.count==3&&active.draws[1].instances.first==5);
+  assert(active.replacement==original&&active.draws.size()==3);
+  assert(active.draws[0].instances.callerGeometry&&active.draws[0].instances.first==5&&active.draws[0].instances.count==3);
+  assert(active.draws[1].range.start==8&&active.draws[1].instances.count==2&&active.draws[1].instances.first==6);
+  assert(active.draws[2].range.start==14&&active.draws[2].instances.count==3&&active.draws[2].instances.first==5);
   assert(!tintDraw(c,0,hit,5,nullptr,2).replacement);
   dev.logic.erase(profile.logic.get());
   profile.logic.reset();profile.logicPasses.clear();
