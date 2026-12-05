@@ -194,7 +194,7 @@ public final class CompatibilityTest {
         ok(both.toString().contains("与转换器自己的求值不同，按 3dm 后端转换")&&both.toString().contains("3dm 后端有、旧求值没有：CitlaliBody count=auto start=0 ib=CitlaliBody.ib")&&ic==id+6,"the IB-level auto draw is drawn for the part too, as on PC: "+ic+" vs "+id+"\n"+both);
         String nested=text.replace("drawindexed = auto", "run = CustomShaderOuter")
             +"\n[CustomShaderOuter]\ncull = none\nrun = CustomShaderInner\n"
-            +"[CustomShaderInner]\nblend = add one one\nrun = CustomShaderCompute\ndraw = 3, 2\ndrawinstanced = 6, 5, 7, 9\npost drawindexed = auto\n"
+            +"[CustomShaderInner]\nblend = add one one\nrun = CustomShaderCompute\ndraw = 3, 2\ndraw = auto\ndrawinstanced = 6, 5, 7, 9\npost drawindexed = auto\n"
             +"[CustomShaderCompute]\ndispatch = 1, 2, 3\n";
         File nestedSrc=GimiPatternsTest.mod(base,"nested-shader",nested),nestedOut=new File(base,"nested-shader-out");
         StringBuilder nestedLog=new StringBuilder();

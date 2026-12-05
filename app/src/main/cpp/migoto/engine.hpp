@@ -166,6 +166,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::map<unsigned,Ref> outputs{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
+ bool autoVertices()const{return kind=="draw"&&automatic;}
  bool scopedNonIndexed()const{
   return !shaderStack.empty()&&!automatic&&!fromCaller&&(kind=="draw"||kind=="drawinstanced");
  }
@@ -439,6 +440,7 @@ public:
  bool executeShaderLists=false;
  bool hasRuntimeResources=false;
  bool hasStoreCommands=false;
+ bool hasAutoVertexDraw=false;
  std::array<ListSection*,2> texFxDrawLists{};
  ListSection* texFxDrawCleanup=nullptr;
  Var* texFxOutlineOverride=nullptr;
@@ -1281,6 +1283,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     if(comma==std::string::npos)break;
     start=comma+1;}
    if(c->args.size()!=dk->second)return false;}
+  if(c->automatic&&key=="draw"){hasAutoVertexDraw=true;}
   add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  if(key=="drawindexedinstancedindirect"||key=="drawinstancedindirect"||key=="dispatchindirect"){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
   limitation(where,"间接绘制需要读取 GPU 缓冲，不可用");add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}

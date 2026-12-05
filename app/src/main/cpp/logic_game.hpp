@@ -167,6 +167,11 @@ public:
    const auto& draw=result.draws[i];
    if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
    if(emptyIndexed(draw))continue;
+   if(draw.kind=="drawauto"){
+    LiveDraw fallback;
+    fallback.unsupported.push_back(draw.where+"：Vulkan 未跟踪 drawauto 所需的流输出计数");
+    return fallback;
+   }
    const auto ib=draw.bindings.find("ib");
    const bool instanced=draw.kind=="drawindexedinstanced";
    const bool dispatch=draw.kind=="dispatch";
@@ -179,7 +184,7 @@ public:
     deferred.push_back(slot);
     return true;
    };
-   const bool procedural=draw.scopedNonIndexed();
+   const bool procedural=draw.scopedNonIndexed()||draw.autoVertices();
    if(dispatch){
     plan.dispatches.emplace(plan.total,draw);
     instance.count=0;
@@ -198,7 +203,7 @@ public:
      return fallback;
     }
     if(procedural){
-     instance.procedural=draw.explicitArguments();
+     instance.procedural=draw.autoVertices()?std::optional(migoto::DrawArguments{}):draw.explicitArguments();
      if(!instance.procedural){
       LiveDraw fallback;
       fallback.unsupported.push_back(draw.where+"："+draw.line+" 非索引绘制的顶点或实例参数无效");
@@ -225,9 +230,10 @@ public:
      if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return {};
     }
    }
-   if(customResources){
+   if(customResources||draw.autoVertices()){
     migoto::IssuedDraw snapshot;
     snapshot.bindings=draw.bindings;snapshot.outputs=draw.outputs;snapshot.shaderParams=draw.shaderParams;
+    snapshot.automatic=draw.automatic;snapshot.kind=draw.kind;snapshot.where=draw.where;
     plan.shaderResources.emplace(plan.total,ShaderDraw{std::move(snapshot),std::move(deferred)});
    }
    plan.instances.push_back(instance);
@@ -275,7 +281,7 @@ public:
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
+  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){

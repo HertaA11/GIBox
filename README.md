@@ -47,7 +47,9 @@ Buffer 的 `copy_desc` 按源视图的大小创建独立资源，`copy` 将源�
 
 打包的 Vulkan 蒙皮模型支持显式 `drawindexedinstanced` 和 `drawindexedinstanced = auto`。转换时按索引和 `baseVertex` 生成紧凑网格。游戏内按每条 INI 命令决定实例数与起始实例，`auto` 从实际调用取实例参数。显式实例范围必须落在已匹配的游戏绘制范围内。保留原版几何和材质绑定时，`draw = from_caller` 可在同一规则中重放游戏调用并使用当时的 CustomShader 状态。旧包若没有保存这些命令对应的实时 INI 记录，需要重新转换该 MOD。
 
-原始 INI 和蒙皮转换包可以在不读取顶点属性的 CustomShader 中执行显式 `draw` 和 `drawinstanced`。例如，全屏合成可以只使用着色器的顶点 ID。图形后端按命令顺序提交这些绘制。蒙皮包只为索引绘制保存打包网格。旧包若已保留实时 INI 和对应的 SPIR-V，可以直接使用。依赖流输出计数的 `drawauto` 仍会保留游戏绘制。
+原始 INI 和蒙皮转换包可以在不读取顶点属性的 CustomShader 中执行显式 `draw` 和 `drawinstanced`。例如，全屏合成可以只使用着色器的顶点 ID。`draw = auto` 按 INI 执行到该命令时 VB0 的绑定字节范围和 stride 计算顶点数，从顶点 0 开始绘制一个实例。后端同时校验其余顶点输入，并恢复临时换绑。VB0 显式置空时跳过该条绘制。绑定范围或布局无法确认时保留游戏绘制。依赖流输出计数的 `drawauto` 仍会保留游戏绘制。
+
+蒙皮包只为索引绘制保存打包网格。如果旧包已保留实时 INI 和所需的 SPIR-V，可以直接使用上述命令。
 
 原始 INI 和蒙皮转换包共用 CustomShader 的 `dispatch` 后端。已编译的 CS 可以写入受管理的 Buffer 和格式匹配的临时图像，后续绘制可读取这些数据。后端在可恢复的渲染通道外执行计算并同步写入，再恢复游戏的 Compute 管线、描述符及动态偏移。设备或资源校验失败时会保留原绘制并记录原因。已有实时 INI 和所需 SPIR-V 的转换包可直接使用。
 

@@ -1189,6 +1189,10 @@ else if $scope == 3
 else if $scope == 4
  handling = skip
  run = CustomShaderProcedural
+else if $scope == 5
+ handling = skip
+ $mode = 1
+ draw = auto
 else
  drawindexed = 6, 0, 0
 endif
@@ -1217,7 +1221,7 @@ draw = 3, 2
 drawinstanced = 6, 5, 7, 9
 post draw = 9, 1
 [CommandListAfter]
-if !$graphics_resources && $scope != 4
+if !$graphics_resources && $scope != 4 && $scope != 5
  ib = ResourceMod
  if $mode == 1
   drawindexed = 3, 15, 0
@@ -1433,6 +1437,18 @@ endif
  nonIndexed.clear();call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert(nonIndexed==expectedProcedural&&(call==std::vector<uintptr_t>{615,616,3,615,616,3,615,616,3}));
  procedural->bindings.input.emplace(customShader::Interface::Slot{0,0},VK_FORMAT_R32G32B32_SFLOAT);
+ assert(driver.set("$mode",0));nonIndexed.clear();call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(nonIndexed.empty()&&(call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
+ // The original indexed call's count differs from the vertex count of its current VB0 view.
+ assert(driver.set("$scope",5));
+ const auto nativeVertex=gpuHandle(state.vertex[0]);
+ dev.vertexFormats[p]={{0,{40,VK_VERTEX_INPUT_RATE_VERTEX,{{0,VK_FORMAT_R32G32B32_SFLOAT}}}}};
+ T().created(nativeVertex,40*11,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+ T().bindVertex(command,0,nativeVertex,0,40*7);
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert((nonIndexed==std::vector<std::array<uint32_t,4>>{{7,1,0,0}})&&
+        (call==std::vector<uintptr_t>{616})&&driver.value("$mode")==1);
+ T().destroyed(nativeVertex);
  assert(driver.set("$mode",0));nonIndexed.clear();call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert(nonIndexed.empty()&&(call==std::vector<uintptr_t>{26226})&&driver.value("$mode")==0);
  gpuCmdDraw=previousDraw;
@@ -1783,13 +1799,23 @@ static void ordinaryTextureTrial(){
  dev.iniBuffers[rawVertices]={fake<VkBuffer>(530),{},96,96};
  dev.iniBuffers[rawIndices]={fake<VkBuffer>(531),{},16,16};
  const auto rawBindings="ResourceAlias = ref ResourceNewVB\nvb0 = ref ResourceAlias\nib = ref ResourceNewIB\n";
- ini.files={{"","[ResourceAlias]\n[ResourceNewVB]\n[ResourceNewIB]\n"
+ ini.files={{"","[ResourceAlias]\n[ResourceNewVB]\n[ResourceNewIB]\n[ResourceSavedVB]\n"
   "[TextureOverrideGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nhandling = skip\n"+rawBindings+
   "drawindexedinstanced = 3, 2, 1, -1, 3\ndraw = 2, 6\n"
   "[TextureOverrideRejectGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 7\nhandling = skip\n"+rawBindings+
   "drawindexed = 3, 1, 0\ndrawindexed = 4, 1, 0\n"
   "[TextureOverrideAutoGeometry]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 8\nhandling = skip\n"+rawBindings+
-  "drawindexedinstanced = auto\n"}};
+  "drawindexedinstanced = auto\n"
+  "[TextureOverrideAutoVB]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 9\nhandling = skip\n"
+  "draw = auto\nvb0 = ref ResourceNewVB\ndraw = auto\n"
+  "[TextureOverrideAliasedVB]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 10\nhandling = skip\n"
+  "vb0 = ref vb1\ndraw = auto\n"
+  "[TextureOverrideNullVB]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 11\nhandling = skip\n"
+  "vb0 = null\ndraw = auto\n"
+  "[TextureOverrideStreamOutput]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 13\nhandling = skip\n"
+  "drawauto = 1\n"
+  "[TextureOverrideSavedVB]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 14\nhandling = skip\n"
+  "vb0 = ref ResourceSavedVB\ndraw = auto\n"}};
  indexTextureHashes();dev.textureLogic.clear();
  indexedCalls.clear();calls.clear();resourceOnCmdDraw(command,6,1,0,0);
  assert((indexedCalls==std::vector<std::array<int,5>>{{3,2,1,-1,3}}));
@@ -1809,6 +1835,28 @@ static void ordinaryTextureTrial(){
  calls.clear();resourceOnCmdDraw(command,8,3,0,2);
  assert((indexedCalls==std::vector<std::array<int,5>>{{4,3,0,0,2}}));
  indexedCalls.clear();
+ calls.clear();resourceOnCmdDraw(command,9,3,4,2);
+ assert((calls==std::vector<uintptr_t>{41,530,0,8,528,16}));
+ dev.vertexFormats[other][1].rate=VK_VERTEX_INPUT_RATE_VERTEX;
+ tracker.bindVertex(cmd,1,529,32,12*20);
+ calls.clear();resourceOnCmdDraw(command,9,1,0,0);
+ assert((calls==std::vector<uintptr_t>{9})); // The other stream cannot supply all 41 vertices.
+ calls.clear();resourceOnCmdDraw(command,10,1,0,0);
+ assert((calls==std::vector<uintptr_t>{529,32,20,528,16}));
+ calls.clear();resourceOnCmdDraw(command,11,1,0,0);
+ assert(calls.empty());
+ calls.clear();resourceOnCmdDraw(command,13,1,0,0);
+ assert((calls==std::vector<uintptr_t>{13}));
+ dev.vertexFormats[other][1].rate=VK_VERTEX_INPUT_RATE_INSTANCE;
+ tracker.bindVertex(cmd,1,529,32);
+ const auto originalVB=vertexSources(command,dev,commandState).at("vb0");
+ auto savedVB=migoto::Ref::game(0);
+ savedVB.resource=originalVB.identity;savedVB.buffer=storeBufferRef(originalVB.buffer);
+ dev.textureLogic.at({0,true}).engine.customResources["resourcesavedvb"]=std::move(savedVB);
+ tracker.bindVertex(cmd,0,528,16,12*31);
+ calls.clear();resourceOnCmdDraw(command,14,1,0,0);
+ assert((calls==std::vector<uintptr_t>{14})); // A saved reference cannot inherit a new range on the same handle.
+ tracker.bindVertex(cmd,0,528,16);
  dev.vertexFormats[other][0].stride=16;
  calls.clear();resourceOnCmdDraw(command,6,1,0,0);
  assert(indexedCalls.empty()&&(calls==std::vector<uintptr_t>{6}));
