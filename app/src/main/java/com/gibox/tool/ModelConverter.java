@@ -1168,24 +1168,29 @@ public final class ModelConverter {
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
             List<Object> parts=emitParts(b,blob);b.groups.clear();
             List<Object> materials=emitMaterials(b,decode,blob);
-            Map<String,Object> shaderTextures=new LinkedHashMap<>();
-            Map<String,Map<String,Object>> known=new HashMap<>();
-            boolean flipped=b.materials.values().stream().anyMatch(m->m.flipRows);
-            boolean unflipped=b.materials.values().stream().anyMatch(m->!m.flipRows);
-            for(Map.Entry<String,Resource> asset:shaderAssets.entrySet()){
-                boolean mask=asset.getKey().startsWith("69:");
-                try{
-                    int use=mask?GpuTextures.EXACT:GpuTextures.COLOR;
-                    if(unflipped)shaderTextures.put(asset.getKey(),texture(asset.getValue(),false,mask,use,decode,blob,known));
-                    if(flipped)shaderTextures.put(asset.getKey()+":flip",texture(asset.getValue(),true,mask,use,decode,blob,known));
-                }catch(Exception ex){log.append("ShaderRegex 贴图 ").append(asset.getKey()).append("：").append(ex.getMessage()).append('\n');}
-            }
+            Map<String,Object> shaderTextures=emitShaderTextures(b,shaderAssets,decode,blob,log);
             blob.out.flush();
             Map<String,Object> data=Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
                            "gpuTextureVersion",GpuTextures.MODEL_VERSION);
             if(!shaderTextures.isEmpty())data.put("shaderTextures",shaderTextures);
             return data;
         }
+    }
+    private static Map<String,Object> emitShaderTextures(Build b,Map<String,Resource> shaderAssets,TextureDecoder decode,
+                                                         BlobWriter blob,StringBuilder log){
+        Map<String,Object> shaderTextures=new LinkedHashMap<>();
+        Map<String,Map<String,Object>> known=new HashMap<>();
+        boolean flipped=b.materials.values().stream().anyMatch(m->m.flipRows);
+        boolean unflipped=b.materials.values().stream().anyMatch(m->!m.flipRows);
+        for(Map.Entry<String,Resource> asset:shaderAssets.entrySet()){
+            boolean mask=asset.getKey().startsWith("69:");
+            try{
+                int use=mask?GpuTextures.EXACT:GpuTextures.COLOR;
+                if(unflipped)shaderTextures.put(asset.getKey(),texture(asset.getValue(),false,mask,use,decode,blob,known));
+                if(flipped)shaderTextures.put(asset.getKey()+":flip",texture(asset.getValue(),true,mask,use,decode,blob,known));
+            }catch(Exception ex){log.append("ShaderRegex 贴图 ").append(asset.getKey()).append("：").append(ex.getMessage()).append('\n');}
+        }
+        return shaderTextures;
     }
     /** A JSON request in, a JSON reply out (logic_import.hpp). */
     public interface Rehearsal {String run(String request)throws Exception;}
@@ -1201,7 +1206,8 @@ public final class ModelConverter {
         boolean stableWeights=true;String variable;int first,last,step,initial;double counter,period,counterStep;final List<Integer> values=new ArrayList<>();
         final List<Map<String,Integer>> assignments=new ArrayList<>();final List<Integer> sequence=new ArrayList<>();int loop;String rehearsal="";
         /** The variables a frame is converted with. */
-        Map<String,Integer> vars(Ini ini,int frame){Map<String,Integer> v=new LinkedHashMap<>(ini.vars);if(sequence.isEmpty())v.put(variable,values.get(frame));else v.putAll(assignments.get(frame));return v;}
+        Map<String,Integer> frameState(int frame){return sequence.isEmpty()?Collections.singletonMap(variable,values.get(frame)):assignments.get(frame);}
+        Map<String,Integer> vars(Ini ini,int frame){Map<String,Integer> v=new LinkedHashMap<>(ini.vars);v.putAll(frameState(frame));return v;}
         static Animation parse(Ini ini,File src,Rehearsal r)throws Exception{
             try{return parse(ini);}
             catch(IllegalArgumentException ex){if(r==null||ini.sections.get("present")==null)throw ex;return rehearsed(ini,src,r,ex.getMessage());}}
@@ -1305,7 +1311,10 @@ public final class ModelConverter {
                 if(kv!=null){String[] a=kv(l);if(a!=null&&!kv.containsKey(a[0]))kv.put(a[0],a[1].trim());}}}
         return out;}
     private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log)throws Exception{
-        if(ini.transparencyMaterialFields.isEmpty()&&ini.sections.values().stream().noneMatch(s->s.lines.stream().anyMatch(l->{
+        return shaderAssets(ini,root,log,false);
+    }
+    private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log,boolean scanAllInis)throws Exception{
+        if(!scanAllInis&&ini.transparencyMaterialFields.isEmpty()&&ini.sections.values().stream().noneMatch(s->s.lines.stream().anyMatch(l->{
             String[] a=kv(l);return a!=null&&a[0].matches("(?:pre\\s+|post\\s+)?ps-t(69|70)");
         })))return Collections.emptyMap();
         List<File> files=new ArrayList<>();
@@ -1485,6 +1494,10 @@ public final class ModelConverter {
      *  engine in the core. */
     private static List<List<Draw>> coreDrawsOf(LogicLayout L,List<Map<String,Integer>> assignments,CoreDraws core,
                                                List<Object> texFx,Set<String> diagnostics)throws Exception{
+        return coreDrawsOf(L,assignments,core,texFx,diagnostics,null);
+    }
+    private static List<List<Draw>> coreDrawsOf(LogicLayout L,List<Map<String,Integer>> assignments,CoreDraws core,
+                                               List<Object> texFx,Set<String> diagnostics,List<Set<String>> effectFrames)throws Exception{
         List<Object> files=new ArrayList<>();for(int i=0;i<L.files.size();i++)files.add(Json.of("namespace",L.namespaces.get(i),"text",L.texts.get(i)));
         List<List<Draw>> out=new ArrayList<>();
         int chunk=texFx.isEmpty()?512:128;
@@ -1495,7 +1508,18 @@ public final class ModelConverter {
             Map<String,Object> reply=Json.obj(Json.parse(core.run(Json.write(request))),"3dm 后端结果");
             check(Boolean.TRUE.equals(reply.get("ok")),"逻辑核心无法运行此 INI："+reply.get("reason"));
             List<Object> results=Json.arr(reply.get("results"),"results",batch.size(),batch.size());
-            for(Object r:results)out.add(coreDrawsOf(L,Json.obj(r,"3dm 后端结果"),!texFx.isEmpty(),diagnostics));}
+            for(Object r:results){
+                Map<String,Object> frame=Json.obj(r,"3dm 后端结果");
+                out.add(coreDrawsOf(L,frame,!texFx.isEmpty(),diagnostics));
+                if(effectFrames!=null){
+                    Set<String> used=new TreeSet<>();
+                    for(Object p:Json.arr(frame.get("passes"),"passes",1,256)){
+                        Object textures=Json.obj(p,"pass").get("texFxTextures");
+                        if(textures!=null)for(Object name:Json.arr(textures,"TexFx textures",0,128))used.add(Json.str(name,"TexFx texture",1024));
+                    }
+                    effectFrames.add(used);
+                }
+            }}
         return out;}
     private static Map<String,Object> probeLayerFields(LogicLayout layout,String part,Map<String,Object> bindings,String prefix){
         String[] found=new String[3];
@@ -1627,33 +1651,69 @@ public final class ModelConverter {
     private static void packTransparency(Ini ini,File src,Build b,List<Map<String,Integer>> kept,Variation variation,
                                          List<Bones> bones,Map<String,String> mapping,String fallback,
                                          CoreDraws core,StringBuilder log)throws Exception{
-        if(!b.indexedVulkan||core==null||ini.shaderLibraryRoot==null)return;
+        if(!b.indexedVulkan)return;
+        LayerReplay replay=replayTransparency(ini,src,kept,variation,mapping,core,log);
+        if(replay!=null)packTransparency(ini,b,bones,mapping,fallback,replay,replay.frames,replay.resources,log);
+    }
+    private static final class LayerReplay {
+        LogicLayout layout;
+        List<List<Draw>> frames;
+        Map<String,Resource> resources;
+        final List<Set<String>> textures=new ArrayList<>();
+        final Map<String,Set<String>> fields=new HashMap<>();
+        final Set<String> unstableStreams=new HashSet<>();
+    }
+    private static LayerReplay replayTransparency(Ini ini,File src,List<Map<String,Integer>> kept,Variation variation,
+                                                  Map<String,String> mapping,CoreDraws core,StringBuilder log)throws Exception{
+        if(core==null||ini.shaderLibraryRoot==null)return null;
         boolean referenced=false;
         for(File file:logicSet(ini,src)){
             for(String raw:ModConfig.source(file).split("\\R")){
                 String[] call=kv(clean(raw));
-                if(call!=null&&call[0].matches("(?:(?:pre|post)\\s+)?run")&&texFxTransparency(call[1])){referenced=true;break;}
+                if(call==null)continue;
+                String command=call[0].replaceFirst("^(?:pre|post)\\s+","");
+                if(command.equals("run")&&(texFxTransparency(call[1])||(variation==null&&texFxComponent(call[1])))){
+                    referenced=true;break;
+                }
+                if(variation==null&&(command.equals("ps-t69")||command.equals("ps-t70"))){referenced=true;break;}
             }
             if(referenced)break;
         }
-        if(!referenced)return;
-        if(kept.size()>256){log.append("TexFx 独立透明资源缺少可用的实时款式记录：绘制结果超过 256 种\n");return;}
-        List<List<Draw>> replay;
-        LogicLayout layout;
+        if(!referenced)return null;
+        if(kept.size()>256){log.append("TexFx 独立透明资源缺少可用的实时款式记录：绘制结果超过 256 种\n");return null;}
+        LayerReplay replay=new LayerReplay();
         Set<String> diagnostics=new LinkedHashSet<>();
-        Map<String,Resource> rs=resources(ini,src,variation.runs.get(0));
         try{
             List<Object> files=installedTexFx(ini.shaderLibraryRoot);
             check(!files.isEmpty(),"找不到公共 TexFx 组件");
-            StringBuilder why=new StringBuilder();layout=layout(ini,src,kept,mapping,why);
-            check(layout!=null,"缺少可匹配的模型绘制 "+why);
-            probeTransparency(ini,layout,rs,mapping,diagnostics);
-            if(layout.firstDraw.isEmpty()&&layout.probes.isEmpty())return;
-            replay=coreDrawsOf(layout,transparencyAssignments(variation,log),core,files,diagnostics);
+            StringBuilder why=new StringBuilder();replay.layout=layout(ini,src,kept,mapping,why);
+            check(replay.layout!=null,"缺少可匹配的模型绘制 "+why);
+            replay.resources=resources(ini,src,variation==null?kept.get(0):variation.runs.get(0));
+            probeTransparency(ini,replay.layout,replay.resources,mapping,diagnostics);
+            if(replay.layout.firstDraw.isEmpty()&&replay.layout.probes.isEmpty())return null;
+            replay.frames=coreDrawsOf(replay.layout,variation==null?kept:transparencyAssignments(variation,log),core,files,
+                                     diagnostics,variation==null?replay.textures:null);
         }catch(Exception ex){
-            log.append("TexFx 独立透明资源未打包：").append(ex.getMessage()).append('\n');return;
+            log.append("TexFx 独立透明资源未打包：").append(ex.getMessage()).append('\n');return null;
         }
+        Map<String,Map<String,Object>> streams=new HashMap<>();
+        for(List<Draw> draws:replay.frames)for(Draw layer:draws){
+            Set<String> fields=replay.fields.computeIfAbsent(layer.part,k->new TreeSet<>());
+            for(String field:MATERIAL_FIELDS)if(layer.bindings.containsKey(field))fields.add(field);
+            if(layer.layerFields!=null){
+                Map<String,Object> prior=streams.putIfAbsent(layer.part,layer.layerFields);
+                if(prior!=null&&!prior.equals(layer.layerFields))replay.unstableStreams.add(layer.part);
+            }
+        }
+        for(String part:replay.unstableStreams)diagnostics.add(part+"：不同款式使用不同的顶点流绑定，无法共用透明绘制入口");
+        for(String message:diagnostics)log.append("TexFx 透明资源：").append(message).append('\n');
+        return replay;
+    }
 
+    private static void packTransparency(Ini ini,Build b,List<Bones> bones,Map<String,String> mapping,String fallback,
+                                         LayerReplay replay,List<List<Draw>> samples,Map<String,Resource> rs,StringBuilder log)throws Exception{
+        LogicLayout layout=replay.layout;
+        Set<String> diagnostics=new LinkedHashSet<>();
         Map<String,Group> sources=new HashMap<>(),byIb=new HashMap<>(),groups=new LinkedHashMap<>(b.groups);
         Set<String> ambiguous=new HashSet<>(),ambiguousIb=new HashSet<>();
         for(Group owner:b.groups.values())for(Map.Entry<String,Integer> entry:owner.sectionSlots.entrySet()){
@@ -1663,22 +1723,10 @@ public final class ModelConverter {
             Group previous=byIb.putIfAbsent(hash,owner);
             if(previous!=null&&previous!=owner)ambiguousIb.add(hash);
         }
-        Map<String,Set<String>> fields=new HashMap<>();
-        Map<String,Map<String,Object>> streamFields=new HashMap<>();
-        Set<String> unstableStreams=new HashSet<>();
-        for(List<Draw> draws:replay)for(Draw layer:draws){
-            Set<String> added=fields.computeIfAbsent(layer.part,k->new TreeSet<>());
-            for(String field:MATERIAL_FIELDS)if(layer.bindings.containsKey(field))added.add(field);
-            if(layer.layerFields!=null){
-                Map<String,Object> prior=streamFields.putIfAbsent(layer.part,layer.layerFields);
-                if(prior!=null&&!prior.equals(layer.layerFields))unstableStreams.add(layer.part);
-            }
-        }
-        for(String part:unstableStreams)diagnostics.add(part+"：不同款式使用不同的顶点流绑定，无法共用透明绘制入口");
         Map<Group,Map<List<String>,Draw>> byPart=new LinkedHashMap<>();
-        for(List<Draw> draws:replay)for(Draw layer:draws){
+        for(List<Draw> draws:samples)for(Draw layer:draws){
             String source=lower(layer.part)+"|"+layer.hash;
-            if(ambiguous.contains(source)||unstableStreams.contains(layer.part))continue;
+            if(ambiguous.contains(source)||replay.unstableStreams.contains(layer.part))continue;
             Group owner=sources.get(source);
             if(owner==null&&layer.layerFields!=null){
                 Bones target=null;
@@ -1701,7 +1749,7 @@ public final class ModelConverter {
             Set<String> names=new LinkedHashSet<>(Arrays.asList(LOGIC_FIELDS));
             Set<String> material=new TreeSet<>(layer.layerFields!=null?layer.layerFields.keySet():
                 Json.obj(layout.fields.get(layer.part),"透明绘制字段").keySet());
-            material.removeAll(names);material.addAll(fields.get(layer.part));names.addAll(material);
+            material.removeAll(names);material.addAll(replay.fields.get(layer.part));names.addAll(material);
             StringBuilder why=new StringBuilder();
             String key=logicSignature(Collections.singletonList(layer),true,layout.byName,layout.table,layout.mainNs,names,why);
             if(key==null){if(diagnostics.size()<16)diagnostics.add(why.toString());continue;}
@@ -1750,7 +1798,7 @@ public final class ModelConverter {
                 }
                 owner.transparency=extra;extra.draws=packed;b.materials.putAll(materialRegistry.materials);rows+=packed.size();
                 for(Draw layer:item.getValue().values()){
-                    ini.transparencyMaterialFields.put(layer.part,fields.get(layer.part));
+                    ini.transparencyMaterialFields.put(layer.part,replay.fields.get(layer.part));
                     if(layer.layerFields!=null)ini.transparencyPasses.putIfAbsent(layer.part,layer);
                 }
             }catch(IllegalArgumentException|IOException ex){log.append("TexFx ").append(owner.bones.name).append(" 透明资源未打包：").append(ex.getMessage()).append('\n');}
@@ -1907,7 +1955,68 @@ public final class ModelConverter {
             String c=i<cond.size()?cond.get(i).trim():"",r=i<run.size()?run.get(i).trim():"";if(!c.isEmpty()||!r.isEmpty())special=true;
             out.add(Json.of("values",values,"special",special));}
         return out;}
-    private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log,Animation animation)throws Exception {
+    /** The same source slot identifies a game's draw even when one frame has no transparent layer for it. */
+    private static void animationSourceSlots(List<Object> frames,List<Object> firstParts){
+        for(int part=0;part<firstParts.size();part++){
+            Map<Map<String,Object>,Integer> slots=new LinkedHashMap<>();
+            List<Object> rules=new ArrayList<>();
+            for(Object raw:frames){
+                Map<String,Object> current=Json.obj(Json.arr(Json.obj(raw,"动画帧").get("parts"),"部件",1,64).get(part),"部件");
+                Object existing=current.get("sourceDraws");
+                Map<Integer,Integer> remap=new HashMap<>();
+                if(existing!=null)for(Object item:Json.arr(existing,"原始绘制",1,64)){
+                    Map<String,Object> rule=new LinkedHashMap<>(Json.obj(item,"原始绘制规则"));
+                    int previous=((Number)rule.remove("slot")).intValue();
+                    Integer slot=slots.get(rule);
+                    if(slot==null){
+                        slot=slots.size();
+                        check(slot<64,"动画合并后的原始绘制入口超过 64");
+                        slots.put(rule,slot);
+                        Map<String,Object> canonical=new LinkedHashMap<>(rule);
+                        canonical.put("slot",slot);rules.add(canonical);
+                    }
+                    remap.put(previous,slot);
+                }
+                current.put("sourceDraws",rules);
+                List<Object> draws=new ArrayList<>(Json.arr(current.get("draws"),"普通绘制",1,64));
+                if(current.containsKey("transparency")){
+                    draws.addAll(Json.arr(Json.obj(current.get("transparency"),"透明绘制").get("draws"),"透明绘制",0,1024));
+                }
+                for(Object item:draws){
+                    Map<String,Object> draw=Json.obj(item,"绘制范围");
+                    Object slot=draw.get("sourceSlot");
+                    if(slot!=null){
+                        Integer next=remap.get(((Number)slot).intValue());
+                        check(next!=null,"动画绘制找不到原始入口");
+                        draw.put("sourceSlot",next);
+                    }
+                }
+            }
+            boolean hasIndependent=rules.stream().anyMatch(raw->Boolean.TRUE.equals(Json.obj(raw,"原始绘制规则").get("texFxOnly")));
+            if(hasIndependent)for(Object raw:frames){
+                Map<String,Object> current=Json.obj(Json.arr(Json.obj(raw,"动画帧").get("parts"),"部件",1,64).get(part),"部件");
+                current.putIfAbsent("transparency",Json.of("draws",Collections.emptyList()));
+            }
+        }
+    }
+    private static final class IncompleteAnimationEffects extends IllegalArgumentException {
+        IncompleteAnimationEffects(String message){super(message);}
+    }
+    private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,
+                                         Options o,TextureDecoder decoder,StringBuilder log,Animation animation)throws Exception {
+        try{
+            return convertAnimation(ini,src,bones,mapping,dest,id,o,decoder,log,animation,o.indexedVulkan);
+        }catch(IncompleteAnimationEffects ex){
+            ini.transparencyMaterialFields.clear();
+            ini.transparencyPasses.clear();
+            ini.coreDraws=null;
+            animation.stableWeights=true;
+            log.append("TexFx 动画：").append(ex.getMessage()).append("，使用普通逐帧转换\n");
+            return convertAnimation(ini,src,bones,mapping,dest,id,o,decoder,log,animation,false);
+        }
+    }
+    private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,Options o,
+                                         TextureDecoder decoder,StringBuilder log,Animation animation,boolean tryEffects)throws Exception {
         if(o.animationBoneFallback){for(Bones bone:bones)check(!bone.synthetic,"动画骨骼兼容需要完整骨骼库或本 MOD 已保存的完整骨骼记录，不能用未知的索引上限判断哪些关联可忽略");
             for(Section section:ini.sections.values()){String n=lower(section.name);check(!n.startsWith("customshader")&&!n.startsWith("shaderoverride"),"动画骨骼兼容暂不支持自定义着色器；需要先实现其矩阵资源和蒙皮规则");
                 for(String line:section.lines){String[] a=kv(line);if(a!=null)check(!a[0].startsWith("vs-t")&&!a[0].startsWith("vs-cb")&&!a[0].startsWith("cs-t")&&!a[0].startsWith("cs-u"),"动画骨骼兼容暂不支持自定义矩阵资源绑定："+a[0]);}}}
@@ -1917,32 +2026,68 @@ public final class ModelConverter {
         else log.append("模型动画：").append(animation.values.size()).append(" 帧，由逻辑核心预演 Present 程序得出（不是固定的取余循环）；无按键时的顺序 ").append(animation.sequence.size()).append(" 步，从第 ").append(animation.loop).append(" 步起循环；").append(animation.rehearsal).append("\n");
         log.append("动画骨骼兼容：").append(o.animationBoneFallback?"开启（实验）：忽略库外关联，保留每个顶点自身的有效权重并重新归一化；可能改变运动，不保证与 PC 等价":"关闭：越界的有效权重仍会拒绝转换").append('\n');
         try{
-            if(o.core!=null){List<Map<String,Integer>> each=new ArrayList<>();for(int fi=0;fi<animation.values.size();fi++)each.add(animation.vars(ini,fi));coreDraws(ini,src,each,mapping,o.core,log);}
+            List<Map<String,Integer>> frameVars=new ArrayList<>();for(int fi=0;fi<animation.values.size();fi++)frameVars.add(animation.vars(ini,fi));
+            if(o.core!=null)coreDraws(ini,src,frameVars,mapping,o.core,log);
+            CoreDraws effectsCore=o.transparencyCore!=null?o.transparencyCore:o.core;
+            LayerReplay replay=tryEffects?replayTransparency(ini,src,frameVars,null,mapping,effectsCore,log):null;
+            if(replay!=null&&replay.layout.drawn.stream().flatMap(List::stream)
+                .anyMatch(draw->draw.bindings.containsKey("compat:texfx-component"))){
+                if(o.core==null)coreDraws(ini,src,frameVars,mapping,effectsCore,log);
+                if(ini.coreDraws==null)throw new IncompleteAnimationEffects("Component 的实际绘制无法重放");
+            }
+            boolean liveEffects=replay!=null;
             Build registry=new Build();Map<String,WeightOrder> weights=new HashMap<>();List<Object> frames=new ArrayList<>(),firstParts=null;String layout=null;
             try(BlobWriter blob=new BlobWriter(new File(tmp,"model.bin"))){
-                for(int fi=0;fi<animation.values.size();fi++){int frame=animation.values.get(fi);Map<String,Integer> vars=animation.vars(ini,fi);memoryBudget(ini,src,bones,mapping,Collections.singletonList(vars),o.fallback,log);
+                for(int fi=0;fi<animation.values.size();fi++){int frame=animation.values.get(fi);Map<String,Integer> vars=frameVars.get(fi);memoryBudget(ini,src,bones,mapping,Collections.singletonList(vars),o.fallback,log);
                     Build b=new Build();b.animationBoneFallback=o.animationBoneFallback;b.materials.putAll(registry.materials);
                     try{collect(ini,src,bones,mapping,vars,0,b,log,o.fallback);}
                     catch(IllegalArgumentException ex){if(o.animationBoneFallback||ex.getMessage()==null||!ex.getMessage().startsWith("骨骼索引越界"))throw ex;
                         throw new IllegalArgumentException(ex.getMessage()+"。手机上此角色的骨骼中没有这些编号；如果它们在 PC 上本就不起作用，可在设置中将日志级别设为“调试”，在此 MOD 详情的“动画转换实验”中打开“忽略越界骨骼关联”后重新转换（实验：去掉库外关联、其余权重重新归一化，不保证与 PC 等价）",ex);}
+                    if(liveEffects)packTransparency(ini,b,bones,mapping,o.fallback,replay,Collections.singletonList(replay.frames.get(fi)),resources(ini,src,vars),log);
                     check(!b.groups.isEmpty(),"动画帧没有有效模型绘制："+frame);
                     for(Group g:b.groups.values())if(g.extraBones.vertices>0)log.append("animation-bone-fallback 帧 ").append(frame).append("，部件 ").append(g.name).append("：").append(g.extraBones.summary()).append('\n');
-                    Variation one=new Variation(ini,new ArrayList<>(),new ArrayList<>());for(Group g:b.groups.values()){fixUnweighted(g);WeightOrder order=weights.get(g.name);if(order==null)weights.put(g.name,new WeightOrder(g.vertices));else if(!order.align(g))animation.stableWeights=false;g.draws=drawTable(g,one,new int[]{0},1,new HashSet<>());g.compact.clear();g.ranges.clear();}b.cache.clear();
+                    Variation one=new Variation(ini,new ArrayList<>(),new ArrayList<>());for(Group g:b.groups.values()){
+                        fixUnweighted(g);
+                        if(!g.vulkanOnly){
+                            WeightOrder order=weights.get(g.name);
+                            if(order==null)weights.put(g.name,new WeightOrder(g.vertices));
+                            else if(!order.align(g))animation.stableWeights=false;
+                            g.draws=drawTable(g,one,new int[]{0},1,new HashSet<>());
+                        }
+                        g.compact.clear();g.ranges.clear();
+                    }
+                    b.cache.clear();
                     List<Object> parts=emitParts(b,blob);StringBuilder key=new StringBuilder();for(Object raw:parts){Map<String,Object> p=Json.obj(raw,"part");key.append(p.get("name")).append('|').append(p.get("renderer")).append('|').append(p.get("vertices")).append('|').append(p.get("bones")).append(Json.obj(p.get("data"),"data").keySet());
                         for(Object dr:Json.arr(p.get("draws"),"draws",1,64)){Map<String,Object> d=Json.obj(dr,"draw");key.append('|').append(d.get("material")).append('#').append(d.get("slot"));}}
-                    if(layout==null){layout=key.toString();firstParts=parts;for(Group g:b.groups.values())log.append("动画骨骼要求：").append(g.name).append(" / ").append(g.bones.name).append(g.bones.synthetic?"，无骨骼名映射，按索引绑定至少 ":"，骨骼库 ").append(g.bones.synthetic?g.vertices.requiredBones:g.bones.count).append(" 根；转换成功不代表已通过游戏骨骼匹配\n");}else check(layout.equals(key.toString()),"动画各帧的顶点数、骨骼或材质槽布局不同；两个播放实验暂不支持此布局：帧 "+frame);
-                    registry.materials.putAll(b.materials);b.groups.clear();frames.add(Json.of("value",frame,"parts",parts));
+                    if(layout==null){layout=key.toString();firstParts=parts;for(Group g:b.groups.values())log.append("动画骨骼要求：").append(g.name).append(" / ").append(g.bones.name).append(g.bones.synthetic?"，无骨骼名映射，按索引绑定至少 ":"，骨骼库 ").append(g.bones.synthetic?g.vertices.requiredBones:g.bones.count).append(" 根；转换成功不代表已通过游戏骨骼匹配\n");}
+                    else if(!layout.equals(key.toString())){
+                        if(liveEffects)throw new IncompleteAnimationEffects("帧 "+frame+" 的部件布局无法统一");
+                        check(false,"动画各帧的顶点数、骨骼或材质槽布局不同；两个播放实验暂不支持此布局：帧 "+frame);
+                    }
+                    registry.materials.putAll(b.materials);b.groups.clear();
+                    Map<String,Object> frameData=Json.of("value",frame,"parts",parts);
+                    if(liveEffects){
+                        frameData.put("state",animation.frameState(fi));
+                        frameData.put("texFxTextures",new ArrayList<>(replay.textures.get(fi)));
+                    }
+                    frames.add(frameData);
                     check(blob.size<=256L*1024*1024,"动画几何数据超过 256 MiB 预算");log.append("动画帧 ").append(frame).append("：写出完成，累计几何 ").append(blob.size/1024/1024).append(" MiB\n");
                 }
+                if(liveEffects)animationSourceSlots(frames,firstParts);
                 log.append("动画权重固定排列：").append(animation.stableWeights?"所有帧一致；动态模式不改写权重":"存在实际权重变化；请使用缓存帧网格模式").append('\n');
-                List<Map<String,Integer>> frameVars=new ArrayList<>();for(int fi=0;fi<animation.values.size();fi++)frameVars.add(animation.vars(ini,fi));
                 Resource face=faceTexture(ini,src,frameVars,log);List<Object> swaps=face==null?null:faceSwap(face,registry);
-                weights.clear();List<Object> materials=emitMaterials(registry,decoder,blob);blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
+                weights.clear();
+                List<Object> materials=emitMaterials(registry,decoder,blob);
+                Map<String,Object> shaderTextures=liveEffects?emitShaderTextures(registry,shaderAssets(ini,src,log,true),decoder,blob,log):Collections.emptyMap();
+                blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
                 Map<String,Object> animationInfo=animation.json(frames);animationInfo.put("bonePolicy",o.animationBoneFallback?"retain-valid-experimental":"strict");
-                Map<String,Object> manifest=Json.of("format","gibox-model","version",4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
+                Map<String,Object> manifest=Json.of("format","gibox-model","version",liveEffects?6:4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
                 manifest.put("gpuTextureVersion",GpuTextures.MODEL_VERSION);
                 if(swaps!=null)manifest.put("textures",swaps);
-                Map<String,Object> logic=logic(ini,src,animation,mapping,tmp,log);if(logic!=null)manifest.put("logic",logic);
+                if(!shaderTextures.isEmpty())manifest.put("shaderTextures",shaderTextures);
+                Map<String,Object> logic=logic(ini,src,animation,mapping,tmp,log);
+                if(liveEffects&&logic==null)throw new IncompleteAnimationEffects("缺少实时 INI 绘制记录");
+                if(logic!=null)manifest.put("logic",logic);
                 if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
                 write(tmp,"conversion.log",text(log.toString()));write(tmp,"model.json",text(Json.write(manifest)));
             }

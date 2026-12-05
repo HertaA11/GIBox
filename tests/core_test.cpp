@@ -48,12 +48,21 @@ int main(int argc,char**argv){
     assert(!loadModelFile(p,false,false)->parts.at(&part-m->parts.data()).transparency);
    }
   }
-  if(m->animation.present())for(size_t i=0;i<m->animation.frames.size();i++){auto frame=loadModelFile(p,false,false,int(i),m->generation);assert(frame->parts.size()==m->parts.size());}
+  if(m->animation.present())for(size_t i=0;i<m->animation.frames.size();i++){
+   auto frame=loadModelFile(p,false,false,int(i),m->generation,false,m->animation.liveEffects);
+   assert(frame->parts.size()==m->parts.size());
+   if(m->animation.liveEffects){
+    assert(!m->animation.frames[i].state.empty());
+    for(const auto& name:m->animation.frames[i].texFxTextures){
+     assert(frame->shaderTextures.count(name)||frame->shaderTextures.count(name+":flip"));
+    }
+   }
+  }
   if(m->logic.present()&&!m->animation.present()){LogicDriver d(m->logic);
    for(size_t i=0;i<m->logic.assignments.size();i++){for(auto& kv:m->logic.assignments[i])assert(d.set(kv.first,kv.second));d.reselect();
     if(d.frame()<0||m->logic.choices[size_t(d.frame())]!=m->logic.choices[i]){std::cerr<<"logic outfit "<<i<<": driver picked "<<d.frame()<<"; "<<d.miss<<"\n";return 1;}}
    std::cout<<"Native logic: "<<d.summary()<<"; every outfit picked when its values are set\n";}
-  if(m->logic.present()&&m->animation.present()){LogicDriver d(m->logic);assert(d.frame()>=0);FrameLoop loop(m->animation);loop.tick(0);d.tick(0,0);
+  if(m->logic.present()&&m->animation.present()&&!m->animation.liveEffects){LogicDriver d(m->logic);assert(d.frame()>=0);FrameLoop loop(m->animation);loop.tick(0);d.tick(0,0);
    for(uint32_t t=1;t<=60;t++){loop.tick(t);d.tick(t,t/60.0);if(m->logic.choices[size_t(d.frame())]!=m->logic.choices[loop.current]){std::cerr<<"logic frame "<<d.frame()<<" vs FrameLoop "<<loop.current<<" at "<<t<<"\n";return 1;}}
    std::cout<<"Native logic: "<<d.summary()<<"; 60 frames as FrameLoop\n";}
   if(exists(p+"/learned.json"))learnedOf(JsonParser(text(p+"/learned.json")).parse());
@@ -85,7 +94,7 @@ int main(int argc,char**argv){
  // ---- the checks: every one names what is wrong
  auto bad=root+"/bad";
  refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"gibox-model","other-model");};},"不是 GIBox 模型");
- refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":6");};},"不支持的版本");
+ refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":7");};},"不支持的版本");
  refused(bad,[](Spec& s){s.character(9999);},"角色 ID 超出范围");
  refused(bad,[](Spec& s){s.character(0);},"须指定角色 ID 或角色名称");
  refused(bad,[](Spec& s){s.character(0,{"Citlali"});},"角色名称无效");

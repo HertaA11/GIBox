@@ -3499,9 +3499,45 @@ endif
  dev.skin.profiles[2].ready=true;
  selectSkinFrames(&dev,true);
  assert(tracker.skinFrame(1)==2);
+ // The selected GPU frame owns both the geometry decision and its effect working set.
+ dev.logic.clear();dev.animationClocks.clear();
+ spec->liveEffects=true;
+ spec->frames[0].state={{"$frame",0}};spec->frames[1].state={{"$frame",1}};
+ sharedSkins[1].frameState=spec->frames[0].state;
+ sharedSkins[2].frameState=spec->frames[1].state;
+ sharedSkins[2].frameEffectImages={1};
+ sharedSkins[2].logicPasses.resize(1);
+ sharedSkins[2].logicPasses[0].convertedLayers.emplace("layer",SharedSkinDraw{{0,3},{},{2,~0u,~0u}});
+ sharedImages.resize(3);dev.upload.images.resize(3);
+ auto& live=dev.logic.try_emplace(logic.get(),logic,"",nullptr,ms::LogicDriver::Source::VulkanModel).first->second.driver;
+ assert(liveLogic(sharedSkins[1])&&live.value("$frame")==0);
+ live.present(2.0);selectSkinFrames(&dev,true);
+ assert(live.value("$frame")==1&&tracker.skinFrame(1)==1);
+ const auto verifyFrame=[&](unsigned profile,uint32_t first){
+  migoto::DrawUndo undo;ms::LogicDriver::FrameScope pin;
+  assert(live.pinFrame(*sharedSkins[profile].frameState,undo,pin));
+  migoto::DrawInfo draw;draw.live=true;draw.bindings["ib"]=migoto::Ref::game(0x10);draw.checks={"ib"};
+  const auto selected=live.drawLive("Body",draw,&undo);
+  assert(selected.packed==1&&selected.signature.find("start="+std::to_string(first)+";")!=std::string::npos);
+  undo.commit();
+ };
+ verifyFrame(1,0);
+ assert(live.value("$frame")==1);
+ dev.upload.images[1].view=fake<VkImageView>(0x1092);
+ selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==1); // The matching mask alone does not make its layer material ready.
+ dev.upload.images[2].view=fake<VkImageView>(0x1093);
+ sharedSkins[2].frameEffectsMissing=true;
+ selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==1);
+ sharedSkins[2].frameEffectsMissing=false;
+ selectSkinFrames(&dev,true);
+ assert(tracker.skinFrame(1)==2);
+ verifyFrame(2,3);
+ assert(live.value("$frame")==1);
  skinAnimations.clear();selectSkinFrames(&dev);
  assert(tracker.skinFrame(2)==2&&dev.animationClocks.empty());
- std::cout<<"Vulkan animation: PASS (waits for cached frames, Present steps geometry profiles, stable republish)\n";
+ std::cout<<"Vulkan animation: PASS (Present frame selection, pinned draws, mask and layer readiness, stable republish)\n";
 }
 #endif
 int main(){

@@ -98,6 +98,18 @@ inline std::string drawsJson(const std::string& request){
      if(!layer.draw.shaderStack.empty())continue;
      out+=std::string(first?"":",")+encodeDraw(layer.draw);first=false;
     }
+    out+="],\"texFxTextures\":[";first=true;
+    std::set<std::string> textures;
+    const auto include=[&](const auto& effects){
+     for(unsigned slot=0;slot<effects.textures.size();++slot){
+      const auto& ref=effects.textures[slot];
+      if(ref.kind==migoto::Ref::Mod){textures.insert((slot==0?"69:":"70:")+ref.resource);}
+     }
+    };
+    if(!r.skip){include(r.shaderRegex);}
+    for(const auto& draw:r.draws){include(draw.shaderRegex);}
+    for(const auto& layer:r.texFxRequests){if(layer.draw.shaderStack.empty()){include(layer.draw.shaderRegex);}}
+    for(const auto& texture:textures){out+=std::string(first?"":",")+quote(texture);first=false;}
    }
    out+="]}";}
   out+="],\"notes\":[";size_t n=0;for(auto& d:e.diag.list){if(d.level==migoto::Diagnostic::Notice)continue;if(n>=24)break;out+=(n++?",":"")+quote(d.where+": "+d.message);}

@@ -725,6 +725,50 @@ public final class CompatibilityTest {
                "original INI execution can reach the additional pass with its exact match_index_count");
             ok(new ProcessBuilder(nativeChecker,model.getAbsolutePath()).inheritIO().start().waitFor()==0,"native standalone layer model");
         }
+        String present="[Present]\nif $counter % $speed == 0\nif $frame < $last\n$frame = $frame + 1\nelse\n$frame = $first\nendif\nendif\npost $counter = $counter + 1\n";
+        String animated=source.replace("global persist $layer = 0\n",
+                "global $speed = 0.5\nglobal $counter = 0\nglobal $frame = 0\nglobal $first = 0\nglobal $last = 2\n")
+            .replace("[KeyLayer]\nkey = 6\ntype = cycle\n$layer = 0,1\n","")
+            .replace("if $layer == 0","if $frame == 0")
+            .replace("ps-t0 = ResourceOtherDiffuse\n", "ps-t0 = ResourceOtherDiffuse\nps-t69 = ResourceAlternateOpacity\n")
+            +"\n[ResourceAlternateOpacity]\nfilename = AlternateOpacity.dds\n"+present;
+        GimiPatternsTest.put(src,"Citlali.ini",animated);
+        GimiPatternsTest.put(src,"AlternateOpacity.dds",new byte[]{127});
+        File loop=new File(base,"animated-texfx");
+        ModelConverter.convert(src,null,loop,10000107,options,DECODE,new StringBuilder());
+        Map<String,Object> animationModel=Fixtures.manifest(loop);
+        ok(ModelManifest.read(loop).version==6,"TexFx animations store explicit frame states");
+        List<Object> animationFrames=Json.arr(Json.obj(animationModel.get("animation"),"animation").get("frames"),"frames",3,3);
+        for(int fi=0;fi<animationFrames.size();fi++){
+            Map<String,Object> frame=Json.obj(animationFrames.get(fi),"frame");
+            ok(Fixtures.number(Json.obj(frame.get("state"),"frame state"),"$frame")==fi,"frame state comes from the converter");
+            String mask=(String)Json.arr(frame.get("texFxTextures"),"frame mask",1,1).get(0);
+            ok(mask.endsWith(fi==0?"\\opacity":"\\alternateopacity"),"effects were captured from the selected frame");
+            Map<String,Object> p=Json.obj(Json.arr(frame.get("parts"),"parts",1,1).get(0),"part");
+            Map<String,Object> t=Json.obj(p.get("transparency"),"frame layer");
+            Map<String,Object> layer=Json.obj(Json.arr(t.get("draws"),"layer draw",1,1).get(0),"layer draw");
+            String key=(String)layer.get("key");
+            ok(key.contains(fi==0?"count=3;start=3;base=-1;":"count=auto;start=0;base=0;")&&
+               Boolean.valueOf(fi==0).equals(layer.get("extra")),"the frame's layer range uses its own geometry");
+        }
+        ok(new ProcessBuilder(nativeChecker,loop.getAbsolutePath()).inheritIO().start().waitFor()==0,"native animated TexFx model");
+
+        String component=GimiPatternsTest.ini(
+            "global $speed = 0.5\nglobal $counter = 0\nglobal $frame = 0\nglobal $first = 0\nglobal $last = 2\n",
+            "","","").replace("drawindexed = auto\n","")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = 3,0,0\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\n"
+                +"if $frame == 1\nps-t69 = ResourceAlternateOpacity\nelse\nps-t69 = ResourceOpacity\nendif\n"
+                +"$\\TexFx\\_1 = 3\n$\\TexFx\\_2 = 0\n$\\TexFx\\_3 = 0\nrun = CommandList\\TexFx\\Component.1\n")
+            +"\n[ResourceOpacity]\nfilename = Opacity.dds\n[ResourceAlternateOpacity]\nfilename = AlternateOpacity.dds\n"+present;
+        GimiPatternsTest.put(src,"Citlali.ini",component);
+        File componentLoop=new File(base,"animated-component");
+        log.setLength(0);
+        ModelConverter.convert(src,null,componentLoop,10000107,options,DECODE,log);
+        Map<String,Object> result=Fixtures.manifest(componentLoop);
+        ok(ModelManifest.read(componentLoop).version==6&&result.containsKey("shaderTextures")&&result.containsKey("logic"),
+           "Component uses a real draw replay with the default converter: "+log);
+        ok(new ProcessBuilder(nativeChecker,componentLoop.getAbsolutePath()).inheritIO().start().waitFor()==0,"native animated Component model");
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();

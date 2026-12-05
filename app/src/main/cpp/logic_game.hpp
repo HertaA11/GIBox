@@ -391,6 +391,22 @@ public:
   auto* var=engine.global(migoto::lower(name),spec.mainNs);
   return var?std::optional<float>(var->value):std::nullopt;
  }
+ struct FrameScope {
+  std::map<migoto::Var*,float> previous;
+  ~FrameScope(){for(const auto& [var,value]:previous){var->value=value;}}
+ };
+ bool pinFrame(const Assignment& state,migoto::DrawUndo& undo,FrameScope& scope){
+  undo.begin(engine);
+  for(const auto& [name,value]:state){
+   auto* var=engine.global(migoto::lower(name),spec.mainNs);
+   if(!var)return false;
+   if(var->value==float(value))continue;
+   if(!scope.previous.try_emplace(var,var->value).second)return false;
+   undo.vars.try_emplace(var,var->value);
+   var->value=float(value);
+  }
+  return true;
+ }
  // Draws again now (after set), without a Present; true when the matched choice changed.
  bool reselect(bool describeMiss=true){int before=matched;draws(describeMiss);if(matched!=before)stats.changes++;return matched!=before;}
  // The finite-state analysis of the loaded logic (it sets variables while it runs and puts them back).

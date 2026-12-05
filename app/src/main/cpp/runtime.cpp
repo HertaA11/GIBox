@@ -2508,7 +2508,7 @@ struct Runtime::Impl {
  void requestAnimation(Set& s,size_t index){auto& a=s.animation;require(!a.loading&&index<a.cpu.size(),"动画读取请求状态不符");a.loading=true;
   auto path=s.path,generation=s.generation,file=s.fileGeneration;auto token=a.token;
   worker.post([this,path,generation,file,index,token]{AnimationResult result;result.path=path;result.generation=generation;result.index=index;result.token=token;auto started=std::chrono::steady_clock::now();
-   try{result.data=loadModelFile(path,false,false,int(index),file);}catch(const std::exception& ex){result.error=ex.what();}
+   try{result.data=loadModelFile(path,false,false,int(index),file,false,false,true);}catch(const std::exception& ex){result.error=ex.what();}
    result.us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());std::lock_guard<std::mutex> lock(sm);animationResults.push_back(std::move(result));});}
  void animationPrepare(uint64_t now){bool meshBudget=true;
   for(auto& ptr:sets){auto& s=*ptr;auto& a=s.animation;if(!s.built||!a.loop.spec.present()||a.ready||a.stopped||a.mode==2||!wantedSet(s))continue;
