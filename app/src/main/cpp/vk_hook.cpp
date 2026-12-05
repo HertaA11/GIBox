@@ -805,6 +805,7 @@ struct SkinLogicPass {
  std::optional<uint32_t> alias{};
  std::string gpu{};
  std::map<std::string,std::optional<size_t>,std::less<>> transparencyRows{};
+ std::map<std::string,SharedSkinDraw,std::less<>> convertedLayers{};
 };
 bool orderLogicRows(const std::string& signature,const std::vector<SharedSkinDraw>& draws,std::vector<size_t>& rows){
  if(rows.size()<2)return true;
@@ -9418,7 +9419,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     return shader;
    };
    const uint32_t callerCount=callerGeometry?callerGeometry->count:shared.count;
-   std::vector<std::optional<size_t>> layerRows;
+   std::vector<const SharedSkinDraw*> layerRows;
    bool packedLayers=false;
    if(live){
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
@@ -9432,8 +9433,12 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      for(size_t r=0;r<selection.texFxRequests.size();++r){
       const auto& request=selection.texFxRequests[r];
       if(request.packedSignature.empty()||!wantsTexFxLayers(request.issued.shaderRegex))continue;
-      const auto row=route.transparencyRows.find(request.packedSignature);
-      if(row!=route.transparencyRows.end()&&row->second){layerRows[r]=row->second;packedLayers=true;}
+      if(const auto row=route.convertedLayers.find(request.packedSignature);row!=route.convertedLayers.end()){
+       layerRows[r]=&row->second;
+      }else if(const auto legacy=route.transparencyRows.find(request.packedSignature);legacy!=route.transparencyRows.end()&&legacy->second){
+       layerRows[r]=&profile.iniDraws[shared.slot][*legacy->second];
+      }
+      packedLayers|=bool(layerRows[r]);
      }
     }
     if(!selection.texFxRequests.empty()&&(!plan.attachments.empty()||!selection.dispatches.empty())){
@@ -9509,6 +9514,9 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        for(unsigned role=0;role<bindings.size();role++){warm(role,current.images[role]);}
       }
      }else{warm(0,profile.images[shared.slot]);}
+     for(const auto* layer:layerRows)if(layer){
+      for(unsigned role=0;role<bindings.size();++role){warm(role,layer->images[role]);}
+     }
      if(usesTextures&&ready){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
     }
     miss(SkinMiss::Pose);return;
@@ -9560,7 +9568,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      for(size_t r=0;r<layerRows.size();++r){
       const auto& request=selection.texFxRequests[r];const auto& issued=request.issued;
       if(!wantsTexFxLayers(issued.shaderRegex))continue;
-      const auto* row=layerRows[r]?&rows[*layerRows[r]]:nullptr;
+      const auto* row=layerRows[r];
       std::optional<ms::vkcap::RenderDraw> call;
       if(row){call=packedTexFxRange(issued,row->range,caller);}
       else if(request.nativeGeometry){
@@ -10203,67 +10211,9 @@ std::shared_ptr<const std::vector<migoto::IniFile>> texFxEffects(const LibraryPa
  for(const auto& pack:libraries)for(const auto& file:pack.files){
   if(file.ns=="texfx"){ini.add(file.ini);}
  }
- const auto* diffuse=ini.find("ShaderRegex\\TexFx\\DiffuseTransparency");
- const auto* outline=ini.find("ShaderRegex\\TexFx\\OutlineTransparency");
- if(!diffuse||!outline)return {};
- std::string source="namespace = TexFx\n[Constants]\n";
- if(const auto* constants=ini.find("Constants")){
-  for(const auto& line:constants->lines){if(migoto::lower(line.ns)=="texfx"){source+=line.raw+'\n';}}
- }
- source+="global $gibox_transparency = 0\n";
- for(const auto* name:{"SetFlags","SetIV","SetInstanceValues","ClearIV","ClearInstanceValues",
-                      "FO.E","FO.Enable","ForceOutline.Enable","FO.D","FO.Disable","ForceOutline.Disable"}){
-  const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name);
-  if(!section)return {};
-  source+="[CommandList"+std::string(name)+"]\n";
-  for(const auto& line:section->lines){source+=line.raw+'\n';}
-  if(migoto::startsWith(name,"FO.")||migoto::startsWith(name,"ForceOutline.")){source+="pre run = CommandListSetFlags\n";}
- }
- for(const auto* name:{"BFT.E","BFT.Enable","BackFaceTransparency.Enable","BFT.D","BFT.Disable","BackFaceTransparency.Disable"}){
-  if(const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name)){
-   source+="[CommandList"+std::string(name)+"]\n";
-   for(const auto& line:section->lines){source+=line.raw+'\n';}
-  }
- }
- auto regexLists=[&](const char* name,const migoto::Section& shader){
-  source+="[CommandList"+std::string(name)+"]\n";
-  for(const auto& line:shader.lines){
-   const auto key=migoto::lower(line.key);
-   if(line.hasEquals&&key!="shader_model"&&key!="temps"){source+=line.raw+'\n';}
-  }
- };
- regexLists("GIBoxMaterialDraw",*diffuse);
- // The PC diffuse regex clears at the next matching draw. Also end its
- // instance here so the next Android draw can use a different shader family.
- source+="post run = CommandListClearInstanceValues\n";
- regexLists("GIBoxOutlineDraw",*outline);
- source+="[CommandListGIBoxEndDraw]\npost $gibox_transparency = 0\npost $back_render_supercide = 0\npost run = CommandListSetFlags\n";
- source+=R"ini([CommandListTransparecny_new]
-run = CommandListSetIV
-if (ps-t69 !== null || $alpha)
-    $gibox_transparency = 1
-    run = CommandListGIBoxCaptureTransparency
-    $gibox_transparency = 0
-    $alpha = 0
-    $back_render_supercide = 0
-    $outline_mode_supercide = 0
-endif
-)ini";
- const auto* layerDraw=ini.find("CommandList\\TexFx\\DrawIndexedAutoOrArgs");
- if(!layerDraw)return {};
- source+="[CommandListGIBoxCaptureTransparency]\n";
- for(const auto& line:layerDraw->lines){source+=line.raw+'\n';}
- for(const auto* name:{"T","Transparency","T.0","T.1","Transparency.0","Transparency.1",
-                      "TN","TN.0","TN.1","TNat","TNat.0","TNat.1",
-                      "TransparencyNatlan","TransparencyNatlan.0","TransparencyNatlan.1"}){
-  if(const auto* section=ini.find(std::string("CommandList\\TexFx\\")+name)){
-   source+="[CommandList"+std::string(name)+"]\n";
-   for(const auto& line:section->lines){source+=line.raw+'\n';}
-  }
- }
- source+=migoto::texFx::componentLists(true);
- return std::make_shared<const std::vector<migoto::IniFile>>(
-  std::vector<migoto::IniFile>{{"GIBox\\TexFxEffects.ini",std::move(source),true,true}});
+ auto projected=migoto::texFx::project(ini);
+ if(!projected)return {};
+ return std::make_shared<const std::vector<migoto::IniFile>>(std::initializer_list<migoto::IniFile>{std::move(*projected)});
 }
 bool publicAssetFile(const std::string& file,const migoto::ResourceDef& resource,bool inlined){
  if(inlined){
@@ -11294,7 +11244,20 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    if(entry.second){pendingImages.push_back({file,ref,linear});}
   }
  }
- size_t bytes=shaderBytes;
+ size_t bytes=shaderBytes,withLayers=shaderBytes;
+ const auto meshSize=[&](size_t part,const TransparencyFile* layers){
+  const auto& geo=model.parts[part].geo;
+  const size_t n=geo.n+(layers?layers->geo.n:0),ni=geo.ni+(layers?layers->geo.ni:0);
+  const auto& summaryPart=summary.parts[part];
+  const bool rigid=summaryPart.hasTarget&&!summaryPart.target.bones;
+  return n*(rigid?60:92)+ni*(n>65535?4:2);
+ };
+ if(effectLibraries){
+  for(size_t i=0;i<model.parts.size();++i){withLayers+=meshSize(i,model.parts[i].transparency.get());}
+  if(withLayers>budget&&std::any_of(model.parts.begin(),model.parts.end(),[](const auto& part){return bool(part.transparency);})){
+   catalog.notes.push_back("Vulkan "+name+" 独立 TexFx 透明几何超过预加载预算，使用已转换的普通绘制");
+  }
+ }
  for(size_t i=0;i<model.parts.size();i++){
   const auto& part=model.parts[i];const auto& explicitRules=summary.parts[i].sourceDraws;const auto& source=explicitRules.empty()?legacy:explicitRules;
   const auto profile=unsigned(catalog.skins.size()+skins.size());
@@ -11321,16 +11284,15 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    require(!model.logic.driven||(skin.logic&&std::all_of(source.begin(),source.end(),[&](const auto& rule){
     return skin.logicPasses[rule.slot].pass!=nullptr;
    })),"实时 INI 款式缺少完整的 Vulkan 绘制入口，请重新转换");
-  skin.iniDraws.resize(count);*skin.mesh=packVulkanSkin(part,{},count,{},true);
+  const auto* layers=skin.effectLibraries?part.transparency.get():nullptr;
+  const bool useLayerGeometry=layers&&layers->geo.n&&withLayers<=budget;
+  skin.iniDraws.resize(count);*skin.mesh=packVulkanSkin(part,{},count,{},true,useLayerGeometry);
   skin.rigid=summary.parts[i].hasTarget&&!summary.parts[i].target.bones;
   if(skin.rigid)skin.mesh->weights.clear();
   else{readSkinInputs(skin,summary.parts[i],model.logic,source);}
   bytes+=skin.mesh->rest.size()+skin.mesh->weights.size()+skin.mesh->attributes.size()+skin.mesh->indices.size();
-  for(const auto& draw:part.draws){
-   if(!draw.sub.count)continue;
-   const int slot=explicitRules.empty()?int(draw.row.slot):draw.sourceSlot;
-   require(slot>=0&&slots.count(unsigned(slot)),"存在无法匹配原版绘制的 MOD 绘制段，请重新转换或使用兼容路径");
-   const auto& material=model.materials.at(draw.row.name);
+  const auto packedDraw=[&](Submesh range,const std::string& name,const When& when){
+   const auto& material=model.materials.at(name);
    const TexRef refs[]{material.mainRef,material.lightRef,material.normalRef};
    SkinTextureSlots slotsForDraw{~0u,~0u,~0u};
    for(size_t role=0;role<std::size(refs);role++){
@@ -11340,7 +11302,19 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     slotsForDraw[role]=entry.first->second;if(!entry.second)continue;
     pendingImages.push_back({file,ref,isLinear});
    }
-   skin.iniDraws[size_t(slot)].push_back({draw.sub,draw.when,slotsForDraw,skin.rigid||material.mainRef.present()});
+   return SharedSkinDraw{range,when,slotsForDraw,skin.rigid||material.mainRef.present()};
+  };
+  for(const auto& draw:part.draws){
+   if(!draw.sub.count)continue;
+   const int slot=explicitRules.empty()?int(draw.row.slot):draw.sourceSlot;
+   require(slot>=0&&slots.count(unsigned(slot)),"存在无法匹配原版绘制的 MOD 绘制段，请重新转换或使用兼容路径");
+   skin.iniDraws[size_t(slot)].push_back(packedDraw(draw.sub,draw.row.name,draw.when));
+  }
+  if(layers)for(const auto& layer:layers->draws){
+   if(layer.extra&&!useLayerGeometry)continue;
+   require(slots.count(layer.sourceSlot),"独立 TexFx 透明绘制没有对应的原始 INI 入口");
+   auto& route=skin.logicPasses[layer.sourceSlot];
+   if(route.pass){route.convertedLayers.emplace(layer.key,packedDraw({(layer.extra?part.geo.ni:0)+layer.range.start,layer.range.count},layer.material,{}));}
   }
   if(skin.logic){
    for(size_t slot=0;slot<skin.logicPasses.size();slot++){
@@ -11558,7 +11532,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
   bool needsLive=false;
   if(std::find(compatibility.begin(),compatibility.end(),name)==compatibility.end())try{
    const auto summary=readSummary(dir);
-   auto m=loadModelFile(dir,false,true,-1,summary.generation,true);
+   auto m=loadModelFile(dir,false,true,-1,summary.generation,true,!summary.animated);
    needsLive=m->logic.driven;
    const auto persistFile=logicPersistFile(shared,name);
    auto restore=[&]{
@@ -11755,6 +11729,9 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
   for(auto& image:skin.effectImages){rebaseImage(image.second);}
   for(auto& image:skin.shaderImages){rebaseImage(image.second);}
   for(auto& draw:skin.iniDraws)for(auto& row:draw)for(auto& image:row.images){rebaseImage(image);}
+  for(auto& pass:skin.logicPasses)for(auto& [key,row]:pass.convertedLayers){
+   for(auto& image:row.images){rebaseImage(image);}
+  }
   dst.skins.push_back(std::move(skin));
  }
  for(auto texture:pkg.textures){

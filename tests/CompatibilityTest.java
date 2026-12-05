@@ -178,7 +178,12 @@ public final class CompatibilityTest {
         ok(Json.arr(Json.obj(Json.obj(Json.read(new File(out,"model.json"),4L<<20),"model").get("logic"),"logic").get("frames"),"logic frames",3,3).size()==3,"logic data for every rehearsed frame");
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native loader reads the sequence and the logic driver follows it");
         GimiPatternsTest.put(src,"Citlali.ini",text.replace(program,"[Present]\n$t = $t + 1\nif $t > 100\n$frame = 1\nendif\n").replace("global $dir = 1\n","global $dir = 1\nglobal $t = 0\n"));refused=false;
-        try{ModelConverter.convert(src,null,new File(base,"rehearsed-counter"),10000107,new ModelConverter.Options().variants(true).rehearsal(native_),DECODE,new StringBuilder());}catch(IllegalArgumentException e){refused=e.getMessage().contains("逻辑核心预演也无法确定")&&e.getMessage().contains("没有重复");}
+        ModelConverter.Rehearsal bounded=request->{
+            Map<String,Object> options=Json.obj(Json.parse(request),"rehearsal request");
+            options.put("limits",Json.of("presents",256,"ms",10000));
+            return native_.run(Json.write(options));
+        };
+        try{ModelConverter.convert(src,null,new File(base,"rehearsed-counter"),10000107,new ModelConverter.Options().variants(true).rehearsal(bounded),DECODE,new StringBuilder());}catch(IllegalArgumentException e){refused=e.getMessage().contains("逻辑核心预演也无法确定")&&e.getMessage().contains("256 次 Present 内没有重复");}
         ok(refused,"a counter that opens a branch later is refused, with the rehearsal's reason");
     }
     static String runNative(String flag,String request,File base)throws Exception{File req=File.createTempFile("native-",".json",base);Files.write(req.toPath(),request.getBytes("UTF-8"));
@@ -643,9 +648,56 @@ public final class CompatibilityTest {
             ok(logic.contains("count=3;start=0;base=3;")&&logic.contains("count=3;start=0;base=-3;"),"packed draw signatures include the index base");
         }
     }
+    private static void independentTransparency(File base)throws Exception{
+        if(nativeChecker==null)return;
+        File shared=new File(base,"transparent-shared"),library=new File(shared,BundledLibraries.DIR);
+        ok(library.mkdirs(),"create bundled TexFx fixture");
+        String projection="namespace = TexFx\n[Constants]\nglobal $alpha\nglobal $_1\nglobal $_2\nglobal $_3\nglobal $back_render\n"
+            +"global $back_render_supercide\nglobal $outline_mode_supercide\n[CommandListSetIV]\nw69 = $alpha\n"
+            +"[CommandListSetFlags]\n[CommandListSetInstanceValues]\n[CommandListClearIV]\n[CommandListClearInstanceValues]\n"
+            +"[CommandListFO.E]\n[CommandListFO.Enable]\n[CommandListForceOutline.Enable]\n[CommandListFO.D]\n[CommandListFO.Disable]\n"
+            +"[CommandListForceOutline.Disable]\n[ShaderRegexDiffuseTransparency]\n[ShaderRegexOutlineTransparency]\n"
+            +"[CommandListT.1]\nrun = CommandListTransparecny_new\n[CommandListDrawIndexedAutoOrArgs]\nif $_1\n"
+            +"drawindexedinstanced = $_1, INSTANCE_COUNT, $_2, $_3, FIRST_INSTANCE\nelse\ndrawindexedinstanced = auto\nendif\n";
+        GimiPatternsTest.put(library,"source-0.ini",projection);
+        GimiPatternsTest.put(library,TextureMod.FILE,Json.write(Json.of("gpuIncludes",Collections.singletonList(
+            Json.of("file","source-0.ini","path","Libraries\\TexFx\\Fixture.ini")))));
+        String source=GimiPatternsTest.ini("global persist $layer = 0\n","","drawindexed = 3,0,0\n","")
+            .replace("drawindexed = auto\n","")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ib = ResourceExtraIB\nps-t69 = ResourceOpacity\nif $layer == 0\n"
+                +"ps-t0 = ResourceLayerDiffuse\n$\\TexFx\\_1 = 3\n$\\TexFx\\_2 = 3\n$\\TexFx\\_3 = -1\nelse\n"
+                +"ps-t0 = ResourceOtherDiffuse\nib = ResourceCitlaliBodyIB\n$\\TexFx\\_1 = 0\nendif\nrun = CommandList\\TexFx\\T.1\n"
+                +"ib = ResourceCitlaliBodyIB\nps-t0 = ResourceCitlaliBodyDiffuse\nps-t69 = null\n")
+            +"\n[KeyLayer]\nkey = 6\ntype = cycle\n$layer = 0,1\n[ResourceExtraIB]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = Extra.ib\n"
+            +"[ResourceOpacity]\nfilename = Opacity.dds\n[ResourceLayerDiffuse]\nfilename = LayerDiffuse.dds\n"
+            +"[ResourceOtherDiffuse]\nfilename = OtherDiffuse.dds\n";
+        File src=GimiPatternsTest.mod(base,"transparent-mod",source),out=new File(base,"transparent-model");
+        ByteBuffer indices=ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+        for(int index:new int[]{0,2,4,5,3,1})indices.putShort((short)index);
+        GimiPatternsTest.put(src,"Extra.ib",indices.array());
+        GimiPatternsTest.put(src,"Opacity.dds",new byte[]{63});
+        GimiPatternsTest.put(src,"LayerDiffuse.dds",new byte[]{11});
+        GimiPatternsTest.put(src,"OtherDiffuse.dds",new byte[]{22});
+        ModelConverter.Options options=new ModelConverter.Options().mapping("CitlaliHead=Body;CitlaliBody=Body").variants(true);
+        options.indexedVulkan=true;options.shaderLibraryRoot=shared;options.transparencyCore=r->runNative("--draws",r,base);
+        StringBuilder log=new StringBuilder();ModelConverter.convert(src,null,out,10000107,options,DECODE,log);
+        Map<String,Object> part=Fixtures.part(out,0),layers=Json.obj(part.get("transparency"),log.toString());
+        ok(Fixtures.number(part,"indices")==6&&Fixtures.draws(out,0,Fixtures.set("$layer",1)).size()==2,"base model should contain only regular draws");
+        List<Object> rows=Json.arr(layers.get("draws"),"transparent draws",2,2);
+        Map<String,Object> explicit=Json.obj(rows.get(0),"explicit"),automatic=Json.obj(rows.get(1),"auto");
+        ok(((String)explicit.get("key")).contains("count=3;start=3;base=-1;")&&((String)automatic.get("key")).contains("count=auto;start=0;base=0;"),"layer arguments must come from public INI execution");
+        ok(Boolean.TRUE.equals(explicit.get("extra"))&&Boolean.FALSE.equals(automatic.get("extra"))&&Fixtures.number(layers,"indices")==3,
+           "reuse the regular index range when only the material differs");
+        ok(pixel(out,Fixtures.material(out,(String)explicit.get("material")),"main")==11&&
+           pixel(out,Fixtures.material(out,(String)automatic.get("material")),"main")==22,"texture changed before T, then restored");
+        Map<String,Object> extra=Json.obj(layers.get("data"),"geometry");
+        ByteBuffer packedIndices=Fixtures.view(out,extra.get("indices")),positions=Fixtures.view(out,extra.get("positions"));
+        for(int i=0;i<3;i++)ok(positions.getFloat(packedIndices.getInt(i*4)*12)==4-i*2,"signed base and layer index buffer "+i);
+        ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native loader rebases layer geometry after the regular streams");
+    }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);materialSnapshots(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges, ambiguity, INI schemes, avatar color space)");}
+        try{logicKeys();legacy(base);materialSnapshots(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space)");}
         finally{ModelConverter.remove(base);}
     }
 }

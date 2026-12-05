@@ -201,11 +201,12 @@ public final class Importer {
         ModelConverter.Options opt = new ModelConverter.Options().mapping(o.containsKey("map") ? o.get("map") : "").variants(true).replace(true).fallback("Body").ini(ini);
         opt.indexedVulkan=true;
         opt.shaderLibraryRoot=sharedDir;
+        opt.transparencyCore=request -> {try{return NativeBridge.draws(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException("3dm 后端不可用："+e.getMessage());}};
         opt.deviceRenderers(DeviceHashes.load(boneRoot.getAbsoluteFile().getParentFile()).renderers(id, outfit != null ? outfit.prefab : null));
         opt.pcTextures(DeviceHashes.pcTextures(boneRoot.getAbsoluteFile().getParentFile()));
         opt.animationBoneFallback(animationBoneFallback(mod)).textureDiag(textureDiagDir(modelsRoot)).textureMods(true);
         if (use3dm) {
-            opt.core(request -> { try { return NativeBridge.draws(request); } catch (UnsatisfiedLinkError e) { throw new IllegalStateException("3dm 后端不可用：" + e.getMessage()); } });
+            opt.core(opt.transparencyCore);
             opt.rehearsal(request -> { try { return NativeBridge.rehearse(request); } catch (UnsatisfiedLinkError e) { throw new IllegalStateException("逻辑核心预演不可用：" + e.getMessage()); } });
         }
         if (o.containsKey("ini")) log.append("INI 方案：").append(o.get("ini")).append('\n');

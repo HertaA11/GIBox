@@ -54,13 +54,30 @@ inline std::string drawsJson(const std::string& request){
   std::vector<migoto::IniFile> files;const auto& list=j.at("files");require(list.type==Json::Array&&!list.array.empty()&&list.array.size()<=64,"绘制请求：files 无效");size_t total=0;
   for(auto& f:list.array){require(f.type==Json::Object&&f.at("namespace").type==Json::String&&f.at("text").type==Json::String,"绘制请求：file 无效");total+=f.at("text").string.size();require(total<=8u*1024*1024,"INI files over 8 MiB");files.push_back({f.at("namespace").string,f.at("text").string});}
   const auto& passes=j.at("passes");require(passes.type==Json::Array&&!passes.array.empty()&&passes.array.size()<=256,"绘制请求：passes 无效");
+  const bool captureTexFx=j.at("texFx").type!=Json::Null;
+  if(captureTexFx){
+   migoto::IniSet library;size_t bytes=0;
+   for(const auto& item:jarr(j,"texFx",1,32)){
+    const auto path=jstr(item,"path",512),source=jstr(item,"text",2u<<20);
+    bytes+=source.size();require(bytes<=2u<<20,"TexFx INI 超出大小上限");
+    library.add({path,source,true});
+   }
+   auto projected=migoto::texFx::project(library,true);
+   require(bool(projected),"内置 TexFx 缺少透明绘制入口");
+   files.push_back(std::move(*projected));
+  }else{migoto::texFx::addComponentGeometry(files);}
   // One assignment ("vars") or many ("assignments", 0.7.107: Varka's 4096 outfits were 4096 calls, each sending and
   // parsing the whole INI again).
   // The INIs are loaded once; before each assignment the engine is put back to what start() left: every global and
   // ini param, the slots set outside a draw, and nothing pending (transitions, saves, post lists, notes).
-  migoto::texFx::addComponentGeometry(files);
   migoto::Engine e;e.materialCalls=materialCallsOf(j.at("materialCalls"));e.load(files,migoto::Engine::LoadMode::ModelGeometry);e.start();
   const auto globals0=e.globals;const auto params0=e.params;const auto context0=e.contextBindings;const auto custom0=e.customResources;const auto notes0=e.diag.list;
+  const auto encodeDraw=[&](const migoto::IssuedDraw& x){
+   std::string out="{\"kind\":"+quote(x.kind)+",\"auto\":"+(x.automatic?"true":"false")+(x.fromCaller?",\"fromCaller\":true":"")+
+    (x.scopedNonIndexed()?",\"scopedNonIndexed\":true":"")+",\"args\":[";
+   for(size_t a=0;a<x.args.size();a++){char n[32];std::snprintf(n,sizeof n,"%.9g",double(x.args[a]));out+=std::string(a?",":"")+n;}
+   return out+"],\"bindings\":"+slots(x.bindings)+"}";
+  };
   auto one=[&](const Json& vars){
    for(auto& kv:e.globals){auto it=globals0.find(kv.first);if(it!=globals0.end())kv.second=it->second;}
    e.params=params0;e.contextBindings=context0;e.customResources=custom0;e.varTransitions.clear();e.paramTransitions.clear();
@@ -69,13 +86,19 @@ inline std::string drawsJson(const std::string& request){
     if(migoto::Var* v=e.global(migoto::lower(kv.first),main.string))v->value=float(kv.second.number);}
    std::string out="{\"passes\":[";
   for(size_t i=0;i<passes.array.size();i++){const auto& p=passes.array[i];require(p.type==Json::Object&&p.at("name").type==Json::String,"绘制请求：pass 无效");migoto::DrawInfo d;
+   d.shaderRegex=captureTexFx;
    const auto& b=p.at("bindings");if(b.type==Json::Object)for(auto& kv:b.object){require(kv.second.type==Json::String,"绘制请求：binding 无效");d.bindings[kv.first]=migoto::Ref::game(uint32_t(std::stoul(kv.second.string,nullptr,16)));}
    const auto& c=p.at("checks");if(c.type==Json::Array)for(auto& x:c.array){require(x.type==Json::String,"绘制请求：check 无效");d.checks.push_back(x.string);}
    const auto& call=p.at("call");if(call.type==Json::Object)for(auto& kv:call.object){require(kv.second.type==Json::Number,"绘制请求：call 无效");d.call[kv.first]=float(kv.second.number);}
    auto r=e.draw(d);out+=std::string(i?",":"")+"{\"name\":"+quote(p.at("name").string)+",\"skip\":"+(r.skip?"true":"false")+",\"bindings\":"+slots(r.bindings)+",\"draws\":[";
-   for(size_t k=0;k<r.draws.size();k++){auto& x=r.draws[k];out+=std::string(k?",":"")+"{\"kind\":"+quote(x.kind)+",\"auto\":"+(x.automatic?"true":"false")+(x.fromCaller?",\"fromCaller\":true":"")+
-    (x.scopedNonIndexed()?",\"scopedNonIndexed\":true":"")+",\"args\":[";
-    for(size_t a=0;a<x.args.size();a++){char n[32];std::snprintf(n,sizeof n,"%.9g",double(x.args[a]));out+=std::string(a?",":"")+n;}out+="],\"bindings\":"+slots(x.bindings)+"}";}
+   for(size_t k=0;k<r.draws.size();k++){out+=std::string(k?",":"")+encodeDraw(r.draws[k]);}
+   if(captureTexFx){
+    out+="],\"transparency\":[";bool first=true;
+    for(const auto& layer:r.texFxRequests){
+     if(!layer.draw.shaderStack.empty())continue;
+     out+=std::string(first?"":",")+encodeDraw(layer.draw);first=false;
+    }
+   }
    out+="]}";}
   out+="],\"notes\":[";size_t n=0;for(auto& d:e.diag.list){if(d.level==migoto::Diagnostic::Notice)continue;if(n>=24)break;out+=(n++?",":"")+quote(d.where+": "+d.message);}
   return out+"]}";};

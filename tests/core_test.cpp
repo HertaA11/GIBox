@@ -28,8 +28,20 @@ int main(int argc,char**argv){
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
- if(argc==2){std::string p=argv[1];auto m=loadModelFile(p);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
-  for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());}
+ if(argc==2){std::string p=argv[1];auto m=loadModelFile(p,true,true,-1,{},false,true);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
+  for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());
+   if(part.transparency){
+    const auto& extra=*part.transparency;
+    const auto mesh=packVulkanSkin(part,{},1,{},true,true);
+    assert(mesh.vertices==part.geo.n+extra.geo.n);
+    assert(mesh.indices.size()==uint64_t(part.geo.ni+extra.geo.ni)*mesh.indexBytes);
+    assert(mesh.weights.size()==32u*mesh.vertices&&mesh.rest.size()==40u*mesh.vertices);
+    const auto indexAt=[&](size_t index){const auto* at=mesh.indices.data()+index*mesh.indexBytes;return mesh.indexBytes==2?unsigned(at[0])+256u*at[1]:u32(at);};
+    for(size_t i=0;i<part.geo.ni;++i){assert(indexAt(i)==u32(part.geo.idx()+4*i));}
+    for(size_t i=0;i<extra.geo.ni;++i){assert(indexAt(part.geo.ni+i)==part.geo.n+u32(extra.geo.idx()+4*i));}
+    assert(!loadModelFile(p,false,false)->parts.at(&part-m->parts.data()).transparency);
+   }
+  }
   if(m->animation.present())for(size_t i=0;i<m->animation.frames.size();i++){auto frame=loadModelFile(p,false,false,int(i),m->generation);assert(frame->parts.size()==m->parts.size());}
   if(m->logic.present()&&!m->animation.present()){LogicDriver d(m->logic);
    for(size_t i=0;i<m->logic.assignments.size();i++){for(auto& kv:m->logic.assignments[i])assert(d.set(kv.first,kv.second));d.reselect();

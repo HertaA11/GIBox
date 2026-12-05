@@ -213,7 +213,13 @@ inline std::vector<std::string> readLegacyBoneNames(const std::string& file,unsi
   require(decimal(fields[1])==index&&!trim(fields[3]).empty()&&fields[3].size()<=256&&fields[3].find('\0')==row.npos,"旧版骨骼映射表：目标无效");names[index]=fields[3];
  }
  require(count==palette,"旧版骨骼映射表：调色板不完整");return names;}
-struct PartFile {Part spec;Geometry geo;Bytes weights;std::set<unsigned> used;std::vector<DrawSpec> draws;std::vector<std::pair<std::string,Bytes>> channels;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
+struct PartGeometry {Geometry geo;Bytes weights;std::set<unsigned> used;std::vector<std::pair<std::string,Bytes>> channels;};
+struct TransparencyFile : PartGeometry {
+ struct Draw {std::string key;Submesh range;std::string material;unsigned sourceSlot;bool extra;};
+ std::vector<Draw> draws;
+};
+struct PartFile : PartGeometry {Part spec;std::vector<DrawSpec> draws;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
+ std::shared_ptr<const TransparencyFile> transparency{};
  std::vector<std::string> legacyBoneNames;std::string legacyBoneError;};
 // Where a texture sits in model.bin (checked against the file when the manifest is read); its pixels are read only for
 // the materials an assignment draws (readTextures), so a model with many variants does not hold every texture at once.
@@ -354,12 +360,36 @@ inline TexRef textureRef(const Json& t,uint64_t size,const std::string& what){
 inline std::shared_ptr<Texture> texture(const Json& t,Blob& blob,const std::string& what){
  const auto ref=textureRef(t,blob.size(),what);
  return std::make_shared<Texture>(ref.decoded(blob.read(ref.off,ref.len)));}
+inline void readGeometry(PartGeometry& f,const Json& p,Blob& blob,unsigned bones,const std::string& name){
+ unsigned n=unsigned(juint(p,"vertices",1,model::maxVertices)),ni=unsigned(juint(p,"indices",3,model::maxIndices));require(ni%3==0,name+"：索引数不是 3 的倍数");
+ f.geo.n=n;f.geo.ni=ni;const auto& d=jfield(p,"data");auto at=[&](const char* k,uint64_t len){return detail::view(jfield(d,k),blob,len,name+"."+k);};
+ f.geo.positions=at("positions",12ull*n);f.geo.normals=at("normals",12ull*n);f.geo.uvs=at("uv",8ull*n);f.geo.indices=at("indices",4ull*ni);f.weights=at("weights",32ull*n);
+ detail::finite(f.geo.positions,name+".positions");detail::finite(f.geo.normals,name+".normals");detail::finite(f.geo.uvs,name+".uv");
+ for(unsigned i=0;i<ni;i++)
+  if(u32(f.geo.idx()+4ull*i)>=n)throw std::runtime_error(name+".indices：顶点编号超出范围");
+ // Skin: four weights (finite, non-negative, sum 1) then four bone indices (inside the part's skeleton) per vertex.
+ std::array<bool,model::maxBones> usedBones{};
+ for(unsigned i=0;i<n;i++){const uint8_t* w=f.weights.data()+32ull*i;float sum=0;
+  for(unsigned j=0;j<4;j++){
+   float weight=f32(w+4*j);
+   unsigned bone=u32(w+16+4*j);
+   if(!std::isfinite(weight)||weight<0)throw std::runtime_error(name+".weights：权重无效");
+   if(bone>=bones)throw std::runtime_error(name+".weights：骨骼编号超出范围");
+   sum+=weight;
+   if(weight>0)usedBones[bone]=true;
+  }
+  if(sum<.999f||sum>1.001f)throw std::runtime_error(name+".weights：权重之和不为 1");
+ }
+ for(unsigned bone=0;bone<bones;bone++)if(usedBones[bone])f.used.insert(f.used.end(),bone);
+ for(auto ch:{std::pair<const char*,unsigned>{"uv2",8},{"uv3",8},{"uv4",8},{"colors",4},{"tangents",16}}){
+  if(d.at(ch.first).type==Json::Null){continue;}auto b=at(ch.first,uint64_t(ch.second)*n);if(ch.second!=4){detail::finite(b,name+"."+ch.first);}f.channels.push_back({std::string(".")+ch.first,std::move(b)});}
+}
 }
 
 /** Reads and checks a model folder. Nothing partially valid is returned: any problem throws with what and where. */
 // allTextures=false: geometry and texture positions only; readTextures() fetches the pixels that are needed.
 inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allTextures=true,bool verify=true,int animationFrame=-1,
-                                                const std::string& expectedGeneration="",bool allowIncompleteLogic=false){
+                                                const std::string& expectedGeneration="",bool allowIncompleteLogic=false,bool readTransparency=false){
  auto m=JsonParser(manifestText(dir)).parse();checkFormat(m);
  if(!expectedGeneration.empty())require(jstr(m,"generation",64)==expectedGeneration,"动画转换结果在加载期间发生变化");
  auto animation=animationOf(m);if(animationFrame>=0){require(size_t(animationFrame)<animation.frames.size(),"动画帧编号无效");m.object["parts"]=animation.frames[size_t(animationFrame)].parts;}
@@ -409,28 +439,31 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
  }
  const auto& parts=jarr(m,"parts",1,model::maxParts);
  for(size_t pi=0;pi<parts.size();pi++){const auto& p=parts[pi];const auto& ps=summary.parts[pi];PartFile f;
-  unsigned n=unsigned(juint(p,"vertices",1,model::maxVertices)),ni=unsigned(juint(p,"indices",3,model::maxIndices));require(ni%3==0,ps.name+"：索引数不是 3 的倍数");
-  f.spec={ps.name,ps.renderer,0,ps.bones};f.geo.n=n;f.geo.ni=ni;const auto& d=jfield(p,"data");auto at=[&](const char* k,uint64_t len){return detail::view(jfield(d,k),blob,len,ps.name+"."+k);};
-  f.geo.positions=at("positions",12ull*n);f.geo.normals=at("normals",12ull*n);f.geo.uvs=at("uv",8ull*n);f.geo.indices=at("indices",4ull*ni);f.weights=at("weights",32ull*n);
-  detail::finite(f.geo.positions,ps.name+".positions");detail::finite(f.geo.normals,ps.name+".normals");detail::finite(f.geo.uvs,ps.name+".uv");
-  for(unsigned i=0;i<ni;i++)
-   if(u32(f.geo.idx()+4ull*i)>=n)throw std::runtime_error(ps.name+".indices：顶点编号超出范围");
-  // Skin: four weights (finite, non-negative, sum 1) then four bone indices (inside the part's skeleton) per vertex.
-  std::array<bool,model::maxBones> usedBones{};
-  for(unsigned i=0;i<n;i++){const uint8_t* w=f.weights.data()+32ull*i;float sum=0;
-   for(unsigned j=0;j<4;j++){
-    float weight=f32(w+4*j);
-    unsigned bone=u32(w+16+4*j);
-    if(!std::isfinite(weight)||weight<0)throw std::runtime_error(ps.name+".weights：权重无效");
-    if(bone>=ps.bones)throw std::runtime_error(ps.name+".weights：骨骼编号超出范围");
-    sum+=weight;
-    if(weight>0)usedBones[bone]=true;
+  f.spec={ps.name,ps.renderer,0,ps.bones};
+  detail::readGeometry(f,p,blob,ps.bones,ps.name);
+  const auto ni=f.geo.ni;
+  const auto& layers=p.at("transparency");
+  if(readTransparency&&layers.type!=Json::Null){
+   require(version>=2&&!summary.animated,"透明绘制缺少实时模型入口");
+   auto extra=std::make_shared<TransparencyFile>();
+   if(layers.at("data").type!=Json::Null){
+    const auto bones=unsigned(juint(layers,"bones",1,model::maxBones));
+    detail::readGeometry(*extra,layers,blob,bones,ps.name+".transparency");
+    require(uint64_t(f.geo.n)+extra->geo.n<=model::maxVertices&&uint64_t(ni)+extra->geo.ni<=model::maxIndices,"透明绘制超出模型几何预算");
    }
-   if(sum<.999f||sum>1.001f)throw std::runtime_error(ps.name+".weights：权重之和不为 1");
+   std::set<std::pair<unsigned,std::string>> keys;
+   for(const auto& row:jarr(layers,"draws",1,model::maxPartDraws)){
+    auto key=jstr(row,"key",65536),material=jstr(row,"material",64);
+    const auto slot=unsigned(juint(row,"sourceSlot",0,model::maxSlot-1));
+    const bool own=jbool(row,"extra",false);
+    const auto limit=own?extra->geo.ni:ni;
+    const auto start=unsigned(juint(row,"start",0,limit)),count=unsigned(juint(row,"count",3,limit));
+    require(out->materials.count(material)&&start%3==0&&count%3==0&&count<=limit-start&&keys.emplace(slot,key).second,
+            "透明绘制范围、材质或资源签名无效");
+    extra->draws.push_back({std::move(key),{start,count},std::move(material),slot,own});
+   }
+   f.transparency=std::move(extra);
   }
-  for(unsigned bone=0;bone<ps.bones;bone++)if(usedBones[bone])f.used.insert(f.used.end(),bone);
-  for(auto ch:{std::pair<const char*,unsigned>{"uv2",8},{"uv3",8},{"uv4",8},{"colors",4},{"tangents",16}}){
-   if(d.at(ch.first).type==Json::Null){continue;}auto b=at(ch.first,uint64_t(ch.second)*n);if(ch.second!=4){detail::finite(b,ps.name+"."+ch.first);}f.channels.push_back({std::string(".")+ch.first,std::move(b)});}
   const auto& sk=p.at("skeleton");
   if(sk.type!=Json::Null){for(auto& b:jarr(sk,"bones",ps.bones,ps.bones)){require(b.type==Json::String&&!b.string.empty()&&b.string.size()<=256&&b.string.find_first_of("\t\r\n")==b.string.npos,ps.name+"：骨骼名称无效");f.sourceBones.push_back(b.string);}
    f.sourceBinds=detail::view(jfield(sk,"bindposes"),blob,64ull*ps.bones,ps.name+".bindposes");detail::finite(f.sourceBinds,ps.name+".bindposes");
@@ -475,37 +508,55 @@ inline std::set<std::string> materialsNeeded(const ModelFile& m,const Assignment
 struct VulkanSkinPayload {
  uint32_t vertices=0,indexBytes=2,requiredBones=0;Bytes rest,weights,attributes,indices;std::vector<Submesh> slots{Submesh{},Submesh{}};
 };
-inline VulkanSkinPayload packVulkanSkin(const PartFile& part,const Assignment& defaults,unsigned slots,const std::vector<int>& mapping={},bool keepDrawRanges=false){
+inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
  const auto& g=part.geo;const auto n=g.n;
- require(n&&n<=model::maxVertices&&slots&&slots<=model::maxSlot,"Vulkan：网格或槽位数超限");
  const Bytes *color=nullptr,*tangent=nullptr,*uv2=nullptr;
  for(const auto& c:part.channels){if(c.first==".colors")color=&c.second;if(c.first==".tangents")tangent=&c.second;if(c.first==".uv2")uv2=&c.second;}
  require(color&&tangent&&color->size()==size_t(n)*4&&tangent->size()==size_t(n)*16&&(!uv2||uv2->size()==size_t(n)*8)&&
   g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&g.uvs.size()==size_t(n)*8&&part.weights.size()==size_t(n)*32,
   "Vulkan：缺少原着色器需要的顶点通道");
- VulkanSkinPayload out;out.vertices=n;out.slots.resize(slots);out.indexBytes=n>65535?4:2;out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*20);
- if(mapping.empty())out.weights=part.weights;else{Skin skin{part.weights,part.used};remap(skin,mapping);out.weights=std::move(skin.data);}
+
+ if(mapping.empty()){out.weights.insert(out.weights.end(),part.weights.begin(),part.weights.end());}
+ else{Skin skin{part.weights,part.used};remap(skin,mapping);out.weights=std::move(skin.data);}
  for(size_t i=0;i<n;i++){
-  auto* p=out.rest.data()+40*i;std::memcpy(p,g.pos()+12*i,12);std::memcpy(p+12,g.norm()+12*i,12);std::memcpy(p+24,tangent->data()+16*i,16);
-  auto* a=out.attributes.data()+20*i;std::memcpy(a,color->data()+4*i,4);std::memcpy(a+4,g.uv()+8*i,8);if(uv2)std::memcpy(a+12,uv2->data()+8*i,8);
-  auto* w=out.weights.data()+32*i;
+  auto* p=out.rest.data()+40*(offset+i);std::memcpy(p,g.pos()+12*i,12);std::memcpy(p+12,g.norm()+12*i,12);std::memcpy(p+24,tangent->data()+16*i,16);
+  auto* a=out.attributes.data()+20*(offset+i);std::memcpy(a,color->data()+4*i,4);std::memcpy(a+4,g.uv()+8*i,8);if(uv2)std::memcpy(a+12,uv2->data()+8*i,8);
+  auto* w=out.weights.data()+32*(offset+i);
   for(size_t k=0;k<4;k++){
    if(f32(w+4*k)>0)out.requiredBones=std::max(out.requiredBones,u32(w+16+4*k)+1);
    else std::memset(w+16+4*k,0,4);
   }
  }
- auto copyIndices=[&](uint32_t start,uint32_t count){
-  require(start<=g.ni&&count<=g.ni-start,"Vulkan：绘制范围无效");
+}
+inline VulkanSkinPayload packVulkanSkin(const PartFile& part,const Assignment& defaults,unsigned slots,const std::vector<int>& mapping={},
+                                        bool keepDrawRanges=false,bool includeTransparency=false){
+ const auto& g=part.geo;
+ const auto* extra=includeTransparency?part.transparency.get():nullptr;
+ const auto n=g.n+(extra?extra->geo.n:0);
+ require(n&&n<=model::maxVertices&&slots&&slots<=model::maxSlot,"Vulkan：网格或槽位数超限");
+ require(!extra||(keepDrawRanges&&mapping.empty()),"Vulkan：独立透明几何需要实时索引与骨骼");
+ VulkanSkinPayload out;out.vertices=n;out.slots.resize(slots);out.indexBytes=n>65535?4:2;
+ out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*20);out.weights.reserve(size_t(n)*32);
+ packVulkanVertices(part,out,0,mapping);
+ if(extra&&extra->geo.n){packVulkanVertices(*extra,out,g.n,{});}
+ auto copyIndices=[&](const Geometry& mesh,uint32_t start,uint32_t count,uint32_t offset){
+  require(start<=mesh.ni&&count<=mesh.ni-start,"Vulkan：绘制范围无效");
   for(uint32_t j=0;j<count;j++){
-   const auto v=u32(g.idx()+4ull*(start+j));require(v<n,"Vulkan：索引越界");
+   const auto local=u32(mesh.idx()+4ull*(start+j));require(local<mesh.n,"Vulkan：索引越界");
+   const auto v=local+offset;
    for(unsigned b=0;b<out.indexBytes;b++)out.indices.push_back(uint8_t(v>>(b*8)));
   }
  };
- if(keepDrawRanges){out.indices.reserve(size_t(g.ni)*out.indexBytes);copyIndices(0,g.ni);return out;}
+ if(keepDrawRanges){
+  out.indices.reserve(size_t(g.ni+(extra?extra->geo.ni:0))*out.indexBytes);
+  copyIndices(g,0,g.ni,0);
+  if(extra){copyIndices(extra->geo,0,extra->geo.ni,g.n);}
+  return out;
+ }
  std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,defaults,subs,rows);
  for(size_t slot=0;slot<out.slots.size();slot++){
   auto& range=out.slots[slot];range.start=unsigned(out.indices.size()/out.indexBytes);
-  for(size_t i=0;i<subs.size();i++)if(rows[i].slot==slot){const auto& sub=subs[i];copyIndices(sub.start,sub.count);
+  for(size_t i=0;i<subs.size();i++)if(rows[i].slot==slot){const auto& sub=subs[i];copyIndices(g,sub.start,sub.count,0);
    range.count+=sub.count;}
   require(range.count%3==0,"Vulkan：绘制必须为三角形");
  }
