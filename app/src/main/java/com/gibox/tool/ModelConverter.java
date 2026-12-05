@@ -1419,7 +1419,7 @@ public final class ModelConverter {
             Map<String,Object> fields=Json.obj(L.fields.get(part),"fields");
             for(Object dx:Json.arr(got.get("draws"),"draws",0,64)){Map<String,Object> d=Json.obj(dx,"draw");Map<String,Object> b=Json.obj(d.get("bindings"),"bindings");
                 // These commands execute against the live draw and do not contribute a packed index range.
-                if(Boolean.TRUE.equals(d.get("fromCaller"))||Boolean.TRUE.equals(d.get("scopedNonIndexed")))continue;
+                if(Boolean.TRUE.equals(d.get("fromCaller"))||Boolean.TRUE.equals(d.get("scopedNonIndexed"))||"dispatch".equals(d.get("kind")))continue;
                 boolean instanced="drawindexedinstanced".equals(d.get("kind"));
                 check(instanced||"drawindexed".equals(d.get("kind")),part+" 的绘制是 "+d.get("kind")+"，转换器需要索引几何");
                 boolean auto=Boolean.TRUE.equals(d.get("auto"));List<Object> args=Json.arr(d.get("args"),"args",0,8);

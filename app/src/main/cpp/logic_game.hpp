@@ -85,7 +85,8 @@ public:
                   std::vector<std::string> shaderCalls{};std::vector<std::vector<std::string>> shaderStacks{};
                   migoto::ShaderRegexInputs callerEffect;std::vector<std::string> unsupported;std::vector<migoto::AttachmentClear> clears{};
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
-                  std::map<size_t,ShaderDraw> shaderResources{};};
+                  std::map<size_t,ShaderDraw> shaderResources{};
+                  std::map<size_t,migoto::IssuedDraw> dispatches{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -138,11 +139,12 @@ public:
    return fallback;
   }
   auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
+  auto computeSlot=[](const std::string& slot){return migoto::startsWith(slot,"cs-");};
   auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{},bool ignoreGeometry=false){
    auto same=[&](const Bindings& a,const Bindings& b){
     return std::all_of(a.begin(),a.end(),[&](const auto& item){
      if(ignoreGeometry&&(item.first=="ib"||(migoto::startsWith(item.first,"vb")&&migoto::slotName(item.first))))return true;
-     if(effectSlot(item.first)||std::find(ignored.begin(),ignored.end(),item.first)!=ignored.end())return true;
+     if(effectSlot(item.first)||computeSlot(item.first)||std::find(ignored.begin(),ignored.end(),item.first)!=ignored.end())return true;
      const auto at=b.find(item.first);
      return at!=b.end()&&at->second==item.second;
     });
@@ -167,8 +169,9 @@ public:
    if(emptyIndexed(draw))continue;
    const auto ib=draw.bindings.find("ib");
    const bool instanced=draw.kind=="drawindexedinstanced";
+   const bool dispatch=draw.kind=="dispatch";
    IndexedInstances instance;
-   const bool customResources=d.skinShaderResources&&!draw.shaderStack.empty()&&d.skinShaderResources(draw.shaderStack);
+   const bool customResources=!dispatch&&d.skinShaderResources&&!draw.shaderStack.empty()&&d.skinShaderResources(draw.shaderStack);
    std::vector<std::string> deferred;
    const auto defer=[&](const std::string& slot){
     if(!customResources||!migoto::slotName(slot)||
@@ -177,7 +180,10 @@ public:
     return true;
    };
    const bool procedural=draw.scopedNonIndexed();
-   if(draw.fromCaller||procedural){
+   if(dispatch){
+    plan.dispatches.emplace(plan.total,draw);
+    instance.count=0;
+   }else if(draw.fromCaller||procedural){
     // The packed converter captures only declared MOD index ranges. With game geometry bound, the original
     // command already contains the precise first index, index count, base vertex and instance range.
     if(customResources){
@@ -212,7 +218,7 @@ public:
      if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
      const auto original=d.bindings.find(binding.first);
      if(original!=d.bindings.end()&&binding.second==original->second)continue;
-     if(effectSlot(binding.first))continue;
+     if(effectSlot(binding.first)||computeSlot(binding.first))continue;
      if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
      if(!slots.count(binding.first)&&defer(binding.first))continue;
      if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
@@ -269,7 +275,7 @@ public:
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!emptyIndexed(d)){drawn.push_back(&d);}}
+  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){

@@ -194,7 +194,8 @@ public final class CompatibilityTest {
         ok(both.toString().contains("与转换器自己的求值不同，按 3dm 后端转换")&&both.toString().contains("3dm 后端有、旧求值没有：CitlaliBody count=auto start=0 ib=CitlaliBody.ib")&&ic==id+6,"the IB-level auto draw is drawn for the part too, as on PC: "+ic+" vs "+id+"\n"+both);
         String nested=text.replace("drawindexed = auto", "run = CustomShaderOuter")
             +"\n[CustomShaderOuter]\ncull = none\nrun = CustomShaderInner\n"
-            +"[CustomShaderInner]\nblend = add one one\ndraw = 3, 2\ndrawinstanced = 6, 5, 7, 9\npost drawindexed = auto\n";
+            +"[CustomShaderInner]\nblend = add one one\nrun = CustomShaderCompute\ndraw = 3, 2\ndrawinstanced = 6, 5, 7, 9\npost drawindexed = auto\n"
+            +"[CustomShaderCompute]\ndispatch = 1, 2, 3\n";
         File nestedSrc=GimiPatternsTest.mod(base,"nested-shader",nested),nestedOut=new File(base,"nested-shader-out");
         StringBuilder nestedLog=new StringBuilder();
         ModelConverter.convert(nestedSrc,null,nestedOut,10000107,new ModelConverter.Options().core(core),DECODE,nestedLog);
@@ -202,7 +203,7 @@ public final class CompatibilityTest {
         ok(nestedLog.toString().contains("由逻辑核心按 XXMI")&&nestedModel.containsKey("logic")&&
             String.valueOf(pa).equals(String.valueOf(nestedModel.get("parts")))&&
             Arrays.equals(Files.readAllBytes(new File(a,"model.bin").toPath()),Files.readAllBytes(new File(nestedOut,"model.bin").toPath())),
-            "scoped non-indexed draws must remain live without contributing packed index ranges: "+nestedLog);
+            "scoped non-indexed draws and dispatches must remain live without contributing packed index ranges: "+nestedLog);
         // An outfit model (every outfit) and a frame animation (every frame): the same model either way, and the
         // logic data the game side matches against.
         String outfit=GimiPatternsTest.ini("global $look = 0\n","if $look == 1\nvb0 = ResourceNextPosition\nendif\n","","")+"[ResourceNextPosition]\nstride = 40\nfilename = Next.buf\n[KeyLook]\nkey = 1\ntype = cycle\n$look = 0,1\n";

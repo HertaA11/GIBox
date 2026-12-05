@@ -154,6 +154,53 @@ post drawindexed = 3, 0, 1
  const auto rejected=unsafe.drawLive("Part",observed);
  assert(rejected.original&&rejected.total==0&&rejected.unsupported.size()==1);
 }
+static void packedComputeTrial(){
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",R"ini(
+[Constants]
+global persist $selection = 0
+[ResourceIB]
+[ResourceSeed]
+[ResourceResult]
+[TextureOverridePart]
+hash = 12345678
+handling = skip
+ib = ResourceIB
+run = CustomShaderCompute
+drawindexed = 3, 0, 0
+[ShaderOverrideAfter]
+post run = CustomShaderCompute
+[CustomShaderCompute]
+$selection = $selection + 1
+cs-t0 = ref ResourceSeed
+cs-u0 = ref ResourceResult
+x0 = $selection
+dispatch = $selection, 2, 3
+post cs-u0 = null
+)ini"});
+ spec.resources={{"resourceib","packed ib"}};
+ spec.parts["Part"]={{"ib","Part","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo observed;observed.live=true;observed.shaderParams=true;observed.checks={"ib"};
+ observed.bindings["ib"]=migoto::Ref::game(0x12345678);
+ observed.shaderLists={"ShaderOverrideAfter"};
+ migoto::Ref result;result.kind=migoto::Ref::Buffer;result.buffer={17,18,0,16,16};
+ packed.core().customResources["resourceresult"]=result;
+ {
+  migoto::DrawUndo undo;
+  const auto plan=packed.drawLive("Part",observed,&undo);
+  assert(!plan.original&&plan.pre==2&&plan.total==3&&plan.packed==1&&plan.dispatches.size()==2);
+  assert(plan.signature=="kind=drawindexed;count=3;start=0;base=0;ib=packed ib;|");
+  const auto& first=plan.dispatches.at(0);
+  const auto& last=plan.dispatches.at(2);
+  assert((first.args==std::vector<float>{1,2,3})&&(last.args==std::vector<float>{2,2,3}));
+  assert(first.bindings.at("cs-u0")==result&&last.bindings.at("cs-u0")==result);
+  assert(first.shaderParams.at({0,'x'})==1&&last.shaderParams.at({0,'x'})==2);
+  assert(packed.value("$selection")==2);
+ }
+ assert(packed.value("$selection")==0&&!packed.persistChanged());
+ std::cout<<"Packed INI compute: PASS (dispatches around packed geometry, resource and parameter snapshots, rollback)\n";
+}
 static void shaderViewportTrial(){
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
  const std::array<VkViewport,2> mixed{negative,positive};
@@ -2381,6 +2428,7 @@ int main(){
  temporaryDepthSampleTrial();
  shaderViewportTrial();
  packedInstanceTrial();
+ packedComputeTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();
