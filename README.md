@@ -45,6 +45,8 @@ Buffer 的 `copy_desc` 按源视图的大小创建独立资源，`copy` 将源�
 
 从 HLSL 编译的 CustomShader 顶点阶段使用 D3D 的屏幕坐标约定。Vulkan 绘制时会配对调整视口方向，并在动态视口场景恢复游戏状态。内置组件随 APK 更新。曾转换过且使用自带 HLSL 顶点着色器的 MOD 需重新转换以使用这项修复。作者直接提供的 Vulkan SPIR-V 沿用其原始坐标约定。
 
+打包的 Vulkan 蒙皮模型支持显式 `drawindexedinstanced` 和 `drawindexedinstanced = auto`。转换时按索引和 `baseVertex` 生成紧凑网格。游戏内按每条 INI 命令决定实例数与起始实例，`auto` 从实际调用取实例参数。显式实例范围必须落在已匹配的游戏绘制范围内。旧包若没有保存实例化命令对应的实时 INI 记录，需要重新转换该 MOD。
+
 原始 INI 的离屏绘制可以选择不同的颜色槽位、格式和深度附件。后端按实际附件布局准备独立图形管线，校验采样数、混合能力及片元输出类型。相同的离屏布局可以复用管线。入口需要可恢复的单子通道 RenderPass，各附件的采样数须一致，图像视图须覆盖当前 framebuffer。
 
 `bb`、`SwapChain` 和 `RealSwapChain` 可引用当前子通道唯一的活动交换链颜色附件。在单交换链和可跟踪的本地二进制信号量提交中，`[Present]` 的 pre 列表也能引用即将提交的图像，按 INI 顺序清理或复制。复制要求源图像具备 `TRANSFER_SRC`。交换链销毁会使旧引用失效。

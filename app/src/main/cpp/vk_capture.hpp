@@ -1431,7 +1431,7 @@ public:
    }
    hit={profile,slot,relative,count,hash};
   };
-  if(skin&&allSkins&&!baseVertex&&instances==1&&count%3==0)for(const auto& rule:resourceRules){
+  if(skin&&allSkins&&!baseVertex&&count%3==0)for(const auto& rule:resourceRules){
    const auto& d=rule.draw;
    if(!skinActive(d.profile)||(d.first>=0&&first!=d.first)||(d.count>=0&&count!=d.count))continue;
    if(std::all_of(rule.all.begin(),rule.all.end(),[&](const auto& term){return resourceHash(command,false,term.slot)==term.hash;}))
@@ -1450,7 +1450,7 @@ public:
      if(rules!=iniSkinRules.end()){
       iniChecked=true;
       for(const auto& rule:rules->second){
-       if(baseVertex||instances!=1||count%3||upload.bytes%state.width)continue;
+       if(baseVertex||count%3||upload.bytes%state.width)continue;
        if(rule.first>=0?relative!=rule.first:(relative||uint64_t(count)*state.width!=upload.bytes))continue;
        if(rule.count>=0&&count!=rule.count)continue;
        accept(*skin,rule.profile,rule.slot,relative,conflict,hash);

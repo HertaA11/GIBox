@@ -114,6 +114,39 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void packedInstanceTrial(){
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",R"ini(
+[ResourceIB]
+[TextureOverridePart]
+hash = 12345678
+handling = skip
+ib = ResourceIB
+drawindexedinstanced = auto
+drawindexedinstanced = 3, 2, 4, -3, 5
+[ShaderOverridePost]
+post drawindexed = 3, 0, 1
+)ini"});
+ spec.resources={{"resourceib","part-ib"}};
+ spec.parts["Part"]={{"ib","Part","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo observed;observed.live=true;observed.checks={"ib"};
+ observed.bindings["ib"]=migoto::Ref::game(0x12345678);
+ observed.shaderLists={"ShaderOverridePost"};
+ const auto draw=packed.drawLive("Part",observed);
+ assert(!draw.original&&draw.pre==2&&draw.total==3&&draw.instances.size()==3);
+ assert(draw.instances[0].fromCaller);
+ assert(!draw.instances[1].fromCaller&&draw.instances[1].count==2&&draw.instances[1].first==5);
+ assert(!draw.instances[2].fromCaller&&draw.instances[2].count==1&&draw.instances[2].first==0);
+ assert(draw.signature.find("count=auto;start=0;base=0;")!=std::string::npos);
+ assert(draw.signature.find("count=3;start=4;base=-3;")!=std::string::npos);
+ assert(draw.signature.find("count=3;start=0;base=1;")!=std::string::npos);
+ migoto::IssuedDraw explicitDraw;explicitDraw.kind="drawindexedinstanced";explicitDraw.args={3,2,4,-3,5};
+ const auto raw=replayDraw(explicitDraw,{},true);
+ assert(raw&&raw->instances==draw.instances[1].count&&raw->firstInstance==draw.instances[1].first&&raw->baseVertex==-3&&raw->first==4);
+ explicitDraw.args[4]=4294967296.f;
+ assert(!replayDraw(explicitDraw,{},true));
+}
 static void shaderViewportTrial(){
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
  const std::array<VkViewport,2> mixed{negative,positive};
@@ -959,6 +992,37 @@ static void tintTrial(){
  assert(!tintDraw(c,0,{1,0}).replacement); // Default keeps the game's draw.
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
  auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
+ {
+  auto spec=std::make_shared<ms::LogicSpec>();
+  const uint32_t ibHash=0x12345678;
+  spec->files.push_back({"","",R"ini(
+[ResourceIB]
+[TextureOverrideMesh]
+hash = 12345678
+handling = skip
+ib = ResourceIB
+drawindexedinstanced = 6, 2, 0, 0, FIRST_INSTANCE + 1
+drawindexedinstanced = auto
+)ini"});
+  spec->resources={{"resourceib","mod-geometry"}};
+  spec->parts["Mesh"]={{"ib","Mesh","ib"}};
+  spec->passes.push_back({"Mesh",{{"ib",ibHash}},{"ib"},{}});
+  spec->ordered=true;
+  profile.logic=spec;
+  profile.logicPasses.resize(1);
+  auto& match=profile.logicPasses[0];match.pass=&spec->passes.front();
+  const std::string signature="kind=drawindexed;count=6;start=0;base=0;ib=mod-geometry;|kind=drawindexed;count=auto;start=0;base=0;ib=mod-geometry;|";
+  match.rows.emplace(signature,std::vector<size_t>{0,1});
+  const ms::vkcap::SkinHit hit{1,0,0,9,ibHash};
+  const auto active=tintDraw(c,0,hit,5,nullptr,3);
+  assert(active.replacement==original&&active.draws.size()==2);
+  assert(active.draws[0].range.start==8&&active.draws[0].instances.count==2&&active.draws[0].instances.first==6);
+  assert(active.draws[1].range.start==14&&active.draws[1].instances.count==3&&active.draws[1].instances.first==5);
+  assert(!tintDraw(c,0,hit,5,nullptr,2).replacement);
+  dev.logic.erase(profile.logic.get());
+  profile.logic.reset();profile.logicPasses.clear();
+ }
+
  const auto output=state.vertex[0],bones=fake<VkBuffer>(901);
  const auto seen=skin.seenOutputs.at(output);
  const std::array<VkDescriptorBufferInfo,4> job{{{seen.rest,0,40ull*seen.vertices},{seen.weights,0,32ull*seen.vertices},
@@ -2152,6 +2216,7 @@ int main(){
  attachmentTargetTrial();
  temporaryDepthSampleTrial();
  shaderViewportTrial();
+ packedInstanceTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();

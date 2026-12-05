@@ -155,11 +155,39 @@ struct ShaderRegexInputs {
  }
  explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0;}
 };
+struct DrawArguments {
+ bool indexed=false;
+ uint32_t count=0,instances=1,first=0,firstInstance=0;
+ int32_t baseVertex=0;
+};
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  std::vector<std::string> shaderStack{};
  std::map<unsigned,Ref> outputs{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
+ std::optional<DrawArguments> explicitArguments()const{
+  if(automatic||fromCaller)return {};
+  const bool indexed=kind=="drawindexed"||kind=="drawindexedinstanced";
+  const bool instanced=kind=="drawinstanced"||kind=="drawindexedinstanced";
+  if(!indexed&&kind!="draw"&&kind!="drawinstanced")return {};
+  const size_t base=instanced?3:2;
+  if(args.size()!=(indexed?3u:2u)+(instanced?2u:0u))return {};
+  for(size_t i=0;i<args.size();i++){
+   const double value=args[i];
+   const bool signedValue=indexed&&i==base;
+   const auto minimum=signedValue?double(INT32_MIN):0;
+   const auto maximum=signedValue?double(INT32_MAX):double(UINT32_MAX);
+   if(value<minimum||value>maximum||std::floor(value)!=value)return {};
+  }
+  DrawArguments result;
+  result.indexed=indexed;
+  result.count=uint32_t(args[0]);result.first=uint32_t(args[instanced?2:1]);
+  if(indexed){result.baseVertex=int32_t(args[base]);}
+  if(instanced){
+   result.instances=uint32_t(args[1]);result.firstInstance=uint32_t(args[indexed?4:3]);
+  }
+  return result;
+ }
 };
 struct AttachmentClear {
  std::optional<unsigned> colorSlot;

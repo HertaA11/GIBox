@@ -166,7 +166,7 @@ public final class ModelConverter {
         File file;int stride;String format;int colorSpace;
         Resource(File f,int s,String t){file=f;stride=s;format=t;}
     }
-    static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start;Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
+    static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
     private static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
@@ -270,7 +270,25 @@ public final class ModelConverter {
             else if(texFxArgument(k)){long n=new Expr(v,vars).eval();check(n>=0&&n<=Integer.MAX_VALUE,"TexFx 绘制参数越界");bindings.put(k,Long.toString(n));}
             else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
                 else if(texFxComponent(v)){componentDraw(bindings,draws,part);ini.compatibility.add("已还原 TexFx Component 的条件绘制区间；透明、发光和自定义描边使用手机原材质，未复刻 PC 着色器");}}
-            else if(k.equals("drawindexed")){String[] f=v.split(",");check(f.length<=3,"drawindexed 参数");int count=f[0].trim().equalsIgnoreCase("auto")?-1:drawArgument(f[0],vars);int start=f.length>1?drawArgument(f[1],vars):0;check(f.length<3||drawArgument(f[2],vars)==0,"仅支持 baseVertex=0");check(count>=-1,"drawindexed 数量");check(start>=0,"drawindexed 起始");if(count!=0){Draw d=new Draw(part,bindings,count,start);d.issuer=part;draws.add(d);}}
+            else if(k.equals("drawindexed")||k.equals("drawindexedinstanced")){
+                boolean instanced=k.equals("drawindexedinstanced");
+                boolean auto=v.equalsIgnoreCase("auto");
+                String[] f=v.split(",",-1);
+                check(auto||(instanced?f.length==5:f.length<=3),k+" 参数");
+                int count=auto?-1:drawArgument(f[0],vars);
+                int start=auto||f.length==1?0:drawArgument(f[instanced?2:1],vars);
+                int base=auto||f.length<3?0:drawArgument(f[instanced?3:2],vars);
+                check(count>=-1&&start>=0,k+" 索引范围");
+                if(instanced&&!auto){
+                    check(count>=0,k+" 索引数量");
+                    long instances=new Expr(f[1].trim(),vars).eval(), firstInstance=new Expr(f[4].trim(),vars).eval();
+                    check(instances>=0&&instances<=0xffffffffL&&firstInstance>=0&&firstInstance<=0xffffffffL,k+" 实例范围");
+                    // Geometry is shared across instance counts. Vulkan evaluates instance arguments at each actual draw.
+                }
+                if(count!=0){
+                    Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;draws.add(d);
+                }
+            }
         }
     }
     private static Map<String,Resource> resources(Ini ini,File root,Map<String,Integer> vars)throws Exception {
@@ -302,7 +320,7 @@ public final class ModelConverter {
         if(!visited.add(lower(s.name)))return false;
         for(String l:s.lines){String[] a=kv(l);if(a==null)continue;String command=a[0];
             if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
-            if(command.equals("drawindexed"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
+            if(command.equals("drawindexed")||command.equals("drawindexedinstanced"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
         return false;
     }
     static final class Evaluated {
@@ -508,7 +526,7 @@ public final class ModelConverter {
         java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=names.indexOf(v);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
         Map<String,Set<String>> byHash=new HashMap<>(),resources=new HashMap<>();List<Set<String>> providers=new ArrayList<>();Map<Section,Set<String>> own=new LinkedHashMap<>();
         for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);join.accept(vs);if(vs.isEmpty())continue;
-            String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
+            String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
             boolean child=false;for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("ib"))child=true;}
             if(!hash.isEmpty()&&!child)byHash.computeIfAbsent(hash,k->new HashSet<>()).addAll(vs);
             if(lower(s.name).startsWith("resource"))resources.put(lower(s.name),vs);
@@ -652,7 +670,7 @@ public final class ModelConverter {
     private static void deviceParts(Ini ini,List<Bones> bones,Map<String,String> map,Options o,StringBuilder log){
         if(o.deviceRenderers.isEmpty())return;boolean synthetic=true;for(Bones b:bones)synthetic&=b.synthetic;
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;String h=null;boolean draws=false,indexed=false;
-            for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))h=lower(a[1].trim());if(a[0].equals("ib")||a[0].equals("draw")||a[0].equals("drawindexed"))draws=true;if(a[0].equals("ib")||a[0].equals("drawindexed"))indexed=true;}
+            for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))h=lower(a[1].trim());if(a[0].equals("ib")||a[0].equals("draw")||a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].equals("ib")||a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))indexed=true;}
             if(!o.sceneTargets.isEmpty()&&indexed&&h!=null)check(o.deviceRenderers.containsKey(h),"场景部件 "+s.name+" 的 hash "+h+" 没有可用的内置骨骼，不能套用其他网格");
             String r=h==null?null:o.deviceRenderers.get(h),part=s.name.substring(15);if(r==null||map.containsKey(lower(part)))continue;
             Bones have=null;for(Bones b:bones)if(b.name.equalsIgnoreCase(r))have=b;
@@ -816,7 +834,7 @@ public final class ModelConverter {
         // The initial state may legitimately have geometry replacement disabled (e.g. Shenhe's $vision=1).
         // Reject a mod only after examining all available assignments, not before its active state is visited.
         List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);List<Draw> draws=new ArrayList<>();
-        if(core!=null)for(Draw d:core){Draw x=new Draw(d.part,d.bindings,d.count,d.start);x.hash=d.hash;x.issuer=d.issuer;draws.add(x);}else draws=drawCalls(ini,vars,rs,mapping);
+        if(core!=null)for(Draw d:core){Draw x=new Draw(d.part,d.bindings,d.count,d.start);x.base=d.base;x.hash=d.hash;x.issuer=d.issuer;draws.add(x);}else draws=drawCalls(ini,vars,rs,mapping);
         thisTextures(ini,vars,draws,rs);
         if(draws.isEmpty())return new LinkedHashMap<>();
         LinkedHashMap<Draw,Bones> targets=new LinkedHashMap<>();Map<String,Bones> byHash=new HashMap<>();List<Draw> pending=new ArrayList<>();
@@ -976,7 +994,7 @@ public final class ModelConverter {
         Map<String,Resource> rs=resources(ini,src,vars);LinkedHashMap<Draw,Bones> resolved=resolve(ini,src,boneRecords,mapping,vars,rs,null,fallback);
         StringBuilder s=new StringBuilder(!resolved.isEmpty()||geometryOverride(ini,vars,rs)?"replace\n":"original\n");
         for(Map.Entry<Draw,Bones> e:resolved.entrySet()){Draw d=e.getKey();Resource[] t=textures(d,rs);
-            s.append(e.getValue().name).append('|').append(d.part).append('#').append(slot(ini,d)).append('|').append(path(stream(rs,d.bindings,0))).append('|').append(path(rigid(e.getValue())?null:stream(rs,d.bindings,1))).append('|').append(path(stream(rs,d.bindings,2))).append('|').append(path(resource(rs,d.bindings.get("ib")))).append('|').append(d.start).append('|').append(d.count).append('|').append(textureIdentity(t[0])).append('|').append(textureIdentity(t[1])).append('|').append(textureIdentity(t[2]));
+            s.append(e.getValue().name).append('|').append(d.part).append('#').append(slot(ini,d)).append('|').append(path(stream(rs,d.bindings,0))).append('|').append(path(rigid(e.getValue())?null:stream(rs,d.bindings,1))).append('|').append(path(stream(rs,d.bindings,2))).append('|').append(path(resource(rs,d.bindings.get("ib")))).append('|').append(d.start).append('|').append(d.base).append('|').append(d.count).append('|').append(textureIdentity(t[0])).append('|').append(textureIdentity(t[1])).append('|').append(textureIdentity(t[2]));
             for(String field:MATERIAL_FIELDS)if(d.bindings.containsKey(field))s.append('|').append(field).append('=').append(d.bindings.get(field));
             s.append('\n');}
         return s.toString();}
@@ -1002,15 +1020,17 @@ public final class ModelConverter {
             // Skinned draws that retain the game's diffuse use its UV convention, even with shared input streams.
             boolean flipV=rigid||tx[0]!=null;
             String streamId=identity(pos)+"|"+(rigid?"rigid":identity(blend))+"|"+identity(tex)+"|"+flipV;
-            String rangeKey=streamId+"|"+identity(indices)+"|"+stride+"|"+d.start+"|"+count;
+            String rangeKey=streamId+"|"+identity(indices)+"|"+stride+"|"+d.start+"|"+d.base+"|"+count;
             int[] range=g.ranges.get(rangeKey);
             if(range==null){
                 int[] remap=g.compact.get(streamId);
                 if(remap==null){remap=new int[Math.min(p.length/pos.stride,Math.min(bl.length/32,t.length/tex.stride))];g.compact.put(streamId,remap);}
                 int start=g.indices.size();ByteBuffer ib=buf(ix);
                 for(int j=0;j<count;j++){
-                    int old=stride==2?(ib.getShort((d.start+j)*2)&65535):ib.getInt((d.start+j)*4);
-                    check(old>=0&&old<remap.length,"顶点索引越界");
+                    long index=stride==2?(ib.getShort((d.start+j)*2)&65535):Integer.toUnsignedLong(ib.getInt((d.start+j)*4));
+                    long sourceIndex=index+d.base;
+                    check(sourceIndex>=0&&sourceIndex<remap.length,"顶点索引与 baseVertex 超出顶点流范围");
+                    int old=(int)sourceIndex;
                     int compact=remap[old]-1;
                     if(compact<0){
                         compact=g.vertices.size();check(compact<500000,"顶点数超限");remap[old]=compact+1;
@@ -1189,7 +1209,7 @@ public final class ModelConverter {
             int stride=lower(ix.format).contains("r16_uint")?2:lower(ix.format).contains("r32_uint")?4:ix.stride;check(stride==2||stride==4,"索引格式必须为 R16_UINT 或 R32_UINT");
             long count=d.count<0?ix.file.length()/stride-d.start:d.count;check(count>0&&count<=15000000,"drawindexed 范围");String id=identity(p)+"|"+(rigid?"rigid":identity(b))+"|"+identity(t)+"|"+(rigid||textures(d,rs)[0]!=null);
             long vertices=Math.min(p.file.length()/p.stride,Math.min(rigid?p.file.length()/p.stride:b.file.length()/32,t.file.length()/t.stride));streams.put(id,vertices);
-            if(ranges.add(id+"|"+identity(ix)+"|"+d.start+"|"+count))indices+=count;
+            if(ranges.add(id+"|"+identity(ix)+"|"+d.start+"|"+d.base+"|"+count))indices+=count;
             input=Math.max(input,p.file.length()+(rigid?0:b.file.length())+t.file.length()+ix.file.length());}}
         long vertices=0;for(long n:streams.values())vertices+=n;
         long estimate=vertices*128+indices*6+input+16L*1024*1024,budget=Math.min(160L*1024*1024,Runtime.getRuntime().maxMemory()/2);
@@ -1321,7 +1341,7 @@ public final class ModelConverter {
         List<Draw> order=logicOrder(draws,byName);
         StringBuilder out=new StringBuilder(skip?"":"original|");
         for(Draw d:order){for(String k:d.bindings.keySet())if(k.startsWith("compat:")){why.append(d.part).append(" 用了 TexFx Component 兼容转换");return null;}
-            out.append("kind=drawindexed;count=").append(d.count<0?"auto":Integer.toString(d.count)).append(";start=").append(d.start).append(";base=0;");
+            out.append("kind=drawindexed;count=").append(d.count<0?"auto":Integer.toString(d.count)).append(";start=").append(d.start).append(";base=").append(d.base).append(';');
             for(String f:fields){String v=f.equals("ib")||f.startsWith("ps-t")||MATERIAL_FIELDS.contains(f)?d.bindings.get(f):d.bindings.get(streamKey(f.equals("position")?0:f.equals("blend")?1:2));
                 String id=logicRef(v,table,mainNs);if(id==null){why.append(d.part).append(" 的 ").append(f).append(" = ").append(v).append(" 不是本 MOD 的 [Resource]");return null;}
                 out.append(f).append('=').append(id).append(';');}
@@ -1397,8 +1417,16 @@ public final class ModelConverter {
         for(Object raw:L.passes){Map<String,Object> pass=Json.obj(raw,"pass");String part=(String)pass.get("name");if(part.equals("skin"))continue;Map<String,Object> got=byName.get(part);check(got!=null,"缺少绘制结果："+part);
             Map<String,Object> fields=Json.obj(L.fields.get(part),"fields");
             for(Object dx:Json.arr(got.get("draws"),"draws",0,64)){Map<String,Object> d=Json.obj(dx,"draw");Map<String,Object> b=Json.obj(d.get("bindings"),"bindings");
-                check("drawindexed".equals(d.get("kind")),part+" 的绘制是 "+d.get("kind")+"，转换器只建 drawindexed");boolean auto=Boolean.TRUE.equals(d.get("auto"));List<Object> args=Json.arr(d.get("args"),"args",0,8);
-                int count=-1,start=0;if(!auto){check(args.size()==3,part+" 的 drawindexed 参数");count=(int)((Number)args.get(0)).doubleValue();start=(int)((Number)args.get(1)).doubleValue();check(((Number)args.get(2)).doubleValue()==0,part+" 的 drawindexed baseVertex 不是 0");if(count==0)continue;}
+                boolean instanced="drawindexedinstanced".equals(d.get("kind"));
+                check(instanced||"drawindexed".equals(d.get("kind")),part+" 的绘制是 "+d.get("kind")+"，转换器需要索引几何");
+                boolean auto=Boolean.TRUE.equals(d.get("auto"));List<Object> args=Json.arr(d.get("args"),"args",0,8);
+                int count=-1,start=0,base=0;
+                if(!auto){
+                    check(args.size()==(instanced?5:3),part+" 的索引绘制参数");
+                    count=drawInt(args.get(0),0);start=drawInt(args.get(instanced?2:1),0);
+                    base=drawInt(args.get(instanced?3:2),Integer.MIN_VALUE);
+                    if(count==0)continue;
+                }
                 String ib=coreName(b.get("ib"),prefix);if("null".equals(ib))continue;check(ib!=null,part+" 的绘制没有用 MOD 的索引缓冲");
                 Map<String,String> bindings=new LinkedHashMap<>();bindings.put("ib",ib);
                 for(int k=0;k<3;k++){String t=coreName(b.get("ps-t"+k),prefix);if(t!=null)bindings.put("ps-t"+k,t);}
@@ -1408,8 +1436,13 @@ public final class ModelConverter {
                     if(from.equals(part))ref=b.get(slot);else{Map<String,Object> other=byName.get(from);check(other!=null,"缺少绘制结果："+from);List<Object> od=Json.arr(other.get("draws"),"draws",0,64);
                         ref=Json.obj(od.isEmpty()?other.get("bindings"):Json.obj(od.get(0),"draw").get("bindings"),"bindings").get(slot);}
                     String n=coreName(ref,prefix);check(n!=null&&!n.equals("null"),part+" 的 "+streamName(k)+" 顶点流不是 MOD 的资源（"+ref+"）");bindings.put(streamKey(k),n);}
-                Draw x=new Draw(part,bindings,count,start);x.hash=String.valueOf(Json.obj(pass.get("bindings"),"bindings").get("ib"));x.issuer=part;out.add(x);}}
+                Draw x=new Draw(part,bindings,count,start);x.base=base;x.hash=String.valueOf(Json.obj(pass.get("bindings"),"bindings").get("ib"));x.issuer=part;out.add(x);}}
         return out;}
+    private static int drawInt(Object arg,int minimum){
+        double n=((Number)arg).doubleValue();
+        check(n>=minimum&&n<=Integer.MAX_VALUE&&n==Math.floor(n),"索引绘制参数超出整数范围："+arg);
+        return (int)n;
+    }
     /** A core ref as the converter names the resource: the main INI's [Resource] by section name, "null", or null for
      *  the game's own or nothing bound. A resource of another INI is not one this converter can read. */
     private static String coreName(Object ref,String prefix){if(!(ref instanceof String))return null;String r=(String)ref;if(r.equals("null"))return "null";if(!r.startsWith("mod:"))return null;
@@ -1725,8 +1758,11 @@ public final class ModelConverter {
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
                 log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换；打开实验开关“逻辑核心驱动”时，进游戏由逻辑核心按真实时间和 App 里的按键选择款式；关闭时按款式表手动切换。原因：").append(driven).append('\n');}
-            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            boolean instanced=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
+                .anyMatch(field->field!=null&&field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced"));
+            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||instanced){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
+                else if(instanced)throw new IllegalArgumentException("模型实例化绘制缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
             if(replaceWhen!=null){manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质；此模型需要支持格式 3 的 GIBox\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));

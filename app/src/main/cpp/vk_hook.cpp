@@ -5539,26 +5539,9 @@ bool withinCallerGeometry(const ms::vkcap::RenderDraw& draw,const ms::vkcap::Ren
 std::optional<ms::vkcap::RenderDraw> replayDraw(const migoto::IssuedDraw& call,const ms::vkcap::RenderDraw& caller,bool independent=false){
  using ms::vkcap::RenderDraw;
  if(call.fromCaller)return caller;
- if(call.automatic)return {};
- const bool indexed=call.kind=="drawindexed"||call.kind=="drawindexedinstanced";
- const bool instanced=call.kind=="drawinstanced"||call.kind=="drawindexedinstanced";
- if(!indexed&&call.kind!="draw"&&call.kind!="drawinstanced")return {};
- if(call.args.size()!=(indexed?3u:2u)+(instanced?2u:0u))return {};
- const size_t base=instanced?3:2;
- for(size_t i=0;i<call.args.size();i++){
-  const double value=call.args[i];
-  const bool signedValue=indexed&&i==base;
-  if(!std::isfinite(value)||value<(signedValue?double(INT32_MIN):0)||
-     value>(signedValue?double(INT32_MAX):double(UINT32_MAX))||std::floor(value)!=value)return {};
- }
- RenderDraw result;result.indexed=indexed;result.instances=1;
- result.count=uint32_t(call.args[0]);
- result.first=uint32_t(call.args[instanced?2:1]);
- if(indexed){result.baseVertex=int32_t(call.args[base]);}
- if(instanced){
-  result.instances=uint32_t(call.args[1]);
-  result.firstInstance=uint32_t(call.args[indexed?4:3]);
- }
+ const auto args=call.explicitArguments();
+ if(!args)return {};
+ const RenderDraw result{args->indexed,args->count,args->instances,args->first,args->firstInstance,args->baseVertex};
  if(independent){return result;}
  if(!withinCallerGeometry(result,caller))return {};
  return result;
@@ -7053,7 +7036,10 @@ bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  return planned&&executeTextureDraw(command,draw,*planned);
 }
 struct TintDraw {
- struct Pass {ms::Submesh range;VkDescriptorSet material;RegexDraw shader;};
+ struct Pass {
+  ms::Submesh range;VkDescriptorSet material;RegexDraw shader;
+  ms::LogicDriver::IndexedInstances instances{};
+ };
  VkPipelineLayout layout{};VkDescriptorSet original{},replacement{};
  VkPipeline originalPipeline{};
  unsigned bindings=0;std::array<VkBuffer,maxSkinVertexBindings> oldVertex{},newVertex{};
@@ -7070,7 +7056,7 @@ struct TintDraw {
 using RelatedSkinDraw=std::pair<uint64_t,ms::LogicDriver::RelatedDraw>;
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
                                        VkCommandBuffer command,const TintCmd& bind,const SkinSource* source,unsigned vertexBindings,
-                                       uint32_t firstInstance,migoto::DrawUndo& undo,SkinLogic*& pendingLogic,
+                                       uint32_t firstInstance,uint32_t instanceCount,migoto::DrawUndo& undo,SkinLogic*& pendingLogic,
                                        std::optional<RelatedSkinDraw>& pendingRelated,AttachmentOperations& attachments){
  const auto& match=profile.logicPasses[hit.slot];
  if(!match.pass)return {};
@@ -7135,7 +7121,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
    if(alias!=match.pass->bindings.end()){draw.bindings.insert_or_assign(field.slot,migoto::Ref::game(alias->second));}
   }
  }
- draw.call={{"first_index",float(hit.first)},{"index_count",float(hit.count)},{"instance_count",1},{"first_instance",float(firstInstance)}};
+ draw.call={{"first_index",float(hit.first)},{"index_count",float(hit.count)},{"instance_count",float(instanceCount)},{"first_instance",float(firstInstance)}};
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw,&undo);
@@ -7171,7 +7157,8 @@ void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::S
  }
  T().noteShaderDraw(std::move(sample));
 }
-TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},uint32_t firstInstance=0,const TextureDraw::Binding* overlay=nullptr){
+TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},uint32_t firstInstance=0,const TextureDraw::Binding* overlay=nullptr,
+                  uint32_t instanceCount=1){
  using ms::vkcap::SkinMiss;
  using ms::vkcap::SkinPhase;
  TintDraw result;tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& state=i->second.second;
@@ -7327,7 +7314,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      },flipped,states,target);
    };
    if(live){
-    selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,
+    selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
                             undo.emplace(),pendingLogic,pendingRelated,plan.attachments);
     plan.preDraws=selection.pre;
     if(selection.signature=="original"){
@@ -7343,6 +7330,17 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selected==choices.end()||!selected->second||selected->second->size()!=selection.total||
        (selection.total>1&&!profile.logic->ordered)){miss(SkinMiss::Logic);return;}
     liveRows=&*selected->second;
+    const auto instanceEnd=uint64_t(firstInstance)+instanceCount;
+    for(auto& instance:selection.instances){
+     if(instance.fromCaller){instance.count=instanceCount;instance.first=firstInstance;}
+     else if(instance.count&&(instance.first<firstInstance||uint64_t(instance.first)+instance.count>instanceEnd)){
+      const std::string reason="INI 实例范围超出当前 Vulkan 蒙皮绘制的实例范围";
+      if(pendingLogic->unsupportedCommands.size()<32&&pendingLogic->unsupportedCommands.insert(reason).second){
+       T().noteTextureEvent("vulkan-ini-unsupported",T().skinMods[shared.profile]+"："+reason);
+      }
+      return;
+     }
+    }
     if(!selection.total){
      if(!selection.original&&poseReady){plan.skip=true;publish();commitLogic();}
      return;
@@ -7451,7 +7449,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       }
       state.pinPipeline(shader.pipeline);
      }
-     plan.draws.push_back({row.range,set?set:originalMaterial,shader});
+     const auto instance=liveRows?selection.instances.at(rowIndex):ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
+     plan.draws.push_back({row.range,set?set:originalMaterial,shader,instance});
     }
     if(waitingImages){miss(SkinMiss::Resources);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
@@ -7552,7 +7551,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  } after{command,texture?&*texture:nullptr};
  const auto* overlay=!texture||texture->bindings.empty()||texture->bindings.front().index?nullptr:&texture->bindings.front();
  if(shared&&T().skinActive(shared.profile)){T().noteSkinTime(shared.profile,ms::vkcap::SkinPhase::Index);}
- if((part>=0||shared)&&T().tintHooks){auto plan=tintDraw(command,shared?shared.slot:unsigned(part),shared,firstInstance,overlay);
+ if((part>=0||shared)&&T().tintHooks){auto plan=tintDraw(command,shared?shared.slot:unsigned(part),shared,firstInstance,overlay,instances);
   const bool active=shared?T().skinActive(shared.profile):T().tintOn.load(std::memory_order_relaxed);
   if(active&&plan.skip){
    size_t before=0,post=0;
@@ -7567,13 +7566,13 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
    auto bindMaterial=[&](VkDescriptorSet set){
     if(set&&set!=current){bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.layout,0,1,&set,0,nullptr);current=set;}
    };
-   auto drawWithShader=[&](const RegexDraw& shader,uint32_t indices,uint32_t start,int32_t base){
+   auto drawWithShader=[&](const RegexDraw& shader,uint32_t indices,uint32_t start,int32_t base,uint32_t instanceCount,uint32_t startInstance){
     if(shader.pipeline){
      const auto& descriptor=shader.descriptor;
      tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,shader.pipeline);
      if(descriptor.replacement){bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,descriptor.extraLayout,descriptor.index,1,&descriptor.replacement,0,nullptr);}
     }
-    draw(c,indices,instances,start,base,firstInstance);
+    draw(c,indices,instanceCount,start,base,startInstance);
     if(shader.pipeline){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
    };
    size_t beforeClear=0,afterClear=0;
@@ -7597,7 +7596,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
      else{restoreIndexBuffer(command,plan.oldIndex,plan.oldIndexOffset,plan.oldIndexType,plan.oldIndexSize,plan.oldIndexRange);
           bindVertices(plan.oldVertex,plan.oldOffsets);}
     };
-    auto original=[&]{bindGeometry(false);bindMaterial(overlay?overlay->replacement:plan.original);drawWithShader(plan.callerShader,count,first,baseVertex);};
+    auto original=[&]{bindGeometry(false);bindMaterial(overlay?overlay->replacement:plan.original);drawWithShader(plan.callerShader,count,first,baseVertex,instances,firstInstance);};
     if(plan.draws.empty()){
      bindGeometry(true);bindMaterial(plan.replacement);draw(c,plan.slot.count,instances,plan.slot.start,0,firstInstance);
     }else{
@@ -7607,7 +7606,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       if(i>=plan.preDraws){recordAttachmentOperations(command,plan.attachments.after,afterClear,i-plan.preDraws);}
       const auto& pass=plan.draws[i];
       bindGeometry(true);bindMaterial(pass.material);
-      drawWithShader(pass.shader,pass.range.count,pass.range.start,0);
+      drawWithShader(pass.shader,pass.range.count,pass.range.start,0,pass.instances.count,pass.instances.first);
       if(pass.shader.report){
        T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+
                             (pass.shader.hdr?" HDR 自发光":" G-buffer 效果")+"已记录绘制命令，原版槽 "+
@@ -7627,7 +7626,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
    }else{
     recordAttachmentOperations(command,plan.attachments.before,beforeClear,0);
     bindMaterial(plan.replacement?plan.replacement:overlay?overlay->replacement:plan.original);
-    drawWithShader(plan.callerShader,count,first,baseVertex);
+    drawWithShader(plan.callerShader,count,first,baseVertex,instances,firstInstance);
     recordAttachmentOperations(command,plan.attachments.after,afterClear,0);
    }
    bindMaterial(plan.original);

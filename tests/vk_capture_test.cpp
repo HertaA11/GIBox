@@ -158,6 +158,8 @@ int main(){
   probe.indexBound(2,22,1,0);
   SkinHit hit;probe.drawIndexed(1,3,1,0,0,0,&hit);
   assert(hit&&hit.slot==2&&hit.first==3&&hit.count==3);
+  SkinHit instanced;probe.drawIndexed(1,3,4,0,0,2,&instanced);
+  assert(instanced&&instanced.slot==hit.slot&&instanced.first==hit.first);
   SkinHit narrow,shifted;
   probe.drawIndexed(1,2,1,0,0,0,&narrow);probe.drawIndexed(1,3,1,1,0,0,&shifted);
   assert(!narrow&&!shifted);
