@@ -7865,25 +7865,35 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    };}
    auto undo=std::make_unique<migoto::DrawUndo>();
    const auto planned=engine.planPresentPre(input,*undo);
-   if(planned.unsupported){warn(planned.unsupportedCommands.empty()?"[Present] 命令缺少 Vulkan 资源":planned.unsupportedCommands.front());return;}
-   if(planned.skip||!planned.customShaders.empty()){warn("[Present] 没有调用方绘制或可用的 CustomShader 管线");return;}
+   const auto reject=[&](std::string reason){
+    warn(std::move(reason));
+    if(shared.get()!=&engine||engine.publicCpuPresent.empty())return;
+    undo.reset();
+    undo=std::make_unique<migoto::DrawUndo>();
+    const auto recovered=engine.planPublicCpuPresent(input,*undo);
+    if(recovered.unsupported)return;
+    pending.publicPointer=recovered.pointerRead;
+    pending.undos.push_back(std::move(undo));
+   };
+   if(planned.unsupported){reject(planned.unsupportedCommands.empty()?"[Present] 命令缺少 Vulkan 资源":planned.unsupportedCommands.front());return;}
+   if(planned.skip||!planned.customShaders.empty()){reject("[Present] 没有调用方绘制或可用的 CustomShader 管线");return;}
    std::array<bool,9> activeOutputs{};
    for(const auto& op:planned.outputs){activeOutputs.at(op.slot)=op.source.kind!=migoto::Ref::Null;}
    if(planned.draws.empty()&&std::any_of(activeOutputs.begin(),activeOutputs.end(),[](bool bound){return bound;})){
-    warn("[Present] 必须恢复临时改绑的输出槽位");return;
+    reject("[Present] 必须恢复临时改绑的输出槽位");return;
    }
    // The virtual output bindings are already resolved in clear/copy and each draw.
    // All graphics here use the owned swapchain pass.
    if(!planned.clears.empty()||!planned.copies.empty()||!planned.draws.empty()){
     const auto* image=surface();
-    if(!image){warn("[Present] 无法准备交换链颜色附件");return;}
+    if(!image){reject("[Present] 无法准备交换链颜色附件");return;}
     PresentBatch batch;
     if(auto error=prepareAttachmentOperations(dev,image->state,planned.clears,planned.copies,planned.preDraws,
                                               planned.draws.size(),batch.attachments,{},false);!error.empty()){
-     warn(std::move(error));return;
+     reject(std::move(error));return;
     }
     if(!planned.draws.empty()){
-     if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch);!error.empty()){warn(std::move(error));return;}
+     if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch);!error.empty()){reject(std::move(error));return;}
      const bool usesPublicPointer=engine.publicScope&&pending.publicPointer;
      pending.interactive|=(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons()&&
       std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& draw){return std::holds_alternative<TextureExecution::Graphics>(draw);});

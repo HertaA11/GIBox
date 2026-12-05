@@ -1009,6 +1009,27 @@ draw = 3, 0
   CHECK(composite.draws[1].shaderParams.at({70,'x'})==300.f/float(width));
   CHECK_EQ(composite.clears[0].beforeDraw,size_t(1));
  }
+
+ Engine shared;
+ shared.load({{"Writer.ini","namespace = SharedWriter\n[Constants]\nglobal $written = 0\n"
+   "[Present]\n$written = 1\nrun = CustomShaderWriter\n[CustomShaderWriter]\ndraw = 3,0\n",true},
+   {"Pointer.ini","namespace = SharedPointer\n[Constants]\nglobal $position = 0\nglobal $frames = 0\n"
+   "[Present]\n$position = cursor_x\npost $frames = $frames + 1\n",true}},true);
+ shared.start();
+ shared.host["cursor_x"]=0.25f;
+ {
+  DrawUndo undo;
+  CHECK_EQ(shared.planPresentPre(info,undo).draws.size(),size_t(1));
+  // The backend rejected the unrelated shader after planning, so the full transaction rolls back.
+ }
+ DrawUndo observed;
+ const auto recovered=shared.planPublicCpuPresent(info,observed);
+ CHECK(!recovered.unsupported&&recovered.pointerRead&&recovered.draws.empty());
+ observed.commit();
+ shared.frame(2,true);
+ CHECK_EQ(shared.global("$written","SharedWriter")->value,0.f);
+ CHECK_EQ(shared.global("$position","SharedPointer")->value,0.25f);
+ CHECK_EQ(shared.global("$frames","SharedPointer")->value,1.f);
 }
 
 static void timing(){

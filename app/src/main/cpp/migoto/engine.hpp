@@ -355,6 +355,7 @@ public:
  Diagnostics diag;IniSet ini;std::vector<Event>* trace=nullptr;
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
+ std::vector<std::unique_ptr<ListSection>> publicCpuPresent;
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
@@ -535,6 +536,7 @@ public:
   return present!=lists.end()&&!present->second->pre.commands.empty();
  }
  DrawResult planPresentPre(const DrawInfo& context,DrawUndo& undo);
+ DrawResult planPublicCpuPresent(const DrawInfo& context,DrawUndo& undo);
  void advanceFrame();
  void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
@@ -1569,6 +1571,26 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   }
  }
  for(auto& kv:overrides)std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return a.priority!=b.priority?a.priority<b.priority:a.name<b.name;});
+ if(!libraryPaths.empty())if(const auto* present=ini.find("present")){
+  // A library that only publishes observations can still update when another library's GPU work cannot be recorded.
+  for(size_t start=0;start<present->lines.size();){
+   const auto& first=present->lines[start];
+   size_t end=start+1;
+   while(end<present->lines.size()&&present->lines[end].file==first.file){++end;}
+   if(libraryPaths.count(first.file)&&!regexNamespaces.count(lower(first.ns))){
+    auto group=std::make_unique<ListSection>();
+    group->name="Present";group->ns=first.ns;
+    const auto diagnosticStart=diag.list.size();
+    parseList(*group,{present->lines.begin()+start,present->lines.begin()+end},{});
+    const bool parsed=std::none_of(diag.list.begin()+diagnosticStart,diag.list.end(),[](const auto& item){
+     return item.level!=Diagnostic::Notice;
+    });
+    diag.list.resize(diagnosticStart);
+    if(parsed&&observationCommands(*group)&&!group->pre.commands.empty()){publicCpuPresent.push_back(std::move(group));}
+   }
+   start=end;
+  }
+ }
  for(auto* section:ini.withPrefix("Key")){
   const auto first=diag.list.size(),keyCount=keys.size();
   parseKey(*section);
@@ -1631,6 +1653,16 @@ inline DrawResult Engine::planPresentPre(const DrawInfo& context,DrawUndo& undo)
  state.draw=&context;state.result=&result;state.bindings=&result.bindings;state.undo=&undo;
  runList(present->second->pre,state);
  result.preDraws=result.draws.size();
+ return result;
+}
+inline DrawResult Engine::planPublicCpuPresent(const DrawInfo& context,DrawUndo& undo){
+ DrawResult result;
+ if(publicCpuPresent.empty())return result;
+ undo.begin(*this);
+ result.bindings=context.bindings;
+ RunState state(*this);
+ state.draw=&context;state.result=&result;state.bindings=&result.bindings;state.undo=&undo;
+ for(auto& group:publicCpuPresent){runList(group->pre,state);}
  return result;
 }
 inline void Engine::advanceFrame(){
