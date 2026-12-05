@@ -733,6 +733,15 @@ public:
   if(!ref.size||ref.size>available)return {};
   return ref;
  }
+ std::optional<ResourceBinding> boundDrawIndex(uintptr_t command){
+  std::lock_guard<std::mutex> lock(m);
+  const auto binding=drawBindings.find(command);
+  if(binding==drawBindings.end())return {};
+  const auto& index=binding->second;
+  const auto buffer=buffers.find(index.buffer);
+  if(buffer==buffers.end()||buffer->second.generation!=index.generation||index.offset>=buffer->second.size)return {};
+  return ResourceBinding{ResourceKind::Index,index.buffer,index.offset,buffer->second.size-index.offset,index.generation};
+ }
  std::optional<uint32_t> bufferUsage(const ResourceBinding& view,bool ordinary=false){
   std::lock_guard<std::mutex> lock(m);
   const auto buffer=buffers.find(view.handle);

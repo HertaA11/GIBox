@@ -170,6 +170,7 @@ struct ShaderRegexInputs {
  std::array<float,8> params{0,1,1,0,0,0,0,0};
  bool transparency=false,backFace=false;
  std::optional<IndexSpan> transparencySpan{};
+ std::optional<size_t> transparencyRequest{};
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -242,7 +243,8 @@ struct DrawResult {
  struct TransparencyRequest {
   IssuedDraw draw;
   size_t beforeDraw;
-  bool afterCaller,paired=false;
+  bool afterCaller;
+  size_t pairedDraws=0;
  };
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -1663,10 +1665,11 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
    if(end<=first)continue;
    input.transparency=true;
    input.backFace=layer.shaderRegex.backFace;
+   input.transparencyRequest=size_t(&request-result.texFxRequests.data());
    if(first!=actual->first||end!=uint64_t(actual->first)+actual->count){
     input.transparencySpan=ShaderRegexInputs::IndexSpan{first-actual->first,uint32_t(end-first)};
    }
-   request.paired=true;
+   ++request.pairedDraws;
    return;
   }
  };
@@ -1678,7 +1681,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
   pair(draw,result.shaderRegex,result.preDraws,false);
  }
  for(const auto& request:result.texFxRequests){
-  if(!request.paired){result.texFxNotes.push_back(request.draw.where+"：TexFx T 的透明范围与后续绘制的几何、资源或参数未能配对，保留完整的不透明覆盖");}
+  if(!request.pairedDraws){result.texFxNotes.push_back(request.draw.where+"：TexFx T 的透明范围与后续绘制的几何、资源或参数未能配对，保留完整的不透明覆盖");}
  }
 }
 

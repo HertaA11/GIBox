@@ -5631,7 +5631,7 @@ struct TextureDraw {
  ShaderViewports viewports{};
  std::shared_ptr<const TransparencyDraw> transparency{};
  unsigned profile=0,ui=0;
- bool skip=false,originalIni=false;
+ bool skip=false,originalIni=false,transparencyOnly=false;
 };
 VkSampler iniSampler(VkDevice device,ShaderPipelines& shaders,const std::pair<VkFilter,VkSamplerAddressMode>& key){
  if(const auto at=shaders.samplers.find(key);at!=shaders.samplers.end())return at->second;
@@ -6251,6 +6251,7 @@ struct TransparencyDraw {
  std::array<Side,2> sides;
  migoto::ShaderRegexInputs::IndexSpan range;
  RegexDraw opaque,unpaired;
+ std::shared_ptr<bool> requestRecorded;
 };
 void noteTransparency(TintDevice& device,VkPipeline pipeline,const std::string& message){
  auto& reports=device.shaders.regexReports;
@@ -6351,22 +6352,74 @@ bool splitTransparencyDraw(const customShader::Graphics& pipeline){
  }
  return true;
 }
+bool wantsTexFxLayers(const migoto::ShaderRegexInputs& input){
+ return input.transparency&&!input.transparentLayer()&&
+        (input.textures[0].kind==migoto::Ref::Mod||(input.params[3]>0.f&&input.params[3]<1.f));
+}
+template<class Image>
+std::shared_ptr<TransparencyDraw> planTexFxLayers(VkDevice logical,TintDevice& device,TintCmd& command,
+                                                  const migoto::ShaderRegexInputs& input,const std::string& mod,
+                                                  Image image,bool flipped){
+ if(!wantsTexFxLayers(input)||texFxOutline(device,command.pipeline))return {};
+ const auto publicIni=device.publicIni;
+ if(!publicIni||!publicIni->texFxComposite||!publicIni->texFxComposite->reason.empty()||
+    !publicIni->texFxComposite->vertex||!publicIni->texFxComposite->vertex->positiveViewport){
+  noteTransparency(device,command.pipeline,"共享库缺少可用的 TexFx 合成着色器");return {};
+ }
+ const auto source=device.shaders.originals.find(command.pipeline);
+ if(source==device.shaders.originals.end()||!readOnlySceneShaders(*source->second))return {};
+ requestDeferredObservation(device,command,true);
+ if(!command.deferred||command.deferred->pass!=DeferredRecording::Pass::Geometry||
+    (command.deferred->compositor&&command.deferred->compositor!=publicIni->texFxComposite))return {};
+ auto& scene=*command.deferred;
+ const auto count=input.backFace?2u:1u;
+ if(!requestTransparencyLayers(device,command,scene,count)){
+  noteTransparency(device,command.pipeline,"透明层附件正在准备或等待显存预算");return {};
+ }
+ if(const auto* error=requestResumePass(device,command)){
+  noteTransparency(device,command.pipeline,error);return {};
+ }
+ const auto& recording=command.targets;
+ const auto& frame=device.targets.framebuffers.at(recording.framebuffer);
+ auto plan=std::make_shared<TransparencyDraw>();
+ plan->original={recording.framebuffer,recording.area,device.resumedPasses.at({recording.pass,recording.passGeneration})};
+ if(!scene.transparency){scene.transparency=reserveCompositionUniform(device,command);}
+ if(!scene.transparency)return {};
+ plan->token=scene.transparency;
+ for(unsigned i=0;i<count;++i){
+  const auto& side=scene.layers[i];
+  auto outputs=emptyOutputs();
+  std::copy(side.material.begin(),side.material.end(),outputs.begin());outputs[8]=side.depth;
+  const auto output=requestOutputFramebuffer(device,recording,frame,{},outputs,OutputChange::Detached,false);
+  if(!output.pass)return {};
+  auto& planned=plan->sides[i];
+  planned.output={output.pass->framebuffer,recording.area,output.pass};
+  for(unsigned j=0;j<planned.clear.size();++j){
+   auto clear=clearSceneImage(device,j<side.material.size()?side.material[j]:side.depth);
+   if(!clear)return {};
+   planned.clear[j]=std::move(*clear);
+  }
+  auto layer=input;
+  layer.params[4]=i?-10.f:-20.f;
+  planned.shader=planShaderRegex(logical,device,command,layer,mod,image,flipped,{sceneCull(i!=0)},
+                                 output.pass->independent,scene.transparency);
+  if(!planned.shader.pipeline||!(planned.shader.channels&customShader::regex::cutoutChannel))return {};
+ }
+ scene.compositor=publicIni->texFxComposite;
+ command.attachmentPins.insert(plan->original.resume);
+ for(const auto& side:plan->sides){if(side.output.resume){command.attachmentPins.insert(side.output.resume);}}
+ return plan;
+}
 template<class Image>
 RegexDraw planTexFxDraw(VkDevice logical,TintDevice& device,TintCmd& command,const migoto::ShaderRegexInputs& input,
                        const std::string& mod,Image image,bool flipped,
                        const std::vector<customShader::ShaderPtr>& states,
-                       const std::shared_ptr<const customShader::RenderTarget>& target,bool allowTransparency,uint32_t drawCount){
+                       const std::shared_ptr<const customShader::RenderTarget>& target,bool allowTransparency,uint32_t drawCount,
+                       const TransparencyDraw* request=nullptr){
  const auto fallback=[&]{return planShaderRegex(logical,device,command,input,mod,image,flipped,states,target);};
- if(!allowTransparency||!input.transparency||
-    (input.textures[0].kind!=migoto::Ref::Mod&&!(input.params[3]>0.f&&input.params[3]<1.f))||
-    !states.empty()||target||input.transparentLayer()||texFxOutline(device,command.pipeline))return fallback();
- const auto publicIni=device.publicIni;
- if(!publicIni||!publicIni->texFxComposite||!publicIni->texFxComposite->reason.empty()||
-    !publicIni->texFxComposite->vertex||!publicIni->texFxComposite->vertex->positiveViewport){
-  noteTransparency(device,command.pipeline,"共享库缺少可用的 TexFx 合成着色器");return fallback();
- }
+ if(!allowTransparency||!wantsTexFxLayers(input)||!states.empty()||target||texFxOutline(device,command.pipeline))return fallback();
  const auto source=device.shaders.originals.find(command.pipeline);
- if(source==device.shaders.originals.end()||!readOnlySceneShaders(*source->second))return fallback();
+ if(source==device.shaders.originals.end())return fallback();
  auto range=input.transparencySpan.value_or(migoto::ShaderRegexInputs::IndexSpan{0,drawCount});
  if(range.offset>=drawCount)return fallback();
  range.count=std::min(range.count,drawCount-range.offset);
@@ -6378,56 +6431,19 @@ RegexDraw planTexFxDraw(VkDevice logical,TintDevice& device,TintCmd& command,con
    noteTransparency(device,command.pipeline,"TexFx T 范围无法按完整三角形切分当前绘制");return fallback();
   }
  }
- auto unpaired=fallback();
- if(!unpaired.pipeline){
-  if(input.textures[0].kind==migoto::Ref::Mod||input.textures[1].kind==migoto::Ref::Mod)return unpaired;
-  // A fractional scalar by itself has no shader effect outside a composed span.
-  unpaired.pipeline=command.pipeline;
- }
- requestDeferredObservation(device,command,true);
- if(!command.deferred||command.deferred->pass!=DeferredRecording::Pass::Geometry||
-    (command.deferred->compositor&&command.deferred->compositor!=publicIni->texFxComposite))return fallback();
- auto& scene=*command.deferred;
- const auto count=input.backFace?2u:1u;
- if(!requestTransparencyLayers(device,command,scene,count)){
-  noteTransparency(device,command.pipeline,"透明层附件正在准备或等待显存预算");return fallback();
- }
- if(const auto* error=requestResumePass(device,command)){
-  noteTransparency(device,command.pipeline,error);return fallback();
- }
- const auto& recording=command.targets;
- const auto& frame=device.targets.framebuffers.at(recording.framebuffer);
- auto plan=std::make_shared<TransparencyDraw>();
- plan->range=range;plan->unpaired=unpaired;
- plan->original={recording.framebuffer,recording.area,device.resumedPasses.at({recording.pass,recording.passGeneration})};
- if(!scene.transparency){scene.transparency=reserveCompositionUniform(device,command);}
- if(!scene.transparency)return fallback();
- plan->token=scene.transparency;
- for(unsigned i=0;i<count;++i){
-  const auto& side=scene.layers[i];
-  auto outputs=emptyOutputs();
-  std::copy(side.material.begin(),side.material.end(),outputs.begin());outputs[8]=side.depth;
-  const auto output=requestOutputFramebuffer(device,recording,frame,{},outputs,OutputChange::Detached,false);
-  if(!output.pass)return fallback();
-  auto& planned=plan->sides[i];
-  planned.output={output.pass->framebuffer,recording.area,output.pass};
-  for(unsigned j=0;j<planned.clear.size();++j){
-   auto clear=clearSceneImage(device,j<side.material.size()?side.material[j]:side.depth);
-   if(!clear)return fallback();
-   planned.clear[j]=std::move(*clear);
-  }
-  auto layer=input;
-  layer.params[4]=i?-10.f:-20.f;
-  planned.shader=planShaderRegex(logical,device,command,layer,mod,image,flipped,{sceneCull(i!=0)},
-                                 output.pass->independent,scene.transparency);
-  if(!planned.shader.pipeline||!(planned.shader.channels&customShader::regex::cutoutChannel))return fallback();
- }
- auto opaque=planShaderRegex(logical,device,command,input,mod,image,flipped,states,{},scene.transparency);
- if(!opaque.pipeline||!(opaque.channels&customShader::regex::cutoutChannel))return fallback();
- plan->opaque=opaque;
- scene.compositor=publicIni->texFxComposite;
- command.attachmentPins.insert(plan->original.resume);
- for(const auto& side:plan->sides){if(side.output.resume){command.attachmentPins.insert(side.output.resume);}}
+ const auto unpaired=fallback();
+ if(!unpaired.pipeline&&(input.textures[0].kind==migoto::Ref::Mod||input.textures[1].kind==migoto::Ref::Mod))return unpaired;
+ std::shared_ptr<TransparencyDraw> plan;
+ if(request){
+  plan=std::make_shared<TransparencyDraw>();
+  plan->token=request->token;plan->requestRecorded=request->requestRecorded;
+ }else{plan=planTexFxLayers(logical,device,command,input,mod,image,flipped);}
+ if(!plan)return unpaired;
+ auto opaque=planShaderRegex(logical,device,command,input,mod,image,flipped,states,{},plan->token);
+ if(!opaque.pipeline||!(opaque.channels&customShader::regex::cutoutChannel))return unpaired;
+ plan->range=range;plan->opaque=opaque;plan->unpaired=unpaired;
+ // Without a mask, a fractional scalar has no shader effect outside a composed span.
+ if(!plan->unpaired.pipeline){plan->unpaired.pipeline=command.pipeline;}
  opaque.transparency=std::move(plan);
  return opaque;
 }
@@ -6707,6 +6723,18 @@ struct TextureExecution : TextureDraw {
  std::optional<ComputeRestore> restoreCompute;
  bool passthrough=false;
 };
+struct TextureLayerPass {size_t beforeDraw,request;TextureExecution::Graphics pass;};
+using TextureLayerPasses=std::vector<TextureLayerPass>;
+void insertTextureLayers(std::vector<TextureExecution::Pass>& draws,TextureLayerPasses& layers){
+ if(layers.empty())return;
+ std::vector<TextureExecution::Pass> ordered;ordered.reserve(draws.size()+layers.size());
+ size_t next=0;
+ for(size_t i=0;i<=draws.size();++i){
+  while(next<layers.size()&&layers[next].beforeDraw==i){ordered.emplace_back(std::move(layers[next++].pass));}
+  if(i<draws.size()){ordered.push_back(std::move(draws[i]));}
+ }
+ draws.swap(ordered);
+}
 const char* transferScopeAtDraw(TintDevice& device,const TintCmd& command,const AttachmentOperations& operations,
                                 size_t index,size_t preDraws,AttachmentTransferScope& target){
  if(const char* error=transferScopeError(device,command))return error;
@@ -6777,6 +6805,23 @@ std::optional<ms::vkcap::RenderDraw> replayAutomaticIndices(const migoto::Issued
  if(!stride)return {};
  return ms::vkcap::RenderDraw{true,uint32_t(asset->second->bytes.size()/stride),
   instanced?caller.instances:1,0,instanced?caller.firstInstance:0,0};
+}
+std::optional<ms::vkcap::RenderDraw> replayTexFxLayer(const migoto::IssuedDraw& call,const ms::vkcap::RenderDraw& caller,
+                                                     const TextureProgram::Original& program,VkCommandBuffer command,
+                                                     const TintCmd& bind,bool ownGeometry){
+ if(!call.automatic)return replayDraw(call,caller,ownGeometry);
+ if(call.bindings.count("ib"))return replayAutomaticIndices(call,caller,program);
+ if(call.kind!="drawindexedinstanced"&&call.kind!="drawindexed")return {};
+ const auto index=T().boundDrawIndex(gpuHandle(command));
+ if(!index||index->handle!=gpuHandle(bind.index)||index->offset!=bind.indexOffset)return {};
+ const auto bytes=bind.indexSize==VK_WHOLE_SIZE?index->size:bind.indexSize;
+ const unsigned width=bind.indexType==VK_INDEX_TYPE_UINT16?2:bind.indexType==VK_INDEX_TYPE_UINT32?4:0;
+ if(!width||bytes>index->size||bytes/width>UINT32_MAX)return {};
+ const bool instanced=call.kind=="drawindexedinstanced";
+ const ms::vkcap::RenderDraw range{true,uint32_t(bytes/width),instanced?caller.instances:1,
+                                  0,instanced?caller.firstInstance:0,0};
+ // No CPU shadow is required when the caller already proves all the referenced indices and vertices.
+ return withinCallerGeometry(range,caller)?std::optional(range):std::nullopt;
 }
 using TextureTargets=std::map<std::string,std::pair<unsigned,unsigned>>;
 struct DescriptorSource {unsigned set,binding;uint64_t range;};
@@ -7901,7 +7946,6 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  describeDrawBuffers(observed,device,bind,command,logic.engine,&original.buffers);
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto selected=logic.engine.draw(observed,&undo);
- for(const auto& reason:selected.texFxNotes){noteUnsupportedIni(logic,profile,reason);}
  if(selected.unsupported){
   for(const auto& reason:selected.unsupportedCommands){noteUnsupportedIni(logic,profile,reason);}
   return selected;
@@ -7915,6 +7959,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  };
  changed(selected.bindings);
  for(auto& replay:selected.draws){changed(replay.bindings);}
+ for(auto& request:selected.texFxRequests){changed(request.draw.bindings);}
  return selected;
 }
 template<class Image>
@@ -8196,7 +8241,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    TextureExecution execution;
    auto resolveBindings=[&](const std::map<std::string,migoto::Ref>& bindings,const ms::vkcap::RenderDraw& pass,
                             bool ownGeometry,std::string& reason,size_t drawIndex,bool caller=false,
-                            bool autoGeometry=false)->std::optional<TextureDraw>{
+                            bool autoGeometry=false,bool layerOnly=false)->std::optional<TextureDraw>{
+    const bool completeBindings=strict||layerOnly;
     std::array<TintViews,8> replacements{};
     std::array<TintSamplers,8> samplers{};
     std::array<TintBuffers,8> buffers{};
@@ -8217,14 +8263,14 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      const auto target=targets.find(slot);
      if(target==targets.end()&&ref.kind==migoto::Ref::Null&&injectedDescriptorSlots.count(slot))continue;
      if(original&&gimiTextureSlot(slot)){
-      if(!strict&&target==targets.end())continue;
+      if(!completeBindings&&target==targets.end())continue;
       if(target!=targets.end()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
        if(gimiTextureSlot(entry.first))return false;
        const auto other=targets.find(entry.first);
        return other!=targets.end()&&other->second==target->second;
       }))continue;
      }
-     if(!strict&&original&&target==targets.end()&&(slot.rfind("ps-t",0)==0||slot.rfind("vs-t",0)==0))continue;
+     if(!completeBindings&&original&&target==targets.end()&&(slot.rfind("ps-t",0)==0||slot.rfind("vs-t",0)==0))continue;
      if(!original&&target==targets.end()&&(slot=="ps-t20"||slot=="ps-t21"||slot=="ps-t22"||slot=="ps-t23"))continue;
      reason=slot+"：没有可换绑的 Vulkan 槽位或资源";
      if(ownGeometry&&ref.kind==migoto::Ref::Mod){
@@ -8337,7 +8383,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(const auto alternative=program.linearAlternative.find(ref.resource);alternative!=program.linearAlternative.end()){
       const auto format=device.sampledFormats.find(sets[set]->images[binding].imageView);
       if(format==device.sampledFormats.end()){
-       if(strict)return {};
+       if(completeBindings)return {};
        continue;
       }
       if(!srgbSampled(format->second)){
@@ -8352,7 +8398,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      auto view=skinImage(device.upload,id);
      if(!view){
       reason=slot+"：GPU 资源尚未就绪";
-      if(strict)return {};
+      if(completeBindings)return {};
       waiting=true;continue;
      }
      auto& out=replacements[set][binding];
@@ -8398,30 +8444,65 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     noteUnsupportedIni(logic,profile,failure);
     result.passthrough=true;return;
    }
-   auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input,uint32_t drawCount,
-                       const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{},
-                       const std::shared_ptr<const customShader::RenderTarget>& target={}){
-    if(!input||plan.pipeline)return true;
-    const auto result=planTexFxDraw(cmd->second.first,device,bind,input,T().renderMods.at(profile),
-     [&](unsigned,const std::string& ref)->std::optional<unsigned>{
-      const auto asset=program.original->images.find(ref);
-      if(asset==program.original->images.end())return {};
-      const auto found=program.images.find(asset->second);
-      return found==program.images.end()||found->second.empty()?std::nullopt:std::optional<unsigned>(found->second.front()[0]);
-     },false,states,target,execution.attachments.empty(),drawCount);
-    if(result.pipeline){
-     plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
-     plan.transparency=result.transparency;
-     if(result.descriptor.replacement){plan.bindings.push_back(result.descriptor);}
-    }
-    return bool(result.pipeline);
-   };
    const auto image=[&](const std::string& name)->std::optional<unsigned>{
     const auto asset=program.original->images.find(name);
     if(asset==program.original->images.end())return {};
     const auto uploaded=program.images.find(asset->second);
     return uploaded==program.images.end()||uploaded->second.empty()?std::nullopt:
            std::optional<unsigned>(uploaded->second.front()[0]);
+   };
+   const auto effectImage=[&](unsigned,const std::string& ref){return image(ref);};
+   std::vector<std::shared_ptr<const TransparencyDraw>> texFxPlans(selected.texFxRequests.size());
+   std::vector<size_t> texFxPairedDraws(selected.texFxRequests.size());
+   std::array<TextureLayerPasses,2> texFxLayers;
+   const bool canScheduleTexFx=original&&!selected.texFxRequests.empty()&&execution.attachments.empty()&&
+    std::none_of(selected.draws.begin(),selected.draws.end(),[](const auto& draw){return draw.kind=="dispatch";});
+   if(canScheduleTexFx){
+    for(size_t i=0;i<selected.texFxRequests.size();++i){
+     const auto& request=selected.texFxRequests[i];
+     const auto& issued=request.draw;
+     if(!wantsTexFxLayers(issued.shaderRegex))continue;
+     if(!issued.shaderStack.empty()){
+      if(!request.pairedDraws){noteUnsupportedIni(logic,profile,issued.where+"：独立 TexFx 透明绘制无法替换当前 CustomShader 的图形阶段");}
+      continue;
+     }
+     const bool custom=independent(issued.bindings);
+     const auto replay=replayTexFxLayer(issued,draw,*program.original,command,bind,custom);
+     if(!replay||!replay->indexed||!replay->count||!replay->instances){
+      if(!request.pairedDraws){noteUnsupportedIni(logic,profile,issued.where+"：独立 TexFx 透明绘制的索引或实例范围无法确认");}
+      continue;
+     }
+     std::string warning;
+     auto bindings=resolveBindings(issued.bindings,*replay,custom,warning,request.beforeDraw,false,false,true);
+     if(!bindings){
+      if(!request.pairedDraws){noteUnsupportedIni(logic,profile,issued.where+"：独立 TexFx 透明绘制无法恢复资源绑定。"+warning);}
+      continue;
+     }
+     auto layer=planTexFxLayers(cmd->second.first,device,bind,issued.shaderRegex,T().renderMods.at(profile),effectImage,false);
+     if(!layer)continue;
+     layer->requestRecorded=std::make_shared<bool>(false);
+     bindings->transparency=layer;bindings->transparencyOnly=true;bindings->originalPipeline=bind.pipeline;
+     texFxPlans[i]=std::move(layer);
+     const size_t index=request.beforeDraw-(request.afterCaller?selected.preDraws:0);
+     texFxLayers[request.afterCaller].push_back({index,i,{*replay,std::move(*bindings),{}}});
+    }
+   }else if(original){
+    for(const auto& message:selected.texFxNotes){noteUnsupportedIni(logic,profile,message);}
+   }
+   auto applyRegex=[&](TextureDraw& plan,const migoto::ShaderRegexInputs& input,uint32_t drawCount,
+                       const std::vector<customShader::ShaderPtr>& states=std::vector<customShader::ShaderPtr>{},
+                       const std::shared_ptr<const customShader::RenderTarget>& target={}){
+    if(!input||plan.pipeline)return true;
+    const auto* layer=input.transparencyRequest?texFxPlans.at(*input.transparencyRequest).get():nullptr;
+    const auto result=planTexFxDraw(cmd->second.first,device,bind,input,T().renderMods.at(profile),effectImage,
+                                  false,states,target,execution.attachments.empty(),drawCount,layer);
+    if(result.pipeline){
+     plan.pipeline=result.pipeline;plan.originalPipeline=bind.pipeline;
+     plan.transparency=result.transparency;
+     if(layer&&result.transparency){++texFxPairedDraws.at(*input.transparencyRequest);}
+     if(result.descriptor.replacement){plan.bindings.push_back(result.descriptor);}
+    }
+    return bool(result.pipeline);
    };
    for(size_t i=0;i<selected.draws.size();i++){
     const auto& issued=selected.draws[i];
@@ -8520,6 +8601,13 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     }
     static_cast<TextureDraw&>(execution)=std::move(*caller);
    }else if(!original&&!program.loading){return;}
+   for(auto& phase:texFxLayers){
+    phase.erase(std::remove_if(phase.begin(),phase.end(),[&](const auto& layer){
+     return selected.texFxRequests[layer.request].pairedDraws!=texFxPairedDraws[layer.request];
+    }),phase.end());
+   }
+   insertTextureLayers(execution.before,texFxLayers[0]);
+   insertTextureLayers(execution.after,texFxLayers[1]);
    execution.attachments.pin(bind);
    if(logic.engine.persistDirty){
     auto values=logic.engine.persistent();
@@ -8546,7 +8634,9 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      }
     }
    }
-   if(strict||!execution.bindings.empty()||!execution.vertices.empty()||execution.index){result=std::move(execution);return;}
+   if(strict||!execution.before.empty()||!execution.after.empty()||!execution.bindings.empty()||!execution.vertices.empty()||execution.index){
+    result=std::move(execution);return;
+   }
   }
  });
  return planned;
@@ -8647,8 +8737,12 @@ void recordTexFxDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,c
  const auto center=slice(range.offset,range.count);
  const auto tail=range.offset+range.count;
  if(tail<draw.count&&uint64_t(draw.first)+tail>UINT32_MAX){recordRegexDraw(command,draw,plan.unpaired);return;}
- if(!recordTransparencyGeometry(command,center,plan)){recordRegexDraw(command,draw,plan.unpaired);return;}
- restoreBindings();
+ if(plan.requestRecorded){
+  if(!*plan.requestRecorded){recordRegexDraw(command,draw,plan.unpaired);return;}
+ }else{
+  if(!recordTransparencyGeometry(command,center,plan)){recordRegexDraw(command,draw,plan.unpaired);return;}
+  restoreBindings();
+ }
  if(range.offset){recordRegexDraw(command,slice(0,range.offset),plan.unpaired);}
  recordRegexDraw(command,center,plan.opaque);
  if(tail<draw.count){recordRegexDraw(command,slice(tail,draw.count-tail),plan.unpaired);}
@@ -8845,16 +8939,20 @@ void recordTexturePass(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  bindTextureDraw(command,plan,true);
  bindVertexOverrides(command,plan.vertices,true);
  if(plan.index){cmdBindIndexBuffer.load()(command,gpuHandle(plan.index->replacement),0,plan.index->replacementType);}
- if(plan.transparency){
+ bool didDraw=true;
+ if(plan.transparencyOnly){
+  didDraw=recordTransparencyGeometry(command,draw,*plan.transparency);
+  *plan.transparency->requestRecorded=didDraw;
+ }else if(plan.transparency){
   recordTexFxDraw(command,draw,*plan.transparency,[&]{bindTextureDraw(command,plan,true,0,false);});
  }else{recordRenderDraw(command,draw);}
  bindTextureDraw(command,plan,false);
  if(plan.index){restoreIndexBuffer(command,plan.index->original,plan.index->originalOffset,plan.index->originalType,
                                    plan.index->originalSize,plan.index->originalRange);}
  bindVertexOverrides(command,plan.vertices,false);
- if(plan.pipeline&&!standalone){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
+ if((plan.pipeline||plan.transparencyOnly)&&!standalone){tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);}
  plan.viewports.apply(command,false);
- if(!standalone){noteTextureDraw(command,plan);}
+ if(!standalone&&didDraw){noteTextureDraw(command,plan);}
 }
 void recordComputeDispatch(VkCommandBuffer command,const TextureExecution::Dispatch& pass,const TextureExecution::ComputeRestore& native){
  constexpr auto compute=VK_PIPELINE_BIND_POINT_COMPUTE;
@@ -9532,7 +9630,7 @@ void onFreeMemory(void* d,uint64_t m,const void* a){T().freedMemory(m);freeMemor
 void onCmdCopyBuffer(void* c,uint64_t src,uint64_t dst,uint32_t n,const ms::vkcap::Copy* r){if(r)T().copied(src,dst,r,n,reinterpret_cast<uintptr_t>(c));cmdCopyBuffer.load()(c,src,dst,n,r);}
 void onCmdBindIndexBuffer(void* c,uint64_t b,uint64_t o,int32_t type){T().indexBound(b,o,reinterpret_cast<uintptr_t>(c),type);
 #ifdef GIBOX_VK_TINT
- if(T().skinnedModel||T().allSkins)skinBoundIndex(static_cast<VkCommandBuffer>(c),reinterpret_cast<VkBuffer>(b),o,VkIndexType(type));
+ if(T().skinnedModel||T().allSkins||T().renderTextures)skinBoundIndex(static_cast<VkCommandBuffer>(c),reinterpret_cast<VkBuffer>(b),o,VkIndexType(type));
 #endif
  cmdBindIndexBuffer.load()(c,b,o,type);
 }

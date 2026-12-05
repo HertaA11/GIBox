@@ -305,10 +305,30 @@ static void texFxTransparencySpanTrial(){
  draws.clear();bind.deferred->transparency={};
  recordTexFxDraw(command,indexed,plan,[]{});
  assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
+ draws.clear();bind.deferred->transparency=plan.token;
+ auto request=std::make_shared<TransparencyDraw>(plan);
+ request->requestRecorded=std::make_shared<bool>(false);
+ TextureDraw independent;independent.transparencyOnly=true;independent.transparency=request;
+ independent.originalPipeline=plan.unpaired.pipeline;
+ TextureDraw ordinary;ordinary.pipeline=ordinary.originalPipeline=plan.unpaired.pipeline;
+ auto paired=ordinary;paired.transparency=request;paired.pipeline=plan.opaque.pipeline;
+ const ms::vkcap::RenderDraw different{true,9,4,60,7,-1};
+ std::vector<TextureExecution::Pass> passes;
+ passes.emplace_back(TextureExecution::Graphics{different,ordinary,{}});
+ passes.emplace_back(TextureExecution::Graphics{indexed,paired,{}});
+ TextureLayerPasses layers{{1,0,{{true,6,4,24,7,-1},independent,{}}}};
+ insertTextureLayers(passes,layers);
+ recordTexturePasses(command,passes,{},std::nullopt,true);
+ assert(*request->requestRecorded);
+ assert((draws==std::vector<std::array<int,6>>{{1008,9,4,60,-1,7},{1009,6,4,24,-1,7},{1008,3,4,21,-1,7},
+                                                  {1007,6,4,24,-1,7},{1008,3,4,30,-1,7}}));
+ draws.clear();*request->requestRecorded=false;
+ recordTexturePass(command,indexed,paired,true);
+ assert((draws==std::vector<std::array<int,6>>{{1008,12,4,21,-1,7}}));
  state.commands.erase(command);state.devices.erase(device);
  gpuCmdBeginRenderPass=begin;gpuCmdEndRenderPass=end;upCmdPipelineBarrier=barrier;
  tintCmdBindDescriptorSets=descriptor;tintCmdBindPipeline=pipelineCall;cmdDrawIndexed=drawCall;
- std::cout<<"Vulkan TexFx range: PASS (paired subrange, instances, signed base and original coverage fallback)\n";
+ std::cout<<"Vulkan TexFx range: PASS (ordered independent request, paired subrange, no duplicate layer and original coverage fallback)\n";
 }
 static void shaderCaptureTrial(){
  auto& tracker=ms::vkcap::tracker();
@@ -1220,6 +1240,7 @@ global persist $changed = 0
 [ResourceOutline]
 [ResourceAlias]
 [ResourceCallerIB]
+[ResourceIndependentIB]
 [TextureOverrideA]
 hash = 11223344
 handling = skip
@@ -1333,6 +1354,18 @@ ib = ResourceIB
 $\TexFx\alpha = 0.375
 run = CommandList\TexFx\T
 drawindexed = 3, 0, 0
+[TextureOverrideIndependentLayer]
+hash = 1122334e
+handling = skip
+ib = ResourceIndependentIB
+ps-t69 = ResourceMask
+ps-t0 = ResourceOutline
+run = CommandList\TexFx\BFT.E
+run = CommandList\TexFx\T
+ib = ResourceIB
+ps-t69 = null
+ps-t0 = null
+drawindexed = 3, 0, 0
 [TextureOverrideRejected]
 hash = 11223348
 handling = skip
@@ -1376,6 +1409,7 @@ drawindexed = 3, 0, 0
    assert(packed.effects[i].textures==raw.draws[i].shaderRegex.textures);
    assert(packed.effects[i].transparency==raw.draws[i].shaderRegex.transparency);
    assert(packed.effects[i].backFace==raw.draws[i].shaderRegex.backFace);
+   assert(packed.effects[i].transparencyRequest==raw.draws[i].shaderRegex.transparencyRequest);
    const auto span=packed.effects[i].transparencySpan,other=raw.draws[i].shaderRegex.transparencySpan;
    assert(bool(span)==bool(other));
    if(span){assert(span->offset==other->offset&&span->count==other->count);}
@@ -1429,6 +1463,21 @@ drawindexed = 3, 0, 0
   assert(!range.effects[1].transparency&&!range.effects[2].transparency);
   const auto shader=draw(0x1122334d,false);
   assert(shader.total==1&&shader.effects[0].transparency&&shader.effects[0].params[3]==0.375f);
+ }
+ {
+  const auto actual=observed(0x1122334e,false);
+  const auto raw=engine.draw(actual);
+  assert(!raw.unsupported&&raw.skip&&raw.draws.size()==1&&raw.texFxRequests.size()==1);
+  assert(!raw.draws[0].shaderRegex.transparency&&raw.draws[0].bindings.at("ib")==migoto::Ref::mod("resourceib"));
+  const auto& request=raw.texFxRequests.front();
+  assert(request.beforeDraw==0&&!request.afterCaller&&!request.pairedDraws);
+  assert(request.draw.shaderRegex.backFace&&request.draw.shaderRegex.textures[0]==migoto::Ref::mod("resourcemask"));
+  assert(request.draw.bindings.at("ps-t0")==migoto::Ref::mod("resourceoutline"));
+  TextureProgram::Original assets;
+  auto index=std::make_shared<IniGeometry>();index->indexWidth=2;index->bytes.resize(72);
+  assets.buffers.emplace("resourceindependentib",index);
+  const auto range=replayTexFxLayer(request.draw,{true,3,1,5,0,-1},assets,{},TintCmd{},true);
+  assert(range&&range->indexed&&range->count==36&&range->first==0&&range->baseVertex==0);
  }
  const auto rejected=observed(0x11223348,true);
  {
