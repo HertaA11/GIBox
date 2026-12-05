@@ -124,6 +124,7 @@ struct DrawInfo {
  std::vector<std::string> checks;
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
  bool live=false;
+ bool presentGraphics=false;
  bool shaderParams=false;
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
@@ -861,7 +862,8 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
-   if(!slot||copies()||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
+   const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&options=="set_viewport";
+   if(!slot||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
     resourceUnsupported(s,where,"Vulkan 输出槽位需要有效的附件引用或 null");return;
    }
    bindOutput(s,*slot,r,where);
@@ -964,7 +966,8 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
-  if(std::any_of(d.bindings.begin(),d.bindings.end(),[](const auto& binding){return binding.second.kind==Ref::Attachment;})){
+  if((s.draw&&s.draw->presentGraphics)||
+     std::any_of(d.bindings.begin(),d.bindings.end(),[](const auto& binding){return binding.second.kind==Ref::Attachment;})){
    d.outputs=s.outputs;
   }
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}

@@ -376,7 +376,8 @@ struct RenderTargetLayout {
  Attachments formats;
  VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
  bool detached=false;
- auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples,detached);}
+ std::array<uint32_t,2> standaloneExtent{};
+ auto key()const{return std::tie(formats.color,formats.depth,formats.stencil,samples,detached,standaloneExtent);}
  bool operator<(const RenderTargetLayout& other)const{return key()<other.key();}
 };
 struct RenderTarget {
@@ -731,7 +732,8 @@ inline void validateIndependentColor(const RenderTargetLayout& target,const Inte
  }
 }
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
-                      const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr){
+                      const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr,
+                      bool standalone=false){
  try{
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
   const Stage* vertex=nullptr;
@@ -871,6 +873,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     }
    }
   }
+  if(standalone){require(vertex&&fragment&&!regexEffect,"Present 需要完整的自定义 VS 和 PS");}
   if(target&&!independentBlend){
    for(auto& entry:blends){
     if(entry.blendEnable)continue;
@@ -944,8 +947,10 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    fragment=&patched;
   }
   if(vertex||fragment||target){
-   const auto& oldVS=game.stages[0].bindings();
-   const auto& oldPS=game.stages[1].bindings();
+   Interface standaloneInterface;
+   if(standalone){standaloneInterface.capabilities.insert(SpvCapabilityShader);}
+   const auto& oldVS=standalone?standaloneInterface:game.stages[0].bindings();
+   const auto& oldPS=standalone?standaloneInterface:game.stages[1].bindings();
    if(vertex){
     require(subset(vertex->bindings.input,oldVS.input),"VS 输入与原始顶点布局不兼容");
     checkBindings(vertex->bindings,oldVS,VK_SHADER_STAGE_VERTEX_BIT,appendSet,extra);
@@ -965,12 +970,14 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    Variant setup{};
    ~LayoutOwner(){release(device,api,setup);}
   } added{device,api};
-  if(!extra.empty()){
-   if(api.descriptorGuard)throw std::runtime_error(api.descriptorGuard);
-   require(game.layout&&physical&&api.properties&&api.createSetLayout&&api.destroySetLayout&&api.createLayout&&api.destroyLayout,
+  if(standalone||!extra.empty()){
+   if(api.descriptorGuard&&!extra.empty())throw std::runtime_error(api.descriptorGuard);
+   require(game.layout&&physical&&api.properties&&api.createLayout&&api.destroyLayout&&
+           (extra.empty()||(api.createSetLayout&&api.destroySetLayout)),
            "缺少可重建的原始 PipelineLayout");
    VkPhysicalDeviceProperties properties{};api.properties(physical,&properties);
-   require(appendSet<8&&appendSet<properties.limits.maxBoundDescriptorSets&&extra.size()<=12,"新增描述符数量超过支持范围");
+   require(extra.empty()||(appendSet<8&&appendSet<properties.limits.maxBoundDescriptorSets&&extra.size()<=12),
+           "新增描述符数量超过支持范围");
    std::vector<VkDescriptorSetLayoutBinding> bindings;
    std::vector<VkDescriptorSetLayout> layouts;
    for(const auto& set:game.layout->sets){
@@ -981,11 +988,13 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     bindings.push_back({binding,desc.resource.type,1,desc.stages,nullptr});
     added.setup.extra.push_back(desc);
    }
-   validateDescriptorLimits(*game.layout,bindings,properties.limits);
-   const VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,
-                                                 uint32_t(bindings.size()),bindings.data()};
-   require(api.createSetLayout(device,&setInfo,nullptr,&added.setup.setLayout)==VK_SUCCESS,"无法创建自定义 DescriptorSetLayout");
-   layouts.push_back(added.setup.setLayout);
+   if(!bindings.empty()){
+    validateDescriptorLimits(*game.layout,bindings,properties.limits);
+    const VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,
+                                                  uint32_t(bindings.size()),bindings.data()};
+    require(api.createSetLayout(device,&setInfo,nullptr,&added.setup.setLayout)==VK_SUCCESS,"无法创建自定义 DescriptorSetLayout");
+    layouts.push_back(added.setup.setLayout);
+   }
    const VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,uint32_t(layouts.size()),layouts.data(),
                                                  uint32_t(game.layout->push.size()),game.layout->push.data()};
    require(api.createLayout(device,&layoutInfo,nullptr,&added.setup.layout)==VK_SUCCESS,"无法创建自定义 PipelineLayout");
@@ -1062,5 +1071,34 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   if(result){api.destroyPipeline(device,result,nullptr);}
   return {{}, "Vulkan 创建兼容管线失败 "+std::to_string(status)};
  }catch(const std::exception& ex){return {{},ex.what()};}
+}
+inline Variant createPresentGraphics(VkDevice device,VkPhysicalDevice physical,const std::vector<ShaderPtr>& stack,
+                                     const BuildApi& api,const RenderTarget& target){
+ const auto [width,height]=target.layout.standaloneExtent;
+ if(!width||!height||target.layout.formats.color.size()!=1)return {{},"Present 缺少可验证的交换链视口"};
+ Graphics graphics;
+ graphics.state.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+ graphics.state.basePipelineIndex=-1;
+ graphics.layout=std::make_shared<const PipelineLayout>();
+ graphics.attachments=target.layout.formats;
+ for(unsigned i=0;i<graphics.stages.size();++i){
+  auto& stage=graphics.stages[i].state;
+  stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stage.stage=i?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_VERTEX_BIT;
+ }
+ graphics.vertex.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+ graphics.assembly.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+ graphics.assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+ graphics.viewport.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+ graphics.viewport.viewportCount=graphics.viewport.scissorCount=1;
+ graphics.viewports={{0,0,float(width),float(height),0,1}};
+ graphics.scissors={{{0,0},{width,height}}};
+ graphics.raster.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+ graphics.raster.frontFace=VK_FRONT_FACE_CLOCKWISE;
+ graphics.raster.lineWidth=1;
+ graphics.samples.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+ graphics.samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ graphics.blend.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+ return create(device,physical,false,graphics,stack,api,&target,true);
 }
 }

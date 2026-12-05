@@ -955,6 +955,31 @@ post $post = $count
  CHECK_EQ(var(e,"$post"),1.f);
  CHECK(e.persistDirty&&e.customResources.at("resourcesaved")==back);
  CHECK_EQ(e.frameNumber,uint64_t(1));
+
+ Engine overlay;
+ overlay.load({{"",R"ini(
+[Present]
+o0 = set_viewport bb
+x70 = 1
+run = CustomShaderComposite
+clear = bb 0 0 1 1
+x70 = 2
+run = CustomShaderComposite
+[CustomShaderComposite]
+draw = 3, 0
+)ini"}},true);
+ overlay.start();
+ {
+  DrawUndo undo;
+  CHECK(overlay.planPresentPre(info,undo).unsupported);
+ }
+ info.presentGraphics=true;info.shaderParams=true;
+ DrawUndo undo;
+ const auto composite=overlay.planPresentPre(info,undo);
+ CHECK(!composite.unsupported&&composite.preDraws==2&&composite.clears.size()==1);
+ CHECK(composite.draws[0].outputs.at(0)==back&&composite.draws[1].outputs.at(0)==back);
+ CHECK(composite.draws[0].shaderParams.at({70,'x'})==1&&composite.draws[1].shaderParams.at({70,'x'})==2);
+ CHECK_EQ(composite.clears[0].beforeDraw,size_t(1));
 }
 
 static void timing(){
