@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "migoto/engine.hpp"
-#include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace ms {
@@ -33,14 +34,21 @@ struct UiPointer {
  }
 };
 
+struct UiRect {
+ float left,top,right,bottom;
+ bool contains(float x,float y)const{return x>=left&&x<right&&y>=top&&y<bottom;}
+};
+
 class UiInput {
  struct Edge {uint64_t number;double time;migoto::Buttons buttons;bool reset=false;};
  std::mutex mutex;
  std::deque<Edge> recent;
  migoto::Buttons buttons;
  UiPointer pointer;
+ std::vector<UiRect> regions;
  uint64_t sequence=0;
  uint64_t focus=0;
+ uint64_t viewport=0;
  static constexpr size_t capacity=128;
  static double clock(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
  void remember(bool reset=false){
@@ -48,6 +56,7 @@ class UiInput {
   recent.push_back({++sequence,clock(),buttons,reset});
  }
 public:
+ struct Layout {uint64_t focus=0,viewport=0;};
  struct Frame {
   UiPointer pointer;
   std::vector<Edge> changes;
@@ -60,10 +69,13 @@ public:
    engine.physicalInput(held,time);
   }
  };
- std::atomic<bool> capture{false};
- void captureIfCurrent(uint64_t epoch,bool active){
+ void captureIfCurrent(Layout layout,std::vector<UiRect> drawn){
   std::lock_guard<std::mutex> lock(mutex);
-  if(!active||epoch==focus){capture.store(active,std::memory_order_release);}
+  if(layout.focus==focus&&layout.viewport==viewport){regions=std::move(drawn);}
+ }
+ void clearCapture(){
+  std::lock_guard<std::mutex> lock(mutex);
+  regions.clear();
  }
  void key(unsigned code,bool pressed){
   if(!code||code>=buttons.size())return;
@@ -72,23 +84,27 @@ public:
  }
  void window(unsigned width,unsigned height){
   std::lock_guard<std::mutex> lock(mutex);
-  if(pointer.width!=width||pointer.height!=height){pointer.valid=false;}
+  if(pointer.width!=width||pointer.height!=height){++viewport;pointer.valid=false;regions.clear();}
   pointer.width=width;pointer.height=height;
  }
- void motion(float sx,float sy,float x,float y,bool mouse,bool visible){
-  if(!std::isfinite(sx)||!std::isfinite(sy)||!std::isfinite(x)||!std::isfinite(y))return;
+ bool motion(float sx,float sy,float x,float y,bool mouse,bool visible){
+  if(!std::isfinite(sx)||!std::isfinite(sy)||!std::isfinite(x)||!std::isfinite(y))return false;
   std::lock_guard<std::mutex> lock(mutex);
   pointer.screenX=sx;pointer.screenY=sy;pointer.x=x;pointer.y=y;
   pointer.valid=true;pointer.mouse=mouse;pointer.visible=visible;
+  if(!pointer.width||!pointer.height||regions.empty())return false;
+  return std::any_of(regions.begin(),regions.end(),[&](const auto& area){
+   return area.contains(x/float(pointer.width),y/float(pointer.height));
+  });
  }
  void reset(){
   std::lock_guard<std::mutex> lock(mutex);
   ++focus;pointer.valid=false;buttons.reset();remember(true);
-  capture.store(false,std::memory_order_release);
+  regions.clear();
  }
- UiPointer position(uint64_t& epoch){
+ UiPointer position(Layout& layout){
   std::lock_guard<std::mutex> lock(mutex);
-  epoch=focus;
+  layout={focus,viewport};
   return pointer;
  }
  Frame frame(uint64_t& seen){

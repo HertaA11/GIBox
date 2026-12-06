@@ -23,14 +23,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIE
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(JNIEnv*,jclass,jint width,jint height){
  ms::uiInput().window(unsigned(std::max(0,width)),unsigned(std::max(0,height)));
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
-                                                                              jboolean mouse,jboolean visible){
- ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE);
+extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
+                                                                                  jboolean mouse,jboolean visible){
+ return ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputReset(JNIEnv*,jclass){ms::uiInput().reset();}
-extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputCaptured(JNIEnv*,jclass){
- return ms::uiInput().capture.load(std::memory_order_acquire)?JNI_TRUE:JNI_FALSE;
-}
 
 namespace {
 std::atomic<bool> started{false};std::unique_ptr<ms::Runtime> runtime;

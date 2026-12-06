@@ -1078,7 +1078,8 @@ static void physicalInput(){
   "[KeyDelayed]\nkey = VK_F10\ndelay = 100\n$saved = 1\n";
  auto engine=loaded({{"",ini}}), unity=loaded({{"",ini}});
  ms::UiInput input;
- uint64_t seen=0,unitySeen=0,focus=0;
+ uint64_t seen=0,unitySeen=0;
+ ms::UiInput::Layout layout;
  const auto frame=[&](Engine& e,uint64_t& revision,double seconds){
   const auto current=input.frame(revision);
   current.pointer.apply(e,1920,1080);current.dispatch(e);e.frame(seconds);
@@ -1093,10 +1094,11 @@ static void physicalInput(){
  CHECK_EQ(engine.host["res_width"],1920.f);CHECK_EQ(engine.host["cursor_showing"],1.f);
  input.key('H',true);frame(engine,seen,0.01);frame(engine,seen,0.02);CHECK_EQ(var(engine,"$style"),1.f);
  input.key('H',false);input.key(5,true);input.key(5,false);frame(engine,seen,0.03);CHECK_EQ(var(engine,"$style"),0.f);
- input.position(focus);input.captureIfCurrent(focus,true);CHECK(input.capture.load());
- input.motion(604,444,580,420,false,false);
+ input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});
+ CHECK(!input.motion(384,294,360,270,false,false));
+ CHECK(input.motion(604,444,580,420,false,false));
  input.key(1,true);frame(engine,seen,0.04);CHECK_EQ(var(engine,"$drag"),1.f);CHECK_EQ(engine.host["cursor_showing"],0.f);
- input.motion(744,444,720,420,false,false);
+ CHECK(!input.motion(744,444,720,420,false,false));
  frame(engine,seen,0.045);CHECK_EQ(var(engine,"$slider"),0.75f);
  input.key(1,false);
  frame(engine,seen,0.046);
@@ -1104,10 +1106,14 @@ static void physicalInput(){
  frame(engine,seen,0.047);CHECK_EQ(var(engine,"$slider"),0.75f);
  input.key(1,true);
  frame(engine,seen,0.048);CHECK_EQ(var(engine,"$drag"),1.f);
- input.reset();input.captureIfCurrent(focus,true);frame(engine,seen,0.05);
- CHECK_EQ(var(engine,"$drag"),0.f);CHECK(!input.capture.load());CHECK(!engine.host.count("cursor_x"));
+ input.reset();input.captureIfCurrent(layout,{{0.f,0.f,1.f,1.f}});frame(engine,seen,0.05);
+ CHECK_EQ(var(engine,"$drag"),0.f);CHECK(!engine.host.count("cursor_x"));
+ CHECK(!input.motion(604,444,580,420,false,false));
  input.motion(384,294,360,270,true,true);
+ input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});
  input.window(1920,1080);frame(engine,seen,0.06);CHECK(!engine.host.count("cursor_x"));
+ input.captureIfCurrent(layout,{{0.f,0.f,1.f,1.f}});
+ CHECK(!input.motion(604,444,580,420,false,false));
  Buttons buttons;buttons.set(121);
  engine.physicalInput(buttons,10);engine.frame(10);CHECK_EQ(var(engine,"$saved"),0.f);
  engine.physicalInput(buttons,10.2);engine.frame(10.2);CHECK_EQ(var(engine,"$saved"),1.f);

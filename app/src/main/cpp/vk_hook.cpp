@@ -649,6 +649,7 @@ struct TextureUpload {
  uint64_t version=0,clock=0,readVersion=0,nextAttempt=0,meshDemand=0;
  UploadPixels decoded;
  std::set<unsigned> requested,warm,protectedWarm,unavailable,overBudget;
+ std::set<unsigned> presentWarm;
  std::vector<unsigned> readingIds;
  std::future<UploadPixels> reading;
 };
@@ -950,6 +951,7 @@ struct SharedSkin {
  std::shared_ptr<const ModelShaderStates> modelStates;
  std::shared_ptr<const ShaderResourceAssets> shaderAssets;
  std::map<std::string,unsigned> shaderImages;
+ std::vector<unsigned> presentImages;
  std::optional<ms::Assignment> frameState;
  std::set<unsigned> frameEffectImages;
  size_t animationFrame=0;
@@ -1076,7 +1078,7 @@ struct ShaderPipelines {
   TextureGpu gpu;
   SkinBuffer staging;
   std::shared_ptr<const void> lease;
-  uint64_t used=0,retryAt=0;
+  uint64_t usedFrame=0,retryAt=0;
  };
  std::map<unsigned,ParamImage> parameterImages;
  std::set<unsigned> parameterImageRequests;
@@ -1403,7 +1405,7 @@ void refreshWarmSelection(TintDevice& dev){
  if(!dev.warmDirty&&skins==dev.warmedSkins&&textures==dev.warmedTextures&&choices==dev.warmedChoices&&fit==dev.warmedFit)return;
  dev.warmDirty=false;
  dev.warmedSkins=skins;dev.warmedTextures=textures;dev.warmedChoices=choices;dev.warmedFit=fit;
- dev.upload.warm.clear();dev.upload.protectedWarm.clear();dev.skinPreload.clear();
+ dev.upload.warm.clear();dev.upload.protectedWarm.clear();dev.upload.presentWarm.clear();dev.skinPreload.clear();
  dev.warmIniBuffers.clear();
  for(auto id:*textures){if(id<texturePrograms.size()){queueIniBuffers(texturePrograms[id],dev,dev.warmIniBuffers);}}
  auto geometry=skinBytes(dev)+dev.temporaryImageBytes;
@@ -1421,10 +1423,15 @@ void refreshWarmSelection(TintDevice& dev){
  };
  struct ModelWork {Profiles profiles;std::set<unsigned> images;};
  std::map<std::string,ModelWork> models;
+ std::map<std::string,std::set<unsigned>> present;
  for(unsigned profile:*skins){
   if(profile>=dev.skin.profiles.size()||profile>=sharedSkins.size())continue;
   const auto& skin=sharedSkins[profile];
   if(skin.shaderAssets){queueIniBuffers(*skin.shaderAssets,dev,dev.warmIniBuffers);}
+  if(!skin.presentImages.empty()){
+   auto& images=present[T().skinMods[profile]];
+   images.insert(skin.presentImages.begin(),skin.presentImages.end());
+  }
   const auto& mesh=*skin.mesh;
   if(!dev.skin.profiles[profile].ready){
    dev.skinPreload.insert(profile);
@@ -1453,12 +1460,21 @@ void refreshWarmSelection(TintDevice& dev){
  report(oversizedTextures,dev.oversizedTextures,T().renderMods);
  dev.oversizedSkins.swap(oversizedSkins);dev.oversizedTextures.swap(oversizedTextures);
  dev.upload.overBudget.clear();
- for(auto id:blocked){
-  if(!allowed.count(id)){dev.upload.requested.erase(id);dev.upload.overBudget.insert(id);}
- }
  // Fit complete working sets under the shared GPU budget. A large pack must not leave several smaller ones cold.
  std::stable_sort(workingSets.begin(),workingSets.end(),[](const auto& a,const auto& b){return a.first<b.first;});
  auto budget=std::min(maxResidentSkinTextures,geometry<gpuBudget?gpuBudget-geometry:0);
+ for(const auto& [name,images]:present){
+  const auto bytes=missingWarmBytes(dev.upload,images);
+  if(bytes>budget)continue;
+  for(auto id:images){queueWarmImage(dev.upload,id);}
+  dev.upload.presentWarm.insert(images.begin(),images.end());
+  budget-=bytes;
+ }
+ for(auto id:blocked){
+  if(!allowed.count(id)&&!dev.upload.presentWarm.count(id)){
+   dev.upload.requested.erase(id);dev.upload.overBudget.insert(id);
+  }
+ }
  for(const auto& group:workingSets){
   const auto bytes=missingWarmBytes(dev.upload,group.second);
   if(bytes>budget)continue;
@@ -2009,16 +2025,21 @@ void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_
  for(auto id:u.protectedWarm){
   if(id<u.images.size()&&u.images[id].view){warm.insert(u.images[id].view);}
  }
+ std::set<VkImageView> present;
+ for(auto id:u.presentWarm){
+  if(id<u.images.size()&&u.images[id].view){present.insert(u.images[id].view);}
+ }
+ const auto priority=[&](VkImageView view){return present.count(view)?2:warm.count(view)?1:0;};
  for(;;){
   const bool pressure=u.imageBytes>limit||demand>limit-u.imageBytes;
   if(!pressure&&!idle)return;
   auto victim=u.resident.end();
   for(auto it=u.resident.begin();it!=u.resident.end();++it){
    if(pinned.count(it->second.gpu.view))continue;
-   const bool protectedImage=warm.count(it->second.gpu.view)!=0;
+   const auto protectedImage=priority(it->second.gpu.view);
    if(!pressure&&(protectedImage||u.clock-it->second.used<300))continue;
    if(victim==u.resident.end()||std::make_pair(protectedImage,it->second.used)<
-      std::make_pair(warm.count(victim->second.gpu.view)!=0,victim->second.used)){victim=it;}
+      std::make_pair(priority(victim->second.gpu.view),victim->second.used)){victim=it;}
   }
   if(victim==u.resident.end())return;
   const auto& image=victim->second.gpu;
@@ -2098,7 +2119,7 @@ void serviceParameterImage(VkDevice device,VkQueue queue,uint32_t family,TintDev
  const auto request=shader.parameterImageRequests.extract(shader.parameterImageRequests.begin());
  const auto width=request.value();
  auto& image=shader.parameterImages.at(width);
- if(upload.clock-image.used>120)return;
+ if(dev.renderFrame-image.usedFrame>120)return;
  image.retryAt=upload.clock+8;
  constexpr auto format=VK_FORMAT_R32G32B32A32_SFLOAT;
  VkImageFormatProperties properties{};
@@ -2130,7 +2151,7 @@ void collectParameterImages(VkDevice device,TintDevice& dev){
  auto& shader=dev.shaders;
  for(auto it=shader.parameterImages.begin();it!=shader.parameterImages.end();){
   auto& image=it->second;
-  if(image.lease.use_count()>1||shader.parameterImageRequests.count(it->first)||dev.upload.clock-image.used<120){
+  if(image.lease.use_count()>1||shader.parameterImageRequests.count(it->first)||dev.renderFrame-image.usedFrame<120){
    ++it;continue;
   }
   releaseParameterImage(device,dev,image);it=shader.parameterImages.erase(it);
@@ -2511,7 +2532,11 @@ void serviceSkinImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice&
  std::vector<SkinImage> inputs;
  std::set<ImageKey> inBatch;
  uint64_t bytes=0;
- auto& waiting=u.requested.empty()?u.warm:u.requested;
+ std::set<unsigned> present;
+ for(auto id:u.presentWarm){
+  if(u.requested.count(id)||u.warm.count(id)){present.insert(id);}
+ }
+ auto& waiting=present.empty()?(u.requested.empty()?u.warm:u.requested):present;
  for(auto at=waiting.begin();at!=waiting.end();){
   const auto id=*at;
   if(auto cached=u.resident.find(u.imageKeys[id]);cached!=u.resident.end()){
@@ -2523,6 +2548,7 @@ void serviceSkinImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice&
    if(bytes&&bytes+size>skinTextureBatch)break;
    bytes+=size;inputs.push_back(u.assets[id]);u.readingIds.push_back(id);
   }else{++at;continue;}
+  if(!present.empty()){u.warm.erase(id);u.requested.erase(id);}
   at=waiting.erase(at);
  }
  if(inputs.empty())return;
@@ -3079,8 +3105,16 @@ void serviceUploads(VkQueue queue){
     collectCompositionUniforms(d,dev);
    }
    serviceResumedPasses(d,dev);
-   serviceTemporaryBuffers(d,queue,family,dev,pins);
    serviceParameterImage(d,queue,family,dev);
+   const bool warmingPresent=std::any_of(u.presentWarm.begin(),u.presentWarm.end(),[&](auto id){
+    return !u.images[id].view&&!u.unavailable.count(id);
+   });
+   if(warmingPresent){
+    const auto used=skinBytes(dev)+dev.temporaryImageBytes;
+    const auto free=used<gpuBudget?gpuBudget-used:0;
+    serviceSkinImages(d,queue,family,dev,pins,std::min(maxResidentSkinTextures,free>u.meshDemand?free-u.meshDemand:0));
+   }
+   serviceTemporaryBuffers(d,queue,family,dev,pins);
    serviceCompositionUniform(d,dev);
    serviceTemporaryImages(d,queue,family,dev,pins);
    if(staging){serviceStagedCatalog(d,it->second);}
@@ -3110,7 +3144,7 @@ void serviceUploads(VkQueue queue){
    for(unsigned profile:selectedProfiles(textured,*std::atomic_load(&T().activeRenderMods))){
     if(!it->second.oversizedTextures.count(profile)){for(auto id:selectedRenderImages(profile)){skinImage(u,id);}}
    }
-   serviceSkinImages(d,queue,family,it->second,pins,limit);
+   if(!warmingPresent){serviceSkinImages(d,queue,family,it->second,pins,limit);}
    T().gpuTextureBytes.store(u.imageBytes+dev.temporaryImageBytes,std::memory_order_relaxed);
    T().gpuGeometryBytes.store(mesh,std::memory_order_relaxed);
    T().gpuDescriptorSets.store(it->second.allocated+it->second.skin.allocated,std::memory_order_relaxed);
@@ -5071,8 +5105,8 @@ struct PresentFrame {
  std::vector<const migoto::Engine*> handled;
  VkDevice device{};
  VkFence submitted{};
- bool interactive=false;
- uint64_t inputFocus=0;
+ std::vector<ms::UiRect> inputRegions;
+ ms::UiInput::Layout inputLayout;
  ::VkResult error=VK_SUCCESS;
  bool ran(const migoto::Engine& engine)const{
   return std::find(handled.begin(),handled.end(),&engine)!=handled.end();
@@ -5089,10 +5123,12 @@ std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles&
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
- const auto pre=runPresentPre(queue,info);
- if(pre.error!=VK_SUCCESS){ms::uiInput().captureIfCurrent(0,false);return pre.error;}
+ auto pre=runPresentPre(queue,info);
+ if(pre.error!=VK_SUCCESS){ms::uiInput().clearCapture();return pre.error;}
  const auto result=logicQueuePresent.load()(queue,info);
- ms::uiInput().captureIfCurrent(pre.inputFocus,pre.interactive&&(result==VK_SUCCESS||result==VK_SUBOPTIMAL_KHR));
+ if(result==VK_SUCCESS||result==VK_SUBOPTIMAL_KHR){
+  ms::uiInput().captureIfCurrent(pre.inputLayout,std::move(pre.inputRegions));
+ }else{ms::uiInput().clearCapture();}
  if(pre.submitted&&result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR&&result!=VK_ERROR_DEVICE_LOST){
   // If Present fails before enqueuing, the game may retire the original producer's semaphore immediately.
   upWaitForFences.load()(pre.device,1,&pre.submitted,VK_TRUE,UINT64_MAX);
@@ -7047,7 +7083,7 @@ bool bindIniParams(TintDevice& device,TintCmd& command,const migoto::IssuedDraw&
   reason="Vulkan IniParams 图像缓存暂满";return false;
  }
  auto& image=shader.parameterImages[width];
- image.used=device.upload.clock;
+ image.usedFrame=device.renderFrame;
  if(!image.gpu.view){
   if(image.retryAt<=device.upload.clock){shader.parameterImageRequests.insert(width);}
   reason="Vulkan IniParams 图像正在准备";return false;
@@ -7658,6 +7694,7 @@ void retirePresentCommands(VkDevice device,TintDevice& dev){
 struct PresentBatch {
  AttachmentOperations attachments;
  std::vector<TextureExecution::Pass> draws;
+ std::vector<ms::UiRect> inputRegions;
  std::optional<TextureExecution::ComputeRestore> compute;
  TintCmd pins;
 };
@@ -7666,6 +7703,25 @@ struct PresentAssets {
  std::function<customShader::ShaderPtr(const std::string&)> shader{};
  std::function<std::optional<unsigned>(const std::string&)> image{};
 };
+std::optional<ms::UiRect> presentUiRect(const migoto::IssuedDraw& call,VkExtent2D extent){
+ const auto param=[&](int row,char lane){
+  const auto at=call.shaderParams.find({row,lane});
+  return at==call.shaderParams.end()?0.f:at->second;
+ };
+ // NuraThings Public Draw's UIElement uses normalized offset and size in row 87.
+ const auto x=param(87,'z'),y=param(87,'w'),w=param(87,'x'),h=param(87,'y');
+ if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(x+w)||!std::isfinite(y+h))return {};
+ ms::UiRect rect{std::max(0.f,std::min(x,x+w)),std::max(0.f,std::min(y,y+h)),
+                 std::min(1.f,std::max(x,x+w)),std::min(1.f,std::max(y,y+h))};
+ if(param(136,'x')==69.f&&extent.width&&extent.height){
+  rect.left=std::max(rect.left,param(88,'x')/float(extent.width));
+  rect.top=std::max(rect.top,param(88,'y')/float(extent.height));
+  rect.right=std::min(rect.right,param(88,'z')/float(extent.width));
+  rect.bottom=std::min(rect.bottom,param(88,'w')/float(extent.height));
+ }
+ if(rect.left>=rect.right||rect.top>=rect.bottom)return {};
+ return rect;
+}
 template<class Image>
 bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,const ShaderResourceAssets& assets,Image image,
                            ShaderPipelines::Cached& pipe,std::map<std::string,migoto::Ref>& remaining,
@@ -7675,7 +7731,7 @@ void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecut
                          const std::vector<TimedAttachmentOperation>& operations,
                          const std::optional<TextureExecution::ComputeRestore>& native,bool standalone=false);
 std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentImage& target,const PresentAssets& assets,
-                                const migoto::DrawResult& planned,PresentBatch& batch){
+                                const migoto::DrawResult& planned,PresentBatch& batch,const customShader::Shader* uiElement){
  if(!gpuCmdDraw.load()||!tintCmdBindPipeline.load()||!assets.shader)return "Present 缺少独立图形绘制接口";
  const auto& state=target.state;
  batch.pins.pool=state.pool;
@@ -7706,13 +7762,14 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
    return where+"Present 只可绘制到当前交换链颜色附件";
   }
   std::vector<customShader::ShaderPtr> stack;
+  customShader::StagePtr vertex,fragment;
   VkShaderStageFlags disabled=0;
   for(const auto& name:call.shaderStack){
    const auto shader=assets.shader(name);
    if(!shader)return where+"找不到 "+name;
    disabled|=shader->disabledStages;
-   if(shader->vertex){disabled&=~VK_SHADER_STAGE_VERTEX_BIT;}
-   if(shader->fragment){disabled&=~VK_SHADER_STAGE_FRAGMENT_BIT;}
+   if(shader->vertex){disabled&=~VK_SHADER_STAGE_VERTEX_BIT;vertex=shader->vertex;}
+   if(shader->fragment){disabled&=~VK_SHADER_STAGE_FRAGMENT_BIT;fragment=shader->fragment;}
    stack.push_back(shader);
   }
   if(stack.empty()||(disabled&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))){
@@ -7735,6 +7792,9 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   batch.pins.pinPipeline(bindings.pipeline);
   std::optional<AttachmentTransferScope> params;
   if(bindings.parameters){params=AttachmentTransferScope{state.targets.framebuffer,state.targets.area,pass};}
+  if(uiElement&&vertex&&fragment&&vertex==uiElement->vertex&&fragment==uiElement->fragment&&args->first==0&&args->count==4){
+   if(const auto region=presentUiRect(call,state.targets.area.extent)){batch.inputRegions.push_back(*region);}
+  }
   batch.draws.emplace_back(TextureExecution::Graphics{
    {false,args->count,args->instances,args->first,args->firstInstance,0},std::move(bindings),std::move(params)});
  }
@@ -7777,6 +7837,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
  PresentFrame frame;
+ const auto pointer=ms::uiInput().position(frame.inputLayout);
  if(!T().routesReady.load(std::memory_order_acquire))return frame;
  std::shared_lock<std::shared_mutex> registry(T().registryMutex);
  tintObserve([&](auto& state){
@@ -7795,11 +7856,15 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   frame.device=device;
   frame.version=T().registryVersion;
   frame.seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-dev.logicEpoch).count();
-  const auto pointer=ms::uiInput().position(frame.inputFocus);
   const auto render=std::atomic_load(&T().activeRenderMods);
   const auto active=std::atomic_load(&T().activeSkins);
   const auto sharedProgram=presentPublicProgram(*render,*active);
   const auto shared=publicLogic(dev,sharedProgram);
+  const customShader::Shader* uiElement=nullptr;
+  if(sharedProgram){
+   const auto found=sharedProgram->modelStates.find("customshader\\nurathings\\public\\draw\\draw");
+   if(found!=sharedProgram->modelStates.end()){uiElement=found->second.get();}
+  }
   const auto warn=[&](std::string why){
    if(dev.presentWarnings.size()<32&&dev.presentWarnings.insert(why).second){
     T().noteTextureEvent("vulkan-present-unsupported",std::move(why));
@@ -7817,7 +7882,6 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   struct PendingPre {
    std::vector<std::unique_ptr<migoto::DrawUndo>> undos;
    std::vector<PresentBatch> batches;
-   bool interactive=false;
    bool publicPointer=false;
    ~PendingPre(){while(!undos.empty()){undos.pop_back();}}
   } pending;
@@ -7893,10 +7957,11 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      reject(std::move(error));return;
     }
     if(!planned.draws.empty()){
-     if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch);!error.empty()){reject(std::move(error));return;}
      const bool usesPublicPointer=engine.publicScope&&pending.publicPointer;
-     pending.interactive|=(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons()&&
-      std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& draw){return std::holds_alternative<TextureExecution::Graphics>(draw);});
+     const bool pointerMenu=uiElement&&(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons();
+     if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch,pointerMenu?uiElement:nullptr);!error.empty()){
+      reject(std::move(error));return;
+     }
     }
     pending.batches.push_back(std::move(batch));
    }
@@ -7965,7 +8030,9 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     return;
    }
    frame.submitted=target->fence;
-   frame.interactive=pending.interactive;
+   for(const auto& batch:pending.batches){
+    frame.inputRegions.insert(frame.inputRegions.end(),batch.inputRegions.begin(),batch.inputRegions.end());
+   }
   }
   for(auto& undo:pending.undos){undo->commit();}
  });
@@ -11492,6 +11559,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
  std::shared_ptr<const ModelShaderStates> modelStates;
  std::shared_ptr<ShaderResourceAssets> shaderAssets;
  std::map<std::string,unsigned> shaderImages;
+ std::vector<unsigned> presentImages;
  std::vector<std::string> shaderErrors;
  size_t shaderBytes=0;
  std::map<std::string,unsigned> effectImages;
@@ -11560,6 +11628,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     const bool linear=ref.linear(false);
     const auto entry=images.try_emplace(std::make_pair(ref.off,linear),unsigned(catalog.images.size()+pendingImages.size()));
     shaderImages.emplace(name,entry.first->second);
+    presentImages.push_back(entry.first->second);
     if(entry.second){pendingImages.push_back({file,ref,linear});}
    }
   }
@@ -11601,6 +11670,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     skin.logic=logic;skin.persistFile=persistFile;
     skin.publicIni=publicIni;skin.modelStates=modelStates;
     skin.shaderAssets=shaderAssets;skin.shaderImages=shaderImages;
+    skin.presentImages=presentImages;
     skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }
@@ -12121,6 +12191,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
   for(auto& image:skin.images){rebaseImage(image);}
   for(auto& image:skin.effectImages){rebaseImage(image.second);}
   for(auto& image:skin.shaderImages){rebaseImage(image.second);}
+  for(auto& image:skin.presentImages){rebaseImage(image);}
   for(auto& draw:skin.iniDraws)for(auto& row:draw)for(auto& image:row.images){rebaseImage(image);}
   for(auto& pass:skin.logicPasses)for(auto& [key,row]:pass.convertedLayers){
    for(auto& image:row.images){rebaseImage(image);}

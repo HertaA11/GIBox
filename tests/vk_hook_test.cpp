@@ -3494,6 +3494,13 @@ static void startupTextureBudgetTrial(){
  dev.upload.requested={0,1};
  refreshWarmSelection(dev);
  assert(dev.oversizedSkins==Profiles{0}&&dev.upload.requested.empty()&&!dev.upload.warm.count(0));
+ // Packed menu images are admitted as a complete working set, independently of the oversized model.
+ sharedImages.resize(7);dev.upload.images.resize(7);
+ sharedImages[5].ref.len=1u<<20;sharedImages[6].ref.len=1u<<20;
+ sharedSkins[0].presentImages={5,6};
+ dev.warmDirty=true;refreshWarmSelection(dev);
+ assert((dev.upload.presentWarm==std::set<unsigned>{5,6}));
+ assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.oversizedSkins==Profiles{0});
  SkinImage model;
  model.ref={1024,1024,0,ms::textureBytes(1024,1024,11),11,ms::TextureColor::Srgb};
  model.ref.gpu={{"gpu/full-rgba.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::Rgba8}};

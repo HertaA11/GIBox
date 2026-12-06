@@ -83,9 +83,8 @@ public final class NativeBridge {
     static boolean inputReady() { return loaded; }
     static native void inputKey(int code, boolean down);
     static native void inputWindow(int width, int height);
-    static native void inputMotion(float screenX, float screenY, float windowX, float windowY, boolean mouse, boolean visible);
+    static native boolean inputMotion(float screenX, float screenY, float windowX, float windowY, boolean mouse, boolean visible);
     static native void inputReset();
-    static native boolean inputCaptured();
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
     private static native byte[] packDdsBlocks(byte[] dds);
